@@ -8,7 +8,9 @@ The numeric value always comes from an exact original SGF slot. Approved profess
 
 A precise root DT is sufficient date authority. With DT genuinely absent, only complete 19x19 playTime, an exact source ID, pinned complete metadata, matching derived columns and original hashes qualify. Partial/invalid DT, the excluded dates, and a standalone `2002` in any C/GC comment refuse inference. A prior without DT additionally needs its original committed native manifest and receipt; a generic album date is insufficient.
 
-The portable proof uses the existing v1 snapshot fields and an explicit `source-dated-rank-proof-v1` envelope. It includes only material nearer observations and an older explicit professional maximum anchor when necessary. Local album/player/source-link IDs occur only in `source_dated_rank_bindings`. API `rank_source` remains compact.
+The portable proof uses the existing v1 snapshot fields and an explicit `source-dated-rank-proof-v1` envelope. It includes only material nearer observations and an older explicit professional maximum anchor when necessary. Local album/player/source-link IDs occur only in `source_dated_rank_bindings`. API `rank_source` remains compact. Repeated source IDs that deduplicate to a different original retain that original’s exact overlay or record a deferred absence; they cannot overwrite its snapshot or insert their proposed facts.
+
+Replay checks the frozen fact/capture and original native manifest SHA, including after an approved same-person capture is added or an exact rank-only overlay changes. Revoked evidence and damaged original authority still fail. Mixed checkpoint timestamps are preserved, and cached incoming originals remain veto evidence for newly prepared slots.
 
 An `origin=source` observation refers to the current game's own exact raw SGF rank. Its basis is the current source/slot/body and target metadata; `native_manifest_sha256=null` avoids a circular self-hash before publication. This exception cannot authorize a historical prior: a missing-DT `historical_prior` still requires the already committed original native manifest hash.
 

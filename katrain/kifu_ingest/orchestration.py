@@ -197,7 +197,7 @@ def _professional_identity_evidence(engine, player_ids):
         return lookup_professional_identity_evidence(conn, player_ids)
 
 
-def _historical_rank_decisions(engine, games):
+def _historical_rank_decisions(engine, games, *, incoming_games=None):
     if not games:
         return []
     with engine.connect() as conn:
@@ -205,7 +205,7 @@ def _historical_rank_decisions(engine, games):
             conn.exec_driver_sql("SET TRANSACTION READ ONLY")
         from katrain.kifu_ingest.ranks import freeze_prepared_game_ranks
 
-        return freeze_prepared_game_ranks(conn, games)
+        return freeze_prepared_game_ranks(conn, games, incoming_games=incoming_games)
 
 
 async def _freeze_ranks(games, resolved, decision_store):
@@ -284,7 +284,11 @@ async def prepare_staged_games(
     # Freeze source observations and fallbacks before any paid name calls.
     rank_games = [game for game in games if game["source_item_id"] not in excluded]
     rank_decisions, unfrozen, requested = await _freeze_ranks(rank_games, resolved, decision_store)
-    frozen = await asyncio.to_thread(_historical_rank_decisions, engine, unfrozen) if unfrozen else []
+    if unfrozen:
+        kwargs = {"incoming_games": rank_games} if len(unfrozen) != len(rank_games) else {}
+        frozen = await asyncio.to_thread(_historical_rank_decisions, engine, unfrozen, **kwargs)
+    else:
+        frozen = []
     for game, decision in zip(unfrozen, frozen):
         if decision_store is not None:
             await asyncio.to_thread(decision_store.save_rank_decision, game, decision)

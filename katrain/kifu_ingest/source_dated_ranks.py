@@ -131,25 +131,147 @@ def _authority_reader(conn, resource):
     return _RankPublicationProof(conn, resource, lock=False)
 
 
-def _native_game(conn, album, link, authority):
+def _native_manifest_body(conn, artifact, authority, sha):
+    full = deepcopy(artifact["logical_manifest"])
+    h.require(0 < len(full["games"]) <= 100, "native date manifest game limit")
+    for g in full["games"]:
+        members = [
+            s
+            for s in artifact["sources"]
+            if (s["source_key"], s["source_item_id"]) == (g["source_key"], g["source_item_id"])
+        ]
+        h.require(len(members) == 1, "native date member source missing")
+        source = members[0]
+        h.require(
+            all(source.get(k) == g.get(k) for k in ("origin_path", "raw_sha256", "sgf_sha256"))
+            and source.get("album_sgf_sha256") == g["sgf_sha256"],
+            "native date member source differs",
+        )
+        a = m.KifuAlbum.__table__
+        rows = authority.rows(
+            a,
+            a.c.id == source["album_id"],
+            limit=1,
+            columns=[*[a.c[k] for k in h._SCALARS], h._body_length(conn, a.c.sgf_content).label("sgf_bytes")],
+        )
+        h.require(
+            len(rows) == 1
+            and rows[0]["source_path"] == g["origin_path"]
+            and all(
+                rows[0].get(k) == g["metadata"].get(k)
+                for k in h._SCALARS
+                if k not in {"id", "black_player_id", "white_player_id", "source_path"}
+            ),
+            "native date member raw changed",
+        )
+        for side in ("black", "white"):
+            pid = rows[0][f"{side}_player_id"]
+            canonical = conn.scalar(select(m.KifuPlayer.canonical_name).where(m.KifuPlayer.id == pid)) if pid else None
+            h.require(
+                g.get("identities", {}).get(side) == ({"canonical_name": canonical} if pid else None),
+                "native date member owner changed",
+            )
+        g["sgf_content"] = h.load_rank_body(conn, rows[0], resource=authority.resource, expected_sha=g["sgf_sha256"])
+    h.require(digest(full) == sha, "native date immutable manifest changed")
+    return full
+
+
+def _native_source_parent(conn, album, link, child, authority):
+    artifact, sha = child["reviewed_artifact"], child["bundle_sha256"]
+    manifest, receipt = artifact.get("logical_manifest"), artifact.get("receipt")
+    h.require(
+        isinstance(manifest, dict)
+        and manifest.get("mode") == "rank_only"
+        and artifact.get("publication_format") == "kifu-incremental-manifest-v2"
+        and artifact.get("manifest_sha256") == sha
+        and isinstance(receipt, dict)
+        and receipt.get("status") == "applied"
+        and receipt.get("manifest_sha256") == sha
+        and receipt.get("batch_id") == child["id"]
+        and artifact.get("undo_guard", {}).get("receipt_sha256") == digest(receipt)
+        and artifact.get("undo_guard", {}).get("sources_sha256") == digest(artifact.get("sources")),
+        "native date child authority changed",
+    )
+    _native_manifest_body(conn, artifact, authority, sha)
+    games = [
+        g for g in manifest["games"] if (g["source_key"], g["source_item_id"]) == (link["source_key"], _item(link))
+    ]
+    h.require(len(games) == 1, "native date child source membership changed")
+    game = games[0]
+    parent_sha = game.get("rank_correction", {}).get("original_manifest_sha256")
+    h.require(_hash(parent_sha), "native date exact parent missing")
+    parents = authority.rows(m.KifuNameBatch.__table__, m.KifuNameBatch.bundle_sha256 == parent_sha, limit=1)
+    h.require(len(parents) == 1 and parents[0]["status"] == "applied", "native date parent missing or undone")
+    parent = dict(parents[0])
+    original = parent["reviewed_artifact"].get("logical_manifest", {})
+    h.require(not original.get("mode"), "native date discovery allows only one parent hop")
+    members = [
+        g
+        for g in original.get("games", [])
+        if (g["source_key"], g["source_item_id"]) == (link["source_key"], _item(link))
+    ]
+    h.require(
+        len(members) == 1
+        and all(
+            game.get(k) == members[0].get(k)
+            for k in ("origin_path", "raw_sha256", "sgf_sha256", "metadata", "source_metadata", "identities")
+        )
+        and game["rank_correction"].get("expected_snapshots")
+        == {side: s["content_sha256"] for side, s in members[0].get("rank_snapshots", {}).items()},
+        "native date child exact parent/source changed",
+    )
+    t = m.KifuAlbumRankSnapshot.__table__
+    current = authority.rows(t, t.c.album_id == album["id"], limit=2)
+    h.require(len(current) == 2, "native date child current slots missing")
+    for row in current:
+        h.require(
+            row["native_batch_id"] == child["id"]
+            and row["snapshot"] == game["rank_snapshots"].get(row["side"])
+            and row["snapshot_sha256"] == row["snapshot"]["content_sha256"],
+            "native date child current slot changed",
+        )
+        journal = authority.journal(child["id"], row["id"])
+        h.require(
+            journal["after_image"] == dict(row)
+            and journal["before_image"] == authority.journal(parent["id"], row["id"])["after_image"],
+            "native date child single-hop journal changed",
+        )
+    return parent
+
+
+def _native_game(conn, album, link, authority, *, expected_manifest_sha256=None):
     """Resolve only this album's bounded current native memberships, not a scan."""
     a = m.KifuAlbum.__table__
     full_album = authority.rows(a, a.c.id == album["id"], limit=1, columns=[c for c in a.c if c.name != "sgf_content"])
     h.require(len(full_album) == 1, "native date source album missing")
     album = {**dict(full_album[0]), "sgf_content": album["sgf_content"]}
-    t = m.KifuAlbumRankSnapshot.__table__
-    ids = {
-        row[0]
-        for row in conn.execute(select(t.c.native_batch_id).where(t.c.album_id == album["id"]))
-        if row[0] is not None
-    }
-    h.require(len(ids) <= 2, "native source date authority ambiguous")
+    if expected_manifest_sha256 is not None:
+        batches = authority.rows(
+            m.KifuNameBatch.__table__, m.KifuNameBatch.bundle_sha256 == expected_manifest_sha256, limit=1
+        )
+        h.require(
+            len(batches) == 1 and batches[0]["status"] == "applied", "frozen native date parent missing or undone"
+        )
+        ids = {batches[0]["id"]}
+        authority.batches[batches[0]["id"]] = dict(batches[0])
+    else:
+        t = m.KifuAlbumRankSnapshot.__table__
+        ids = {
+            row[0]
+            for row in conn.execute(select(t.c.native_batch_id).where(t.c.album_id == album["id"]))
+            if row[0] is not None
+        }
+        h.require(len(ids) <= 2, "native source date authority ambiguous")
     found = []
     for batch_id in sorted(ids):
         batch = authority.batch(batch_id)
         if not batch or batch["status"] != "applied":
             continue
         artifact = batch["reviewed_artifact"]
+        if expected_manifest_sha256 is None and artifact.get("publication_mode") == "rank_only":
+            batch = _native_source_parent(conn, album, link, batch, authority)
+            artifact = batch["reviewed_artifact"]
+            batch_id = batch["id"]
         manifest = artifact.get("logical_manifest")
         receipt = artifact.get("receipt")
         if (
@@ -204,58 +326,13 @@ def _native_game(conn, album, link, authority):
             refusal is None and all(album.get(k) == v for k, v in game["metadata"].items()),
             "native date metadata changed",
         )
-        # Reconstruct the original manifest bytes before accepting its hash.
-        full = deepcopy(manifest)
-        h.require(0 < len(full["games"]) <= 100, "native date manifest game limit")
-        for g in full["games"]:
-            members = [
-                s
-                for s in artifact["sources"]
-                if (s["source_key"], s["source_item_id"]) == (g["source_key"], g["source_item_id"])
-            ]
-            h.require(len(members) == 1, "native date member source missing")
-            source = members[0]
-            h.require(
-                all(source.get(k) == g.get(k) for k in ("origin_path", "raw_sha256", "sgf_sha256"))
-                and source.get("album_sgf_sha256") == g["sgf_sha256"],
-                "native date member source differs",
-            )
-            a = m.KifuAlbum.__table__
-            rows = authority.rows(
-                a,
-                a.c.id == source["album_id"],
-                limit=1,
-                columns=[*[a.c[k] for k in h._SCALARS], h._body_length(conn, a.c.sgf_content).label("sgf_bytes")],
-            )
-            h.require(
-                len(rows) == 1
-                and rows[0]["source_path"] == g["origin_path"]
-                and all(
-                    rows[0].get(k) == g["metadata"].get(k)
-                    for k in h._SCALARS
-                    if k not in {"id", "black_player_id", "white_player_id", "source_path"}
-                ),
-                "native date member raw changed",
-            )
-            for side in ("black", "white"):
-                pid = rows[0][f"{side}_player_id"]
-                canonical = (
-                    conn.scalar(select(m.KifuPlayer.canonical_name).where(m.KifuPlayer.id == pid)) if pid else None
-                )
-                h.require(
-                    g.get("identities", {}).get(side) == ({"canonical_name": canonical} if pid else None),
-                    "native date member owner changed",
-                )
-            g["sgf_content"] = h.load_rank_body(
-                conn, rows[0], resource=authority.resource, expected_sha=g["sgf_sha256"]
-            )
-        h.require(digest(full) == sha, "native date immutable manifest changed")
+        _native_manifest_body(conn, artifact, authority, sha)
         found.append((authority_date, sha))
     h.require(len({digest(x) for x in found}) <= 1, "native date source authority ambiguous")
     return found[0] if found else None
 
 
-def _candidate(conn, item, resource, authority):
+def _candidate(conn, item, resource, authority, *, expected_date_authority=None):
     album, side, link = deepcopy(item["album"]), item["side"], item["link"]
     album["sgf_content"] = h.load_rank_body(conn, album, resource=resource)
     original = h.validate_rank_source_metadata(album, resource=resource)
@@ -277,7 +354,13 @@ def _candidate(conn, item, resource, authority):
             "native_manifest_sha256": None,
         }
     else:
-        native = _native_game(conn, album, link, authority)
+        native = _native_game(
+            conn,
+            album,
+            link,
+            authority,
+            expected_manifest_sha256=(expected_date_authority or {}).get("native_manifest_sha256"),
+        )
         if native is None:
             return None
         auth, native_sha = native
@@ -322,6 +405,19 @@ def _incompatible(left, right):
     )
 
 
+def _source_observations(game, *, matched_at):
+    """Keep a literal original grade even when source playTime is untrusted."""
+    from katrain.kifu_ingest.ranks import freeze_game_ranks
+
+    _authority, refusal = target_day(game)
+    original = game
+    if refusal and not (SGF.parse_sgf(game["sgf_content"]).get_property("DT", "") or ""):
+        # A rootless original grade has no date of its own. A refused album
+        # playTime must not leak into its immutable fact as an as-of date.
+        original = {**game, "metadata": {**game["metadata"], "date_sort": None}}
+    return freeze_game_ranks(original, matched_at=matched_at)
+
+
 def _reuse_selected_fact(authority, player_id, fact, cache):
     """Reuse only the exact immutable dated fact, never the current projection."""
     if fact is None:
@@ -346,17 +442,28 @@ def _reuse_selected_fact(authority, player_id, fact, cache):
     return {**deepcopy(stored), "observed_at": fact["observed_at"]} if stored is not None else fact
 
 
-def freeze_source_dated_game_ranks(conn, games, *, matched_at=None, resource=None):
+def freeze_source_dated_game_ranks(conn, games, *, matched_at=None, resource=None, incoming_games=None):
     """Read-only bounded preparation; no inferred snapshot is positive evidence."""
     from katrain.kifu_ingest.ranks import freeze_game_ranks, snapshot_sha256, _display, _utc, historical_game_targets
 
     h.require(isinstance(games, (list, tuple)) and 0 < len(games) <= 100, "source-date incoming limit")
+    incoming_games = games if incoming_games is None else incoming_games
+    h.require(
+        isinstance(incoming_games, (list, tuple)) and 0 < len(incoming_games) <= 100,
+        "source-date incoming context limit",
+    )
+    h.require(
+        {(g["source_key"], g["source_item_id"]) for g in games}
+        <= {(g["source_key"], g["source_item_id"]) for g in incoming_games},
+        "source-date incoming context missing target",
+    )
     resource = resource or h.EvidenceBudget()
     when = _utc(matched_at)
     targets = historical_game_targets(games)
     owners = [h._owner(conn, entry) for entry in targets]
     h.require(len({o["canonical_name"] for o, _ in owners if o}) <= 200, "source-date owner limit")
     dates = [target_day(game) for game in games]
+    incoming_dates = [target_day(game) for game in incoming_games]
     owner_dates = {}
     for index, (owner, pid) in enumerate(owners):
         auth, reason = dates[index // 2]
@@ -377,12 +484,12 @@ def freeze_source_dated_game_ranks(conn, games, *, matched_at=None, resource=Non
     except h._Deferred:
         authority.scalar_bytes = scalar_before_cohort
         cohort, index, deferred = [], {}, True
-    incoming_paths = {g["origin_path"] for g in games}
+    incoming_paths = {g["origin_path"] for g in incoming_games}
     fact_cache = {}
     result = []
     for gi, game in enumerate(games):
         resource.remember_body(game["sgf_content"])
-        source = freeze_game_ranks(game, matched_at=when)
+        source = _source_observations(game, matched_at=when)
         snapshots, facts = {}, deepcopy(source["rank_facts"])
         for si, side in enumerate(("black", "white")):
             owner, pid = owners[2 * gi + si]
@@ -410,7 +517,7 @@ def freeze_source_dated_game_ranks(conn, games, *, matched_at=None, resource=Non
             }
             if original["raw_rank"]:
                 fact = facts.get(original["rank_fact_sha256"])
-                reason = None if fact else "invalid_source_rank"
+                reason = date_reason or (None if fact else "invalid_source_rank")
             elif not reason:
                 if not owner or not pid:
                     reason = "unusable_identity"
@@ -482,8 +589,8 @@ def freeze_source_dated_game_ranks(conn, games, *, matched_at=None, resource=Non
                             for c in candidates
                         ):
                             reason = "incompatible_original_observation"
-                        for ii, other in enumerate(games):
-                            oa, refusal = dates[ii]
+                        for ii, other in enumerate(incoming_games):
+                            oa, refusal = incoming_dates[ii]
                             if refusal or oa["day"] > target["day"]:
                                 continue
                             for oside in ("black", "white"):
@@ -802,7 +909,7 @@ def validate_game_slot(game, side, snapshot, observations, facts, used):
         and snapshot["player_ref"] == game.get("identities", {}).get(side),
         "source-date target binding changed",
     )
-    original = freeze_game_ranks(game, matched_at=snapshot["matched_at"])
+    original = _source_observations(game, matched_at=snapshot["matched_at"])
     h.require(
         snapshot["raw_rank"] == original["rank_snapshots"][side]["raw_rank"]
         and observations[side] == original["rank_observations"][side],
@@ -862,7 +969,15 @@ def verify_initial(conn, manifest, *, resource=None):
     for game, current in zip(manifest["games"], decisions):
         for side, frozen in game["rank_snapshots"].items():
             if is_source_dated_snapshot(frozen):
-                h.require(frozen == current["rank_snapshots"][side], "source-date qualification/cohort changed")
+                from katrain.kifu_ingest.ranks import snapshot_sha256
+
+                checked = {
+                    **current["rank_snapshots"][side],
+                    "matched_at": frozen["matched_at"],
+                    "observed_at": frozen["observed_at"],
+                }
+                checked["content_sha256"] = snapshot_sha256(checked)
+                h.require(frozen == checked, "source-date qualification/cohort changed")
 
 
 def bind_snapshot(conn, game, side, snapshot, album_id, *, resource=None, authority=None):
@@ -947,29 +1062,28 @@ def bind_snapshot(conn, game, side, snapshot, album_id, *, resource=None, author
                 "source_ref": {"kind": "explicit_album_rank", **snapshot["source_ref"]},
             }
         else:
-            qualified = _candidate(conn, observed, resource, authority)
+            qualified = _candidate(conn, observed, resource, authority, expected_date_authority=basis["date_authority"])
         h.require(
             qualified is not None
             and qualified["date_authority"] == basis["date_authority"]
             and qualified["source_ref"] == ref,
             "source-date frozen date authority changed",
         )
-        fact = pr.build_source_rank_fact(
-            canonical_name=owner["canonical_name"],
-            raw_rank=qualified["album"][f"{pside}_rank"],
-            sgf_content=qualified["album"]["sgf_content"],
-            slot=pside,
-            source_ref=ref,
-            source_as_of=basis["date_authority"]["day"],
-            observed_at=snapshot["observed_at"],
-            identity_evidence=(
-                pr.lookup_professional_identity_evidence(conn, {pid}).get(pid)
-                if basis["identity_capture_sha256"]
-                else None
-            ),
+        authority.preflight_fact_owner(pid)
+        history = m.KifuPlayerRankHistory.__table__
+        rows = authority.rows(
+            history, (history.c.player_id == pid) & (history.c.content_sha256 == basis["fact_sha256"]), limit=1
         )
+        h.require(len(rows) == 1, "source-date frozen original fact missing")
+        fact = pr._row_fact(rows[0], owner["canonical_name"])
         h.require(
-            fact is not None and fact["content_sha256"] == basis["fact_sha256"],
+            fact["content_sha256"] == basis["fact_sha256"]
+            and fact["source_ref"] == ref
+            and fact["source_as_of"] == snapshot["source_as_of"]
+            and fact["evidence"]["grade"]["sgf_content"] == qualified["album"]["sgf_content"]
+            and fact["evidence"]["grade"]["raw_rank"] == qualified["album"][f"{pside}_rank"]
+            and (fact["evidence"]["professional_identity"] or {}).get("capture_sha256")
+            == basis["identity_capture_sha256"],
             "source-date frozen original fact changed",
         )
         authority.preflight_fact_owner(pid)
@@ -995,16 +1109,21 @@ def bind_snapshot(conn, game, side, snapshot, album_id, *, resource=None, author
     return value
 
 
-def manifest_bindings(conn, manifest, results, *, resource=None):
+def manifest_bindings(conn, manifest, results, *, resource=None, rank_dispositions=None):
     by_source = {(r["source_key"], r["source_item_id"]): r["album_id"] for r in results}
     resource = resource or h.EvidenceBudget()
+    retained = {
+        (x["outcome"]["source_key"], x["outcome"]["source_item_id"], x["outcome"]["side"])
+        for x in rank_dispositions or []
+        if x["outcome"]["status"] != "applied"
+    }
     return [
         bind_snapshot(
             conn, game, side, snapshot, by_source[game["source_key"], game["source_item_id"]], resource=resource
         )
         for game in manifest["games"]
         for side, snapshot in game["rank_snapshots"].items()
-        if is_source_dated_snapshot(snapshot)
+        if is_source_dated_snapshot(snapshot) and (game["source_key"], game["source_item_id"], side) not in retained
     ]
 
 

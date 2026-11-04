@@ -702,3 +702,311 @@ def test_selected_original_reuses_exact_dated_database_fact_without_profile_sele
     assert len(hits) == 1, "the exact selected dated DB fact must be read and validated"
     assert current == 9 and before_count == 2 and writes == []
     assert decision["rank_facts"][snapshot["rank_fact_sha256"]]["observed_at"] == WHEN
+
+
+@pytest.mark.parametrize("context", ["legacy_comment", "excluded_play_time"])
+def test_untrusted_source_date_keeps_original_numeric_rank_and_other_side_unknown(tmp_path, context):
+    from katrain.kifu_ingest import ranks
+    from tests.web_ui.test_kifu_incremental_catalog import publish
+
+    engine = make_engine(tmp_path / (context + "-raw.db"))
+    value = game(
+        raw="8p",
+        comment="2002年出版的棋谱" if context == "legacy_comment" else "",
+        day="2002-11-30" if context == "excluded_play_time" else "2026-11-03",
+    )
+    with engine.connect() as conn:
+        decision = ranks.freeze_prepared_game_ranks(conn, [value], matched_at=WHEN)[0]
+    black, white = (decision["rank_snapshots"][side] for side in ("black", "white"))
+    assert (black["origin"], black["display_rank"], black["source_as_of"]) == ("source", "8p", None)
+    assert black["source_proof"]["target"]["day"] is None
+    assert black["source_proof"]["basis"]["date_authority"]["day"] is None
+    assert black["source_proof"]["refusal_reason"] in {"untrusted_source_date_context", "untrusted_target_date"}
+    assert white["origin"] == "unknown" and white["source_proof"]["target"]["day"] is None
+    manifest = {
+        "format": ranks.FORMAT_V2,
+        "publication_key": "raw-untrusted-" + context,
+        "decisions": [],
+        "games": [{**value, **{k: decision[k] for k in ("rank_snapshots", "rank_observations")}}],
+        "rank_facts": decision["rank_facts"],
+    }
+    receipt = publish(engine, manifest)
+    assert publish(engine, manifest) == receipt
+
+
+def source_dated_manifest(engine, item="99001"):
+    from katrain.kifu_ingest import ranks
+
+    value = game(item)
+    with engine.connect() as conn:
+        decision = freeze(conn, value)
+    return {
+        "format": ranks.FORMAT_V2,
+        "publication_key": "source-dated-retain-" + item,
+        "decisions": [],
+        "games": [{**value, **{k: decision[k] for k in ("rank_snapshots", "rank_observations")}}],
+        "rank_facts": decision["rank_facts"],
+    }
+
+
+@pytest.mark.parametrize("had_snapshot", [False, True])
+def test_new_policy_duplicate_source_retains_exact_original_or_deferred_absence(tmp_path, had_snapshot):
+    from katrain.kifu_ingest import catalog, ranks
+    from tests.web_ui.test_kifu_incremental_catalog import publish
+    from tests.web_ui.test_kifu_rank_snapshots_api import detail
+    from sqlalchemy.orm import Session
+
+    engine = make_engine(tmp_path / ("retained-new-policy-" + str(had_snapshot) + ".db"))
+    seed_prior(engine, raw="九段", day="2026-10-08")
+    first = source_dated_manifest(engine)
+    if not had_snapshot:
+        first["format"] = catalog.FORMAT
+        first.pop("rank_facts")
+        first["games"][0].pop("rank_snapshots")
+        first["games"][0].pop("rank_observations")
+    receipt = publish(engine, first)
+    album_id = receipt["games"][0]["album_id"]
+    with engine.connect() as conn:
+        before = [dict(r) for r in conn.execute(select(m.KifuAlbumRankSnapshot.__table__)).mappings()]
+        facts_before = list(conn.scalars(select(m.KifuPlayerRankHistory.id)))
+    second = source_dated_manifest(engine, "99002")
+    again = publish(engine, second)
+    assert again["games"][0]["album_id"] == album_id
+    assert {r["status"] for r in again["rank_outcomes"]} == ({"retained"} if had_snapshot else {"deferred"})
+    ranks.validate_rank_outcomes(second, again)
+    assert publish(engine, second) == again
+    context = catalog.resolve_rank_publication_context(engine, canonical_sha256(second), canonical_sha256(again))
+    assert context["slots"] == []
+    with Session(engine) as db:
+        card = detail(db, album_id)
+        assert card.display_black_rank == ("9段" if had_snapshot else "")
+        if had_snapshot:
+            assert card.black_rank_source["source_ref"]["source_item_id"] == "99001"
+    with engine.connect() as conn:
+        assert [dict(r) for r in conn.execute(select(m.KifuAlbumRankSnapshot.__table__)).mappings()] == before
+        assert list(conn.scalars(select(m.KifuPlayerRankHistory.id))) == facts_before
+        artifact = conn.scalar(select(m.KifuNameBatch.reviewed_artifact).where(m.KifuNameBatch.id == again["batch_id"]))
+        assert artifact.get("source_dated_rank_bindings", []) == []
+    # The frozen retained/deferred state is a CAS, including honest absence.
+    with engine.begin() as conn:
+        if had_snapshot:
+            conn.execute(
+                update(m.KifuAlbumRankSnapshot)
+                .where(m.KifuAlbumRankSnapshot.album_id == album_id)
+                .values(publication_key="changed")
+            )
+        else:
+            snapshot = source_dated_manifest(engine)["games"][0]["rank_snapshots"]["black"]
+            conn.execute(
+                m.KifuAlbumRankSnapshot.__table__.insert().values(
+                    album_id=album_id,
+                    side="black",
+                    snapshot=snapshot,
+                    snapshot_sha256=snapshot["content_sha256"],
+                    publication_key="later",
+                    native_batch_id=receipt["batch_id"],
+                )
+            )
+    with pytest.raises(ValueError, match="CAS|journal|binding"):
+        publish(engine, second)
+    with pytest.raises(ValueError, match="CAS|journal|binding"):
+        catalog.resolve_rank_publication_context(engine, canonical_sha256(second), canonical_sha256(again))
+    with Session(engine) as db:
+        assert detail(db, album_id).display_black_rank == ""
+
+
+def test_frozen_professional_capture_survives_another_approved_same_person_capture(tmp_path):
+    from tests.test_kifu_rank_sources import seed_owner
+    from tests.test_kifu_player_rank_official_subjects import japanese_capture
+    from katrain.web.kifu import player_ranks as pr
+    from tests.web_ui.test_kifu_incremental_catalog import publish
+
+    engine = make_engine(tmp_path / "frozen-capture.db")
+    name = "福岡航太朗"
+    capture = {
+        "canonical_name": name,
+        "approved_name": name,
+        "original_name": name,
+        "capture": japanese_capture(name, "ki000488.html", "八"),
+        "capture_path": "research.source_checks[0].identity_corroboration",
+    }
+    with engine.begin() as conn:
+        seed_owner(conn, capture, player_id=99)
+        evidence = dict(
+            conn.execute(select(m.KifuNameResearchEvidence.__table__).where(m.KifuNameResearchEvidence.player_id == 99))
+            .mappings()
+            .one()
+        )
+        name_row = dict(
+            conn.execute(select(m.KifuPlayerName.__table__).where(m.KifuPlayerName.player_id == 99)).mappings().one()
+        )
+        for i, lang in enumerate(("tw", "jp", "ko", "en")):
+            copied = {**evidence, "id": 100 + i, "lang": lang}
+            conn.execute(m.KifuNameResearchEvidence.__table__.insert().values(**copied))
+            copied_name = {k: v for k, v in name_row.items() if k != "id"}
+            copied_name.update(lang=lang, evidence_id=100 + i)
+            conn.execute(m.KifuPlayerName.__table__.insert().values(**copied_name))
+    seed_prior(engine, raw="八段", day="2026-10-08")
+    with engine.begin() as conn:
+        body = conn.scalar(select(m.KifuAlbum.sgf_content).where(m.KifuAlbum.id == 12))
+        conn.execute(
+            update(m.KifuAlbum)
+            .where(m.KifuAlbum.id == 12)
+            .values(black_player_id=99, player_black=name, sgf_content=body.replace("Black Alias", name))
+        )
+    value = game()
+    value["sgf_content"] = value["sgf_content"].replace("Black Alias", name)
+    value["sgf_sha256"] = sha256(value["sgf_content"].encode()).hexdigest()
+    value["metadata"] = derive_metadata(value["sgf_content"], value["source_metadata"])
+    value["identities"]["black"] = {"canonical_name": name}
+    with engine.connect() as conn:
+        decision = freeze(conn, value)
+    manifest = {
+        "format": "kifu-incremental-manifest-v2",
+        "publication_key": "frozen-capture",
+        "decisions": [],
+        "games": [{**value, **{k: decision[k] for k in ("rank_snapshots", "rank_observations")}}],
+        "rank_facts": decision["rank_facts"],
+    }
+    receipt = publish(engine, manifest)
+    frozen_capture = decision["rank_snapshots"]["black"]["source_proof"]["basis"]["identity_capture_sha256"]
+    with engine.begin() as conn:
+        evidence = deepcopy(
+            conn.scalar(
+                select(m.KifuNameResearchEvidence.research_payload).where(m.KifuNameResearchEvidence.player_id == 99)
+            )
+        )
+        # Multiple approved captures in the same retained evidence record are
+        # real input supported by _approved_context; preserve the frozen one.
+        checks = evidence["research"]["source_checks"]
+        for i in range(100):
+            extra = japanese_capture(name, "ki000488.html", "九")
+            extra["body_excerpt"] += f" additional official capture {i}"
+            extra["body_sha256"] = sha256(extra["body_excerpt"].encode()).hexdigest()
+            proof = pr._identity_proof(name, name, name, extra, "research.source_checks[1].identity_corroboration")
+            if proof["capture_sha256"] < frozen_capture:
+                checks.append({"identity_corroboration": extra})
+                break
+        else:
+            pytest.fail("fixture did not produce a distinct lower capture hash")
+        conn.execute(
+            update(m.KifuNameResearchEvidence)
+            .where(m.KifuNameResearchEvidence.player_id == 99)
+            .values(research_payload=evidence)
+        )
+        old_fact = decision["rank_facts"][decision["rank_snapshots"]["black"]["rank_fact_sha256"]]
+        assert pr.verify_rank_fact_for_player(conn, 99, old_fact) == old_fact
+    assert publish(engine, manifest) == receipt
+    with engine.begin() as conn:
+        evidence["research"]["source_checks"] = evidence["research"]["source_checks"][1:]
+        conn.execute(
+            update(m.KifuNameResearchEvidence)
+            .where(m.KifuNameResearchEvidence.player_id == 99)
+            .values(research_payload=evidence)
+        )
+    with pytest.raises(ValueError, match="capture|evidence|identity|proof"):
+        publish(engine, manifest)
+
+
+def test_frozen_native_date_survives_exact_rank_only_overlay_and_fresh_lookup(tmp_path):
+    from katrain.kifu_ingest import ranks
+    from tests.web_ui.test_kifu_incremental_catalog import publish
+
+    engine = make_engine(tmp_path / "frozen-native-date.db")
+    original_receipt, original = publish_originals(engine, [game("98001", day="2026-11-02", raw="八段")])
+    target = source_dated_manifest(engine)
+    target_receipt = publish(engine, target)
+    source = deepcopy(original["games"][0])
+    source.pop("rank_snapshots")
+    source.pop("rank_observations")
+    newer = ranks.freeze_game_ranks(source, matched_at="2026-11-04T00:01:00+00:00")
+    child = {
+        "format": ranks.FORMAT_V2,
+        "mode": "rank_only",
+        "publication_key": "prior-overlay-child",
+        "decisions": [],
+        "rank_facts": newer["rank_facts"],
+        "games": [
+            {
+                **source,
+                **{k: newer[k] for k in ("rank_snapshots", "rank_observations")},
+                "rank_correction": {
+                    "original_manifest_sha256": canonical_sha256(original),
+                    "expected_snapshots": {
+                        s: v["content_sha256"] for s, v in original["games"][0]["rank_snapshots"].items()
+                    },
+                },
+            }
+        ],
+    }
+    publish(engine, child)
+    assert publish(engine, target) == target_receipt
+    fresh = source_dated_manifest(engine, "99002")
+    assert fresh["games"][0]["rank_snapshots"]["black"]["display_rank"] == "8段"
+    assert fresh["games"][0]["rank_snapshots"]["black"]["source_proof"]["basis"]["date_authority"][
+        "native_manifest_sha256"
+    ] == canonical_sha256(original)
+    with engine.begin() as conn:
+        conn.execute(
+            update(m.KifuNameBatch).where(m.KifuNameBatch.id == original_receipt["batch_id"]).values(status="undone")
+        )
+    with pytest.raises(ValueError, match="date|native|authority"):
+        publish(engine, target)
+
+
+def test_independently_frozen_times_publish_without_rewriting_checkpoints(tmp_path):
+    from katrain.kifu_ingest import ranks
+    from tests.web_ui.test_kifu_incremental_catalog import publish
+
+    engine = make_engine(tmp_path / "mixed-times.db")
+    seed_prior(engine, raw="9p", day="2026-10-08")
+    values = [game("99001"), game("99002")]
+    values[1]["sgf_content"] = values[1]["sgf_content"].replace("B[aa]", "B[bb]")
+    values[1]["sgf_sha256"] = sha256(values[1]["sgf_content"].encode()).hexdigest()
+    values[1]["metadata"] = derive_metadata(values[1]["sgf_content"], values[1]["source_metadata"])
+    with engine.connect() as conn:
+        decisions = [
+            adapter().freeze_source_dated_game_ranks(conn, [g], matched_at=when)[0]
+            for g, when in zip(values, (WHEN, "2026-11-04T00:01:00+00:00"))
+        ]
+    manifest = {
+        "format": ranks.FORMAT_V2,
+        "publication_key": "mixed-frozen-times",
+        "decisions": [],
+        "games": [
+            {**g, **{k: d[k] for k in ("rank_snapshots", "rank_observations")}} for g, d in zip(values, decisions)
+        ],
+        "rank_facts": ranks.merge_rank_facts(*(d["rank_facts"] for d in decisions)),
+    }
+    before = deepcopy(manifest)
+    receipt = publish(engine, manifest)
+    assert publish(engine, manifest) == receipt and manifest == before
+
+
+def test_retained_new_policy_cannot_lose_its_immutable_fact_link(tmp_path):
+    from tests.web_ui.test_kifu_incremental_catalog import publish
+
+    engine = make_engine(tmp_path / "retained-fact-link.db")
+    seed_prior(engine, raw="九段", day="2026-10-08")
+    receipt = publish(engine, source_dated_manifest(engine))
+    with engine.begin() as conn:
+        row = (
+            conn.execute(select(m.KifuAlbumRankSnapshot.__table__).where(m.KifuAlbumRankSnapshot.side == "black"))
+            .mappings()
+            .one()
+        )
+        after = {**dict(row), "rank_fact_id": None}
+        conn.execute(
+            update(m.KifuAlbumRankSnapshot).where(m.KifuAlbumRankSnapshot.id == row["id"]).values(rank_fact_id=None)
+        )
+        conn.execute(
+            update(m.KifuNameChange)
+            .where(
+                m.KifuNameChange.batch_id == receipt["batch_id"],
+                m.KifuNameChange.target_table == m.KifuAlbumRankSnapshot.__tablename__,
+                m.KifuNameChange.target_row_id == row["id"],
+            )
+            .values(after_image=after)
+        )
+    with pytest.raises(ValueError, match="fact"):
+        publish(engine, source_dated_manifest(engine, "99002"))

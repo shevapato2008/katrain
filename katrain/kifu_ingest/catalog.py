@@ -29,6 +29,8 @@ from katrain.kifu_ingest.ranks import (
     FORMAT_V2,
     historical_game_targets,
     is_historical_snapshot,
+    requires_rank_disposition,
+    rank_snapshot_original_ref,
     validate_manifest_ranks,
     validate_rank_snapshot,
     validate_rank_outcomes,
@@ -1346,11 +1348,11 @@ def _planned_rank_outcomes(conn, manifest, prepared, source_records, resource):
                 album_id = -(len(virtual) + 1)
                 virtual[album_id] = game
                 exact.setdefault(canonical, []).append(album_id)
-        if not any(is_historical_snapshot(snapshot) for snapshot in game.get("rank_snapshots", {}).values()):
+        if not any(requires_rank_disposition(snapshot) for snapshot in game.get("rank_snapshots", {}).values()):
             continue
         context = _rank_source_context(conn, game, album_id, resource) if album_id > 0 else None
         for side, snapshot in game["rank_snapshots"].items():
-            if not is_historical_snapshot(snapshot):
+            if not requires_rank_disposition(snapshot):
                 continue
             if context:
                 binding = context["binding"][side]
@@ -1375,7 +1377,7 @@ def _planned_rank_outcomes(conn, manifest, prepared, source_records, resource):
                 }
                 actual = planned.get((album_id, side))
             outcome = _rank_outcome(game, side, album_id, binding, "applied")
-            if outcome["original_source_ref"] != snapshot["source_ref"]:
+            if outcome["original_source_ref"] != rank_snapshot_original_ref(snapshot):
                 outcome.update(status="retained" if actual else "deferred", retained_snapshot=deepcopy(actual))
             else:
                 if actual is not None:
@@ -2057,14 +2059,18 @@ def _verify_initial_manifest_ranks(conn, manifest, *, results=None, indexes=None
     )
 
 
-def _source_dated_artifact_bindings(conn, manifest, results, resource):
+def _source_dated_artifact_bindings(conn, manifest, results, resource, rank_dispositions=None):
     from katrain.kifu_ingest import source_dated_ranks as dated
 
     if not any(
         dated.is_source_dated_snapshot(s) for g in manifest["games"] for s in g.get("rank_snapshots", {}).values()
     ):
         return {}
-    return {"source_dated_rank_bindings": dated.manifest_bindings(conn, manifest, results, resource=resource)}
+    return {
+        "source_dated_rank_bindings": dated.manifest_bindings(
+            conn, manifest, results, resource=resource, rank_dispositions=rank_dispositions
+        )
+    }
 
 
 def _manifest_basis_bindings(conn, manifest, results, *, resource=None, rank_dispositions=None):
@@ -2125,7 +2131,7 @@ def _rank_source_context(conn, game, album_id, resource, *, frozen_canonical_sha
         conn.execute(select(KifuPlayer.id, KifuPlayer.canonical_name).where(KifuPlayer.id.in_(owner_ids))).all()
     )
     for side, requested in game.get("rank_snapshots", {}).items():
-        if is_historical_snapshot(requested):
+        if requires_rank_disposition(requested):
             owner = (
                 {"canonical_name": names.get(album[side + "_player_id"])}
                 if album[side + "_player_id"] is not None
@@ -2231,6 +2237,56 @@ def _assert_retained_rank_row(conn, row, context, *, resource, current_batch_id=
                 and live == matching[0],
                 "retained rank basis local binding changed",
             )
+    elif snapshot.get("policy_version") == "source-dated-rank-as-of-v1":
+        from katrain.kifu_ingest import source_dated_ranks as dated
+
+        dated.validate_snapshot(snapshot)
+        binding = context["binding"][row["side"]]
+        digest = snapshot["rank_fact_sha256"]
+        history = KifuPlayerRankHistory.__table__
+        linked = (
+            conn.scalar(
+                select(history.c.content_sha256).where(
+                    history.c.id == row["rank_fact_id"], history.c.player_id == binding["player_id"]
+                )
+            )
+            if row["rank_fact_id"] is not None
+            else None
+        )
+        _require(
+            linked == digest and (row["rank_fact_id"] is None) == (digest is None),
+            "retained source-date immutable fact link changed",
+        )
+        _require(
+            rank_snapshot_original_ref(snapshot)
+            == {
+                "source_key": binding["source_key"],
+                "origin_path": binding["source_path"],
+                "sgf_sha256": binding["sgf_sha256"],
+                "slot": row["side"],
+            }
+            and snapshot["player_ref"] == binding["player_ref"],
+            "retained source-date exact source/owner changed",
+        )
+        if not own_pending:
+            games = [
+                g
+                for g in artifact.get("logical_manifest", {}).get("games", [])
+                if (g.get("source_key"), g.get("source_item_id"))
+                == (snapshot["source_ref"]["source_key"], snapshot["source_ref"]["source_item_id"])
+            ]
+            frozen = [
+                b
+                for b in artifact.get("source_dated_rank_bindings", [])
+                if (b.get("target", {}).get("album_id"), b.get("target", {}).get("side"))
+                == (row["album_id"], row["side"])
+            ]
+            _require(len(games) == len(frozen) == 1, "retained source-date frozen binding missing")
+            game = {**games[0], "sgf_content": context["album"]["sgf_content"]}
+            _require(
+                dated.bind_snapshot(conn, game, row["side"], snapshot, row["album_id"], resource=resource) == frozen[0],
+                "retained source-date local binding changed",
+            )
     elif snapshot.get("version") == "kifu-source-rank-snapshot-v2":
         from katrain.web.kifu.source_rank_normalization import validate_source_snapshot
 
@@ -2282,7 +2338,7 @@ def _check_rank_dispositions(conn, manifest, artifact, *, resource, check_curren
         (*key, side)
         for key, game in games.items()
         for side, snapshot in game.get("rank_snapshots", {}).items()
-        if is_historical_snapshot(snapshot)
+        if requires_rank_disposition(snapshot)
     }
     mappings = {(row["source_key"], row["source_item_id"]): row["album_id"] for row in artifact["receipt"]["games"]}
     seen = set()
@@ -2424,16 +2480,14 @@ def _apply_manifest_ranks(
     if rank_dispositions is not None:
         by_source = {(row["source_key"], row["source_item_id"]): row["album_id"] for row in results}
         for game in manifest["games"]:
-            if any(is_historical_snapshot(snapshot) for snapshot in game["rank_snapshots"].values()):
+            if any(requires_rank_disposition(snapshot) for snapshot in game["rank_snapshots"].values()):
                 key = game["source_key"], game["source_item_id"]
                 contexts[key] = _rank_source_context(conn, game, by_source[key], resource)
                 for side, snapshot in game["rank_snapshots"].items():
                     binding = contexts[key]["binding"][side]
-                    if (
-                        is_historical_snapshot(snapshot)
-                        and _rank_outcome(game, side, by_source[key], binding, "applied")["original_source_ref"]
-                        != snapshot["source_ref"]
-                    ):
+                    if requires_rank_disposition(snapshot) and _rank_outcome(
+                        game, side, by_source[key], binding, "applied"
+                    )["original_source_ref"] != rank_snapshot_original_ref(snapshot):
                         non_original.add(key)
     by_source, owners = _rank_local_owners(conn, manifest, results, non_original_sources=non_original)
     if owners:
@@ -2504,7 +2558,7 @@ def _apply_manifest_ranks(
                 .mappings()
                 .one_or_none()
             )
-            if is_historical_snapshot(snapshot) and row and not correction and rank_dispositions is not None:
+            if requires_rank_disposition(snapshot) and row and not correction and rank_dispositions is not None:
                 _assert_retained_rank_row(
                     conn,
                     dict(row),
@@ -2512,7 +2566,7 @@ def _apply_manifest_ranks(
                     resource=resource,
                     current_batch_id=batch_id,
                 )
-            if is_historical_snapshot(snapshot) and (game["source_key"], game["source_item_id"]) in non_original:
+            if requires_rank_disposition(snapshot) and (game["source_key"], game["source_item_id"]) in non_original:
                 context = contexts[game["source_key"], game["source_item_id"]]
                 outcome = _rank_outcome(
                     game,
@@ -2582,7 +2636,7 @@ def _apply_manifest_ranks(
                     "rank_fact_id": values["rank_fact_id"],
                 }
             )
-            if is_historical_snapshot(snapshot) and rank_dispositions is not None:
+            if requires_rank_disposition(snapshot) and rank_dispositions is not None:
                 context = contexts[game["source_key"], game["source_item_id"]]
                 outcome = _rank_outcome(game, side, album_id, context["binding"][side], "applied")
                 expected_rank_for_outcome(game, side, outcome)
@@ -3335,7 +3389,7 @@ def resolve_rank_publication_context(engine, manifest_sha256, receipt_sha256, *,
                 _check_source_receipts(conn, sources, resource=resource)
                 for fact in manifest["rank_facts"].values():
                     resource.remember_body(fact["evidence"]["grade"]["sgf_content"])
-                if any(is_historical_snapshot(s) for g in games for s in g["rank_snapshots"].values()):
+                if any(requires_rank_disposition(s) for g in games for s in g["rank_snapshots"].values()):
                     dispositions = _check_rank_dispositions(conn, manifest, artifact, resource=resource)
                     _require(dispositions is not None, "original v3 rank dispositions missing")
                 else:
@@ -3529,6 +3583,8 @@ def _rank_correction_sources(conn, manifest, *, check_cas, resource=None):
             conn.execute(
                 select(
                     KifuAlbum.id,
+                    KifuAlbum.black_player_id,
+                    KifuAlbum.white_player_id,
                     KifuAlbum.player_black,
                     KifuAlbum.player_white,
                     KifuAlbum.black_rank,
@@ -4103,7 +4159,7 @@ def _publish_prepared(
                         "manifest_sha256": manifest_hash,
                         "sources": receipts,
                         **({"rank_bindings": rank_bindings} if manifest["format"] == FORMAT_V2 else {}),
-                        **_source_dated_artifact_bindings(conn, manifest, results, resource),
+                        **_source_dated_artifact_bindings(conn, manifest, results, resource, rank_dispositions),
                         **(
                             {
                                 "basis_bindings": _manifest_basis_bindings(

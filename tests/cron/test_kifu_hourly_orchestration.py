@@ -930,3 +930,38 @@ async def test_source_dated_normal_preparation_test_prod_and_frozen_retry(tmp_pa
         stage.items(), engine=test_db, client=None, names=names, decision_store=stage, check_identities=identity_check
     )
     assert retried["games"][0]["rank_snapshots"] == frozen
+
+
+@pytest.mark.asyncio
+async def test_cached_incoming_original_vetoes_new_rank_without_refreezing_checkpoint(tmp_path):
+    from katrain.kifu_ingest import orchestration, ranks
+    from tests.web_ui.test_kifu_incremental_catalog import make_engine
+    from tests.web_ui.test_kifu_historical_rank_native import seed_prior
+    from tests.test_kifu_incremental_decision_resume import ReviewedNames, _qualified_target
+    from tests.test_kifu_source_dated_ranks import game, WHEN
+
+    engine = make_engine(tmp_path / "cached-veto.db")
+    seed_prior(engine, raw="8p", day="2026-10-08")
+    stage = Stage(tmp_path / "cached-veto-stage")
+    for value in (game("99001", day="2026-10-01", raw="9p"), game("99002")):
+        stage.remember(value["source_metadata"])
+        stage.save_sgf(value["source_item_id"], value["sgf_content"])
+    cached_game = await orchestration.derive_staged_record(stage.manifest["items"]["99001"])
+    cached_game["identities"] = {"black": {"canonical_name": "Black"}, "white": {"canonical_name": "White"}}
+    with engine.connect() as conn:
+        old = ranks.freeze_prepared_game_ranks(conn, [cached_game], matched_at=WHEN)[0]
+    stage.save_rank_decision(cached_game, old)
+    path = stage._rank_decision_path(cached_game, source_dated=True)[0]
+    original_bytes = path.read_bytes()
+    manifest = await orchestration.prepare_staged_games(
+        stage.items(),
+        engine=engine,
+        client=None,
+        names=ReviewedNames("cached-veto"),
+        decision_store=stage,
+        check_identities=_qualified_target,
+    )
+    by_source = {g["source_item_id"]: g for g in manifest["games"]}
+    assert by_source["99001"]["rank_snapshots"] == old["rank_snapshots"] and path.read_bytes() == original_bytes
+    fresh = by_source["99002"]["rank_snapshots"]["black"]
+    assert fresh["origin"] == "unknown" and fresh["source_proof"]["refusal_reason"] == "incoming_original_conflict"

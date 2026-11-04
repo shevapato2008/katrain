@@ -1010,3 +1010,36 @@ def test_retained_new_policy_cannot_lose_its_immutable_fact_link(tmp_path):
         )
     with pytest.raises(ValueError, match="fact"):
         publish(engine, source_dated_manifest(engine, "99002"))
+
+
+@pytest.mark.parametrize("excluded_day", ["2002-11-30", "1900-01-01"])
+def test_excluded_precise_root_date_preserves_literal_source_rank_without_inference_basis(tmp_path, excluded_day):
+    from katrain.kifu_ingest import ranks
+    from tests.web_ui.test_kifu_incremental_catalog import publish
+
+    engine = make_engine(tmp_path / ("excluded-root-" + excluded_day + ".db"))
+    value = game(day=excluded_day, dt=excluded_day, raw="8p")
+    with engine.connect() as conn:
+        frozen = ranks.freeze_prepared_game_ranks(conn, [value], matched_at=WHEN)[0]
+    black, white = (frozen["rank_snapshots"][side] for side in ("black", "white"))
+    assert (black["origin"], black["display_rank"], black["source_as_of"]) == ("source", "8p", None)
+    assert black["rank_fact_sha256"] is None and black["source_proof"]["basis"] is None
+    assert black["source_proof"]["target"]["day"] is None
+    assert black["source_proof"]["refusal_reason"] == "untrusted_target_date"
+    assert white["origin"] == "unknown" and white["source_proof"]["basis"] is None
+    # The exact root literal can remain an independent original observation;
+    # the excluded date never becomes this snapshot's inference authority.
+    observation = frozen["rank_observations"]["black"]
+    assert observation and frozen["rank_facts"][observation]["source_as_of"] == excluded_day
+    manifest = {
+        "format": ranks.FORMAT_V2,
+        "publication_key": "excluded-root-" + excluded_day,
+        "decisions": [],
+        "games": [{**value, **{k: frozen[k] for k in ("rank_snapshots", "rank_observations")}}],
+        "rank_facts": frozen["rank_facts"],
+    }
+    receipt = publish(engine, manifest)
+    assert publish(engine, manifest) == receipt
+    with engine.connect() as conn:
+        later = freeze(conn, game("99002"))["rank_snapshots"]["black"]
+    assert later["origin"] == "unknown" and later["source_proof"]["basis"] is None

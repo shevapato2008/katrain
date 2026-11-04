@@ -317,6 +317,8 @@ def freeze_prepared_game_ranks(conn, games, *, matched_at=None, incoming_games=N
                 s["origin"] == "historical_prior"
                 or s["source_proof"]["target"]["kind"] == "19x19_play_time"
                 or s["source_proof"]["refusal_reason"] == "incoming_original_conflict"
+                or bool(s["raw_rank"])
+                and s["source_proof"]["target"]["day"] is None
                 for s in candidate["rank_snapshots"].values()
             ):
                 frozen[i] = candidate

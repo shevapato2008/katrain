@@ -518,6 +518,10 @@ def freeze_source_dated_game_ranks(conn, games, *, matched_at=None, resource=Non
             if original["raw_rank"]:
                 fact = facts.get(original["rank_fact_sha256"])
                 reason = date_reason or (None if fact else "invalid_source_rank")
+                if date_reason and fact is not None and fact["source_as_of"] != target["day"]:
+                    # A precise literal DT can remain an original observation,
+                    # while an excluded inference date supplies no basis here.
+                    fact = None
             elif not reason:
                 if not owner or not pid:
                     reason = "unusable_identity"

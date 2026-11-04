@@ -137,6 +137,7 @@ async def derive_staged_record(item):
         "sgf_sha256": content_hash,
         "metadata": metadata,
         "source_metadata": item.get("metadata"),
+        "source_metadata_sha256": canonical_sha256(item.get("metadata")),
         "identities": {},
     }
 
@@ -202,7 +203,9 @@ def _historical_rank_decisions(engine, games):
     with engine.connect() as conn:
         if conn.dialect.name == "postgresql":
             conn.exec_driver_sql("SET TRANSACTION READ ONLY")
-        return freeze_historical_game_ranks(conn, games)
+        from katrain.kifu_ingest.ranks import freeze_prepared_game_ranks
+
+        return freeze_prepared_game_ranks(conn, games)
 
 
 async def _freeze_ranks(games, resolved, decision_store):

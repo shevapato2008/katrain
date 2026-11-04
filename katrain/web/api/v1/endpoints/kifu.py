@@ -1039,7 +1039,54 @@ def _rank_displays(record, black, white, snapshots):
         if row is not None:
             try:
                 snapshot = row["snapshot"]
-                if snapshot.get("version") == "kifu-rank-snapshot-v3":
+                if snapshot.get("policy_version") == "source-dated-rank-as-of-v1":
+                    from katrain.kifu_ingest.source_dated_ranks import validate_snapshot
+
+                    validate_snapshot(snapshot)
+                    ref = snapshot["source_ref"]
+                    owner = snapshots.get((record.id, "owners"), {})
+                    canonical = owner.get(f"{side}_canonical")
+                    expected_row = {
+                        key: row[key]
+                        for key in (
+                            "id",
+                            "album_id",
+                            "side",
+                            "rank_fact_id",
+                            "snapshot",
+                            "snapshot_sha256",
+                            "publication_key",
+                            "native_batch_id",
+                        )
+                    }
+                    if (
+                        row.get("_batch_status") == "applied"
+                        and row.get("_batch_publication_format") == "kifu-incremental-manifest-v2"
+                        and row.get("_batch_manifest_sha256") == row.get("_batch_sha256")
+                        and row.get("_batch_publication_key") == row["publication_key"]
+                        and row.get("_journal_after") == expected_row
+                        and row["album_id"] == record.id
+                        and row["side"] == side
+                        and row["snapshot_sha256"] == snapshot["content_sha256"]
+                        and (snapshot["rank_fact_sha256"] is None) == (row["rank_fact_id"] is None)
+                        and source is not None
+                        and ref
+                        == {
+                            "source_key": source["source_key"],
+                            "source_item_id": source["origin_path"]
+                            .removeprefix(f"data/kifu-album/{source['source_key']}/")
+                            .removesuffix(".sgf"),
+                            "sgf_sha256": hashlib.sha256(record.sgf_content.encode()).hexdigest(),
+                            "slot": side,
+                        }
+                        and record.source_path == f"data/kifu-album/{ref['source_key']}/{ref['source_item_id']}.sgf"
+                        and snapshot["player_ref"]
+                        == ({"canonical_name": canonical} if album[f"{side}_player_id"] else None)
+                        and (album[f"{side}_player_id"] is None or canonical is not None)
+                        and snapshot["raw_rank"] == (raw or "")
+                    ):
+                        rendered = display_rank_for_game_slot(snapshot)
+                elif snapshot.get("version") == "kifu-rank-snapshot-v3":
                     from katrain.web.kifu.historical_ranks import validate_rank_decision, validate_rank_source_metadata
 
                     validate_rank_decision(snapshot)

@@ -225,7 +225,12 @@ def _validate_context_schema(context, manifest_sha256, receipt_sha256):
     for slot in context["slots"]:
         if (
             not isinstance(slot, dict)
-            or set(slot) != slot_fields
+            or set(slot)
+            != (
+                slot_fields | {"successor_policy_version"}
+                if slot.get("successor_policy_version") == "source-dated-rank-as-of-v1"
+                else slot_fields
+            )
             or any(
                 not isinstance(slot[k], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", slot[k])
                 for k in ("source_key", "source_item_id")
@@ -255,19 +260,31 @@ def _validate_context_schema(context, manifest_sha256, receipt_sha256):
         ):
             raise ValueError("rank publication context expectation is invalid")
         source = expected["rank_source"]
+        source_dated = slot.get("successor_policy_version") == "source-dated-rank-as-of-v1"
         if (
             not isinstance(source, dict)
             or set(source)
-            != {
-                "policy_version",
-                "snapshot_sha256",
-                "rank_system",
-                "origin",
-                "source_ref",
-                "source_as_of",
-                "refusal_reason",
-            }
-            or source["policy_version"] != "historical-rank-as-of-v1"
+            != (
+                {
+                    "policy_version",
+                    "snapshot_sha256",
+                    "rank_system",
+                    "origin",
+                    "source_ref",
+                    "source_as_of",
+                    "refusal_reason",
+                }
+                | ({"target_date", "proof_sha256"} if source_dated else set())
+            )
+            or source["policy_version"]
+            != ("source-dated-rank-as-of-v1" if source_dated else "historical-rank-as-of-v1")
+            or source_dated
+            and (
+                not isinstance(source["proof_sha256"], str)
+                or not _SHA.fullmatch(source["proof_sha256"])
+                or source["target_date"] is not None
+                and not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", source["target_date"])
+            )
             or source["snapshot_sha256"] != slot["current_snapshot_sha256"]
             or source["origin"] != expected["rank_origin"]
             or source["rank_system"] not in (None, "professional_dan", "amateur_dan", "kyu", "dan_unspecified")
@@ -283,11 +300,19 @@ def _validate_context_schema(context, manifest_sha256, receipt_sha256):
         ref = source["source_ref"]
         if (
             not isinstance(ref, dict)
-            or set(ref) != {"source_key", "origin_path", "sgf_sha256", "slot"}
+            or set(ref)
+            != (
+                {"source_key", "source_item_id", "sgf_sha256", "slot"}
+                if source_dated
+                else {"source_key", "origin_path", "sgf_sha256", "slot"}
+            )
             or ref["source_key"] != slot["source_key"]
             or ref["slot"] != slot["side"]
-            or not isinstance(ref["origin_path"], str)
-            or not 0 < len(ref["origin_path"]) <= 1024
+            or (
+                ref.get("source_item_id") != slot["source_item_id"]
+                if source_dated
+                else not isinstance(ref["origin_path"], str) or not 0 < len(ref["origin_path"]) <= 1024
+            )
             or not isinstance(ref["sgf_sha256"], str)
             or not _SHA.fullmatch(ref["sgf_sha256"])
         ):
@@ -331,10 +356,15 @@ def _bound_current_ranks(manifest, receipt, context):
             game is None
             or ids[key] != slot["album_id"]
             or is_historical_snapshot(snapshot)
+            and slot.get("successor_policy_version") != "source-dated-rank-as-of-v1"
             or snapshot["content_sha256"] != slot["original_snapshot_sha256"]
             or slot["expected"]["rank_source"]["source_ref"]["sgf_sha256"] != game["sgf_sha256"]
-            or slot["expected"]["rank_source"]["source_ref"]["origin_path"]
-            != game.get("origin_path", f"data/kifu-album/{key[0]}/{key[1]}.sgf")
+            or (
+                slot["expected"]["rank_source"]["source_ref"].get("source_item_id") != key[1]
+                if slot.get("successor_policy_version") == "source-dated-rank-as-of-v1"
+                else slot["expected"]["rank_source"]["source_ref"]["origin_path"]
+                != game.get("origin_path", f"data/kifu-album/{key[0]}/{key[1]}.sgf")
+            )
         ):
             raise ValueError("rank publication context original slot binding changed")
         current[(*key, slot["side"])] = slot["expected"]

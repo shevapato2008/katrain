@@ -107,11 +107,11 @@ class Stage:
     def items(self):
         return list(self.manifest["items"].values())
 
-    def _rank_decision_path(self, game, *, historical=False):
+    def _rank_decision_path(self, game, *, historical=False, source_dated=False):
         from katrain.kifu_ingest.ranks import rank_decision_request
         from katrain.web.kifu.name_candidates import canonical_sha256
 
-        request = rank_decision_request(game, historical=historical)
+        request = rank_decision_request(game, historical=historical, source_dated=source_dated)
         digest = canonical_sha256(request)
         directory = self.root / "rank-snapshots"
         if directory.is_symlink() or directory.exists() and not directory.is_dir():
@@ -139,16 +139,16 @@ class Stage:
         """Load the entire immutable decision, including an explicit unknown."""
         # Historical checkpoints must be discovered before the new policy key;
         # an old unknown or current-profile decision is immutable on retry.
-        for historical in (False, True):
-            decision = self._load_rank_decision(game, historical=historical)
+        for historical, source_dated in ((False, False), (True, False), (False, True)):
+            decision = self._load_rank_decision(game, historical=historical, source_dated=source_dated)
             if decision is not None:
                 return decision
         return None
 
-    def _load_rank_decision(self, game, *, historical):
+    def _load_rank_decision(self, game, *, historical, source_dated=False):
         from katrain.web.kifu.name_candidates import canonical_sha256
 
-        path, request, digest = self._rank_decision_path(game, historical=historical)
+        path, request, digest = self._rank_decision_path(game, historical=historical, source_dated=source_dated)
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
@@ -185,8 +185,11 @@ class Stage:
 
         from katrain.kifu_ingest.ranks import is_historical_snapshot
 
+        from katrain.kifu_ingest.source_dated_ranks import is_source_dated_snapshot
+
+        source_dated = all(is_source_dated_snapshot(x) for x in decision.get("rank_snapshots", {}).values())
         historical = all(is_historical_snapshot(x) for x in decision.get("rank_snapshots", {}).values())
-        path, request, digest = self._rank_decision_path(game, historical=historical)
+        path, request, digest = self._rank_decision_path(game, historical=historical, source_dated=source_dated)
         existing = self.load_rank_decision(game)
         if existing is not None:
             if existing != decision:

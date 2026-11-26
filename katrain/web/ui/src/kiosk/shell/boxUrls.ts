@@ -7,10 +7,14 @@
 // 自己,所以**这个文件是全仓唯一持有这个地址的地方**;五子棋对应的那份是
 // `gomoku/ui/src/shell/loginTarget.ts`。2026-09-13 收编前,地址写在 `KioskLayout` 的
 // 主页键里(那时只有一个消费者;登录页要用第二次,再抄一遍迟早分叉)。
-const WIZARD_ORIGIN = 'http://127.0.0.1:8080';
+export function wizardOrigin(): string {
+  return typeof window !== 'undefined' && window.location.hostname === 'smartbox-ui.localhost'
+    ? 'http://smartbox-ui.localhost:8080'
+    : 'http://127.0.0.1:8080';
+}
 
 /** 「返回智星盒主页」的落点。 */
-export const LAUNCHER_URL = `${WIZARD_ORIGIN}/launcher`;
+export const LAUNCHER_URL = `${wizardOrigin()}/launcher`;
 
 /**
  * 「去登录」的落点。

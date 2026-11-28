@@ -118,10 +118,15 @@ function buildDiagnostic(t: GeometryTranslator, error?: string | null, stoppedPh
       detail: raw,
     };
   }
-  if (raw === 'led_clear_failed' || raw === 'baseline_frames_missing') {
+  if (raw === 'led_clear_failed' || raw === 'led_show_failed' || raw === 'baseline_frames_missing') {
+    const duringBaseline = stoppedPhase === 'building_baseline' || raw === 'baseline_frames_missing';
     return {
-      title: raw === 'led_clear_failed' ? t('vision:diagnostic_led_title', '灯没能全部熄灭') : t('vision:diagnostic_frames_title', '基线照片没拍够'),
-      body: t('vision:diagnostic_finish_body', '前面五个点都找到了，卡在最后一步。多半是灯带或摄像头这一刻掉线了。'),
+      title: raw === 'led_clear_failed' ? t('vision:diagnostic_led_title', '灯没能全部熄灭')
+        : raw === 'baseline_frames_missing' ? t('vision:diagnostic_frames_title', '基线照片没拍够')
+        : t('vision:diagnostic_failed_title', '这次标定没有完成'),
+      body: duringBaseline
+        ? t('vision:diagnostic_finish_body', '前面五个点都找到了，卡在最后一步。多半是灯带或摄像头这一刻掉线了。')
+        : t('vision:diagnostic_failed_body', '没有拿到能用的棋盘几何。'),
       action: t('vision:diagnostic_wiring_action', '检查灯带和摄像头的接线，再重新开始标定。'),
       detail: raw,
     };

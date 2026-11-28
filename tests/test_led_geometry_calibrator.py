@@ -41,14 +41,113 @@ def test_five_point_fit_checks_center_and_rejects_clumped_corners():
     assert fit_five_point_geometry(bad, frame_shape=(1080, 1920)).reason == "corner_geometry_invalid"
 
 
-def test_five_point_calibrator_only_flashes_five_positions():
+def _batch_calibrator(led, capture, **kwargs):
+    calibrator = FivePointLedGeometryCalibrator(led=led, capture=capture, **kwargs)
+    calibrator.anchor_roi = lambda row, col: (*capture.camera_points[(row, col)], 80)
+    return calibrator
+
+
+def test_five_point_batch_uses_the_same_fresh_dark_and_held_lit_frames(monkeypatch):
     led = FakeLed()
     capture = FakeCapture(led, _synthetic_camera_points())
-    calibrator = FivePointLedGeometryCalibrator(led=led, capture=capture)
-    calibrator.anchor_roi = lambda row, col: (*_synthetic_camera_points()[(row, col)], 80)
+    observed = []
+    pairs = []
+    detect = led_geometry_calibrator.detect_led_centroid
+
+    def record_pair(dark, lit, **kwargs):
+        pairs.append((dark, lit))
+        return detect(dark, lit, **kwargs)
+
+    def observe(row, col, point, color):
+        assert led.current is None
+        observed.append(((row, col), point, color))
+
+    monkeypatch.setattr(led_geometry_calibrator, "detect_led_centroid", record_pair)
+    result = _batch_calibrator(led, capture, anchor_observer=observe).calibrate()
+
+    assert result.ok, result.reason
+    assert led.shows == [(True, FIVE_POINT_ANCHORS)]
+    assert len(pairs) == len(observed) == 5
+    assert all(dark is pairs[0][0] and lit is pairs[0][1] for dark, lit in pairs)
+    assert [coord for coord, _point, _color in observed] == list(FIVE_POINT_ANCHORS)
+    for coord, point, color in observed:
+        assert np.linalg.norm(point - capture.camera_points[coord]) < 1
+        assert color == "green"
+    assert result.fit.max_residual < 1
+
+
+@pytest.mark.parametrize("quality", ["ambiguous", "missing", "center_mismatch"])
+def test_five_point_batch_discards_all_provisional_points_on_quality_failure(quality):
+    led = FakeLed()
+    observed = []
+
+    class UncertainBatchCapture(FakeCapture):
+        def _frame(self):
+            frame = super()._frame()
+            if self.led.active != FIVE_POINT_ANCHORS:
+                return frame
+            x, y = np.rint(self.camera_points[FIVE_POINT_ANCHORS[-1]]).astype(int)
+            if quality != "ambiguous":
+                cv2.circle(frame, (x, y), 8, (90, 90, 90), -1)
+            if quality != "missing":
+                cv2.circle(frame, (x + 30, y), 8, (90, 220, 90), -1)
+            return frame
+
+    capture = UncertainBatchCapture(led, _synthetic_camera_points())
+    calibrator = _batch_calibrator(
+        led, capture, anchor_observer=lambda row, col, *_args: observed.append(((row, col), len(led.shows))),
+    )
     result = calibrator.calibrate()
-    assert result.ok
-    assert [coord for coord, _rgb in led.attempts] == list(FIVE_POINT_ANCHORS)
+
+    assert result.ok, result.reason
+    assert led.shows == [(True, FIVE_POINT_ANCHORS), *((True, (coord,)) for coord in FIVE_POINT_ANCHORS)]
+    assert observed == [(coord, index) for index, coord in enumerate(FIVE_POINT_ANCHORS, start=2)]
+    assert led.current is None
+
+
+@pytest.mark.parametrize("fault", ["same_seq", "before_settle", "cancel", "camera_shape", "show_failed"])
+def test_five_point_batch_does_not_publish_untrusted_samples(fault):
+    led = FakeLed()
+    cancelled = Event()
+    observed = []
+
+    class InvalidBatchCapture(FakeCapture):
+        def grab_fresh(self, after_ts=None, settle_ms=150.0):
+            frame, seq, ts = super().grab_fresh(after_ts=after_ts, settle_ms=settle_ms)
+            if self.led.active != FIVE_POINT_ANCHORS or settle_ms != led_geometry_calibrator.HOLD_STEP_MS:
+                return frame, seq, ts
+            if fault == "same_seq":
+                seq -= 1
+            elif fault == "before_settle":
+                ts = after_ts + settle_ms / 1000.0
+            elif fault == "cancel":
+                cancelled.set()
+            elif fault == "camera_shape":
+                frame = frame[1:]
+            return frame, seq, ts
+
+    if fault == "show_failed":
+        show = led.set_rgb_points
+
+        def failed_show(points, *, strict=False):
+            show(points, strict=strict)
+            return {"ok": False, "shown_at": None}
+
+        led.set_rgb_points = failed_show
+
+    capture = InvalidBatchCapture(led, _synthetic_camera_points())
+    result = _batch_calibrator(
+        led,
+        capture,
+        cancel_event=cancelled,
+        anchor_observer=lambda *args: observed.append(args),
+    ).calibrate()
+
+    assert not result.ok and result.lock is None
+    assert result.reason == {"cancel": "cancelled", "show_failed": "led_show_failed"}.get(fault, "no_frames")
+    assert observed == []
+    assert led.shows == [(True, FIVE_POINT_ANCHORS)]
+    assert led.current is None
 
 
 @pytest.mark.parametrize("missing_led", [False, True])
@@ -104,7 +203,6 @@ def test_five_point_baseline_waits_for_shared_hub_preview_without_reflashing():
     hub = CameraHub(CameraHubConfig(device_id=uuid.uuid4().hex), camera=PreviewCamera(led, points))
     hub.start()
     calibrator = FivePointLedGeometryCalibrator(led=led, capture=hub)
-    calibrator.anchor_roi = lambda row, col: (*points[(row, col)], 80)
     build_lock = calibrator._build_lock
 
     def before_capture(phase, _current, _total):
@@ -173,7 +271,6 @@ def test_five_point_baseline_retries_a_short_camera_burst(short_groups):
 
     capture = ShortGroupCapture(led, _synthetic_camera_points())
     calibrator = FivePointLedGeometryCalibrator(led=led, capture=capture)
-    calibrator.anchor_roi = lambda row, col: (*_synthetic_camera_points()[(row, col)], 80)
 
     def before_capture(current_phase, _current, _total):
         nonlocal phase
@@ -233,7 +330,6 @@ def test_five_point_rejects_untrusted_capture_frames(fault, stage):
         led=led, capture=capture,
         anchor_observer=lambda row, col, _point, _color: seen.append((row, col)),
     )
-    calibrator.anchor_roi = lambda row, col: (*_synthetic_camera_points()[(row, col)], 80)
 
     def before_capture(current_phase, _current, _total):
         nonlocal phase
@@ -269,7 +365,6 @@ def test_five_point_baseline_guards_before_the_next_capture():
 
     capture = TrackedCapture(led, _synthetic_camera_points())
     calibrator = FivePointLedGeometryCalibrator(led=led, capture=capture)
-    calibrator.anchor_roi = lambda row, col: (*_synthetic_camera_points()[(row, col)], 80)
     build_lock = calibrator._build_lock
 
     def before_capture(phase, _current, _total):
@@ -312,7 +407,6 @@ def test_five_point_cancel_from_dark_guard_does_not_light():
         led=led, capture=capture, cancel_event=cancel,
         anchor_observer=lambda row, col, _point, _color: seen.append((row, col)),
     )
-    calibrator.anchor_roi = lambda row, col: (*_synthetic_camera_points()[(row, col)], 80)
 
     def guard(_frame, dark):
         if dark and len(seen) == 2:
@@ -341,7 +435,6 @@ def test_five_point_cancel_before_anchor_confirmation(cancel_at, monkeypatch):
         led=led, capture=capture, cancel_event=cancel,
         anchor_observer=lambda row, col, _point, _color: seen.append((row, col)),
     )
-    calibrator.anchor_roi = lambda row, col: (*_synthetic_camera_points()[(row, col)], 80)
 
     def guard(_frame, dark):
         nonlocal lit_guards
@@ -381,7 +474,6 @@ def test_five_point_cancel_during_lock_build_does_not_succeed():
         led=led, capture=capture, cancel_event=cancel,
         anchor_observer=lambda row, col, _point, _color: seen.append((row, col)),
     )
-    calibrator.anchor_roi = lambda row, col: (*_synthetic_camera_points()[(row, col)], 80)
     build_lock = calibrator._build_lock
 
     def cancelling_build(*args):
@@ -404,7 +496,6 @@ def test_five_point_baseline_retries_shadow_held_out_failure_without_reflashing(
     led = FakeLed()
     capture = FakeCapture(led, _synthetic_camera_points())
     calibrator = FivePointLedGeometryCalibrator(led=led, capture=capture)
-    calibrator.anchor_roi = lambda row, col: (*_synthetic_camera_points()[(row, col)], 80)
     build_lock = calibrator._build_lock
     builds = 0
 
@@ -437,7 +528,6 @@ def test_five_point_interruption_retries_only_unconfirmed_position():
             interrupted = True
             raise CalibrationInterrupted("board_occluded")
 
-    calibrator.anchor_roi = lambda row, col: (*_synthetic_camera_points()[(row, col)], 80)
     calibrator.frame_guard = guard
     result = calibrator.calibrate()
     assert result.ok and interrupted
@@ -453,7 +543,6 @@ def test_five_point_retries_one_ambiguous_flash_without_discarding_confirmed_poi
         led=led, capture=capture,
         anchor_observer=lambda row, col, _point, _color: seen.append((row, col)),
     )
-    calibrator.anchor_roi = lambda row, col: (*_synthetic_camera_points()[(row, col)], 80)
     locate = calibrator._locate_anchor
     calls = []
 
@@ -555,18 +644,23 @@ class FakeLed:
     def __init__(self):
         self.current = None
         self.rgb = None
+        self.active = ()
+        self.shows = []
         self.clear_calls = 0
         self.attempts = []
 
     def clear(self, *, strict=False):
         self.current = None
         self.rgb = None
+        self.active = ()
         self.clear_calls += 1
         return {"ok": True, "shown_at": 1.0, "errors": []}
 
     def set_rgb_points(self, points, *, strict=False):
         self.current = (points[0]["row"], points[0]["col"])
         self.rgb = tuple(points[0]["rgb"])
+        self.active = tuple((point["row"], point["col"]) for point in points)
+        self.shows.append((strict, self.active))
         self.attempts.append((self.current, self.rgb))
         return {"ok": True, "shown_at": 2.0, "errors": []}
 
@@ -584,14 +678,13 @@ class FakeCapture:
         frame = np.full((900, 1000, 3), 90, np.uint8)
         if self.led.current is not None:
             is_green = self.led.rgb[0] == 0 and self.led.rgb[2] == 0 and self.led.rgb[1] > 0
-            if self.green_missing_for == self.led.current and is_green:
-                # 缺失是彻底的(两档亮度都拍不到),不是「暗处偏弱」——所以不受
-                # FLASH_LEVELS 影响,模拟绿色通道在这颗锚点上真的坏了。
-                return frame
-            x, y = self.camera_points[self.led.current]
             red, green, blue = self.led.rgb
             observed = tuple(220 if value else 90 for value in (blue, green, red))
-            cv2.circle(frame, (round(x), round(y)), 8, observed, -1)
+            for coord in self.led.active:
+                if self.green_missing_for == coord and is_green:
+                    continue
+                x, y = self.camera_points[coord]
+                cv2.circle(frame, (round(x), round(y)), 8, observed, -1)
         return frame
 
     def grab_fresh(self, after_ts=None, settle_ms=150.0):

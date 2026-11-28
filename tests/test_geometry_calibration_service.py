@@ -511,7 +511,7 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
     )
     hand = board.copy()
     cv2.ellipse(hand, (170, 305), (55, 42), 20, 0, 360, (160, 175, 190), -1)
-    if scenario in ("hand", "baseline"):
+    if scenario in ("hand", "baseline", "batch_hand"):
         # Exercise measurable movement, not the removed missing-grid prerequisite.
         # A local occlusion changes pixels without translating the board itself.
         hand = board.copy()
@@ -527,24 +527,28 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
     remaining_hand = 0
     baseline_samples = 0
     lit_samples = 0
+    batch_scenario = scenario.startswith("batch_")
 
     def record(kind, **details):
         events.append({"kind": kind, "status": service.status(), **details})
 
     class Led(FakeLed):
         current = None
+        active = ()
 
         def clear(self, *, strict=False):
             self.current = None
+            self.active = ()
             record("clear")
             return super().clear(strict=strict)
 
         def set_rgb_points(self, points, *, strict=False):
             nonlocal lit_samples
             assert strict
-            self.current = (points[0]["row"], points[0]["col"])
+            self.active = tuple((point["row"], point["col"]) for point in points)
+            self.current = self.active[0]
             lit_samples = 0
-            record("show", coord=self.current)
+            record("show", coord=self.current, active=self.active)
             return {"ok": True, "shown_at": time.monotonic(), "errors": []}
 
     class Capture(_LogicalBoardCapture):
@@ -558,6 +562,7 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
                 lit_samples += 1
             if not injected and (
                 scenario == "hand" and led.current == FIVE_POINT_ANCHORS[2]
+                or scenario == "batch_hand" and led.active == FIVE_POINT_ANCHORS and lit_samples == 2
                 or scenario == "baseline" and baseline_samples == 3
             ):
                 injected, remaining_hand = True, 4
@@ -567,7 +572,11 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
                 remaining_hand -= 1
             elif scenario == "shadow" and led.current == FIVE_POINT_ANCHORS[2] and lit_samples == 2:
                 frame, label = shadow.copy(), "shadow"
-            elif scenario in ("moved", "reflection_moved", "reflection_slow_moved", "reflection_board_moved") and baseline_samples >= 3:
+            elif scenario == "batch_moved_before_confirmation" and lit_samples >= 5 and not led.active:
+                frame, label = moved.copy(), "moved"
+            elif scenario in (
+                "moved", "batch_moved", "reflection_moved", "reflection_slow_moved", "reflection_board_moved",
+            ) and baseline_samples >= 3:
                 frame, label = moved.copy(), "moved"
                 if scenario == "reflection_slow_moved":
                     frame = cv2.warpAffine(board, np.float32([[1, 0, baseline_samples - 2], [0, 1, 0]]),
@@ -578,9 +587,9 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
                     frame = board.copy()
                     frame[mask.astype(bool)] = moved[mask.astype(bool)]
             if led.current is not None and label != "hand":
-                row, col = led.current
-                x, y = cv2.perspectiveTransform(np.float32([[[col, row]]]), physical_h)[0, 0]
-                cv2.circle(frame, (round(x), round(y)), 5, (40, 255, 40), -1)
+                for row, col in led.active:
+                    x, y = cv2.perspectiveTransform(np.float32([[[col, row]]]), physical_h)[0, 0]
+                    cv2.circle(frame, (round(x), round(y)), 5, (40, 255, 40), -1)
             record("capture", seq=seq, label=label, stability=checking_stability,
                    settle_ms=kwargs.get("settle_ms"), frame=frame)
             return frame, seq, ts
@@ -590,6 +599,15 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
 
     def factory(**kwargs):
         calibrator = FivePointLedGeometryCalibrator(**kwargs)
+        if not batch_scenario:
+            configure_live = calibrator.configure_live
+
+            def configure_without_center_roi(**callbacks):
+                anchor_roi = callbacks["anchor_roi"]
+                callbacks["anchor_roi"] = lambda row, col: None if (row, col) == (9, 9) else anchor_roi(row, col)
+                configure_live(**callbacks)
+
+            calibrator.configure_live = configure_without_center_roi
 
         def build_lock(fit, frames, detected, attempts):
             # Existing successful calibrator tests cover the real _build_lock. Keep
@@ -644,17 +662,21 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
     service._wait_stable, service._anchor_observed = wait, anchor
     try:
         service._run()
-        if scenario in ("moved", "reflection_moved", "reflection_slow_moved", "reflection_board_moved"):
+        if scenario in ("moved", "batch_moved", "batch_moved_before_confirmation",
+                        "reflection_moved", "reflection_slow_moved", "reflection_board_moved"):
             assert service.status()["phase"] == "failed", service.status()
             assert service.status()["error"] == "board_moved"
-            assert service.status()["stopped_phase"] == "building_baseline"
+            expected_phase = "verifying" if scenario == "batch_moved_before_confirmation" else "building_baseline"
+            assert service.status()["stopped_phase"] == expected_phase
             assert service.current_lock is prior_lock
             assert len(builds) == 0
             assert not any(event["kind"] == "publish" for event in events)
             if prior_lock is not None:
                 with pytest.raises(ValueError, match="no longer matches the moved board"):
                     service.confirm_existing()
-            assert [event["coord"] for event in events if event["kind"] == "show"] == list(FIVE_POINT_ANCHORS)
+            shows = [event["active"] for event in events if event["kind"] == "show"]
+            assert shows == ([FIVE_POINT_ANCHORS] if batch_scenario else [(coord,) for coord in FIVE_POINT_ANCHORS])
+            assert led.current is None
             return events, waits, builds
         assert service.status()["phase"] == "ready", service.status()
         assert service.current_lock is lock
@@ -767,6 +789,57 @@ def test_moved_baseline_invalidates_prior_ready_lock_before_resuming_worker(tmp_
     assert degraded[0]["status"]["lock_moved"] is True
     assert degraded[0]["status"]["capabilities"]["geometry_ready"] is False
     assert resumed[0]["worker_geometry"] is None
+
+
+
+def test_live_five_point_batch_confirms_all_anchors_after_a_clean_post_clear_frame(tmp_path):
+    events, _waits, _builds = _run_five_point_live_chain(tmp_path, "batch_stable")
+    shows = [event for event in events if event["kind"] == "show"]
+    assert [event["active"] for event in shows] == [FIVE_POINT_ANCHORS]
+    show = events.index(shows[0])
+    captures = events[show + 1:show + 6]
+    assert all(event["kind"] == "capture" and not event["stability"] for event in captures)
+    assert all(event["status"]["detected_anchors"] == [] for event in captures)
+    first_anchor = next(i for i, event in enumerate(events) if event["kind"] == "anchor")
+    assert [event["kind"] for event in events[show + 6:first_anchor]] == ["clear", "capture"]
+
+
+def test_live_five_point_batch_obstruction_recovers_with_fresh_serial_points(tmp_path, monkeypatch):
+    from katrain.vision.calibration_stability import CalibrationStabilityGate
+
+    roi_gates = []
+    anchor_roi = CalibrationStabilityGate.anchor_roi
+
+    def tracked_roi(gate, row, col):
+        roi_gates.append(gate)
+        return anchor_roi(gate, row, col)
+
+    monkeypatch.setattr(CalibrationStabilityGate, "anchor_roi", tracked_roi)
+    events, waits, _builds = _run_five_point_live_chain(tmp_path, "batch_hand")
+    show_indices = [index for index, event in enumerate(events) if event["kind"] == "show"]
+    assert [events[index]["active"] for index in show_indices] == [
+        FIVE_POINT_ANCHORS, *((coord,) for coord in FIVE_POINT_ANCHORS),
+    ]
+    recovery = events[show_indices[0]:show_indices[1]]
+    first_hand = next(index for index, event in enumerate(recovery) if event.get("label") == "hand")
+    assert recovery[first_hand + 1]["kind"] == "clear"
+    assert recovery[first_hand + 1]["status"]["pause_reason"] == "board_motion"
+    assert all(event["status"]["detected_anchors"] == [] for event in recovery)
+    assert waits[3][4] is not waits[2][4]
+    assert waits[3][3] >= waits[3][4].required_frames + 1
+    assert roi_gates[-5:] == [waits[3][4]] * 5
+
+
+@pytest.mark.parametrize("scenario", ["batch_moved_before_confirmation", "batch_moved"])
+def test_live_five_point_batch_rejects_displacement_before_baseline_commit(tmp_path, scenario):
+    events, _waits, builds = _run_five_point_live_chain(tmp_path, scenario, prior_lock=object())
+    assert builds == []
+    assert any(event.get("label") == "moved" for event in events)
+    assert any(event["kind"] == "degraded" for event in events)
+    if scenario == "batch_moved_before_confirmation":
+        assert not any(event["kind"] == "anchor" for event in events)
+    else:
+        assert [event["coord"] for event in events if event["kind"] == "anchor"] == list(FIVE_POINT_ANCHORS)
 
 
 def test_live_calibration_reuses_stability_between_all_five_points_and_baseline(tmp_path):

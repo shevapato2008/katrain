@@ -974,6 +974,19 @@ class GeometryCalibrationService:
                 if gate is not None:
                     gate.confirm_anchor(row, col, point)
 
+            def confirm_batch_reference(before, after):
+                reason = gate.prepare_batch_confirmation(before, after)
+                if reason == "board_moved":
+                    raise CalibrationBoardMoved(reason)
+                if reason is not None:
+                    raise CalibrationInterrupted(reason)
+
+            def reset_batch_reference():
+                nonlocal gate
+                # The rejected batch has no confirmed anchors. Reacquire a
+                # stable grid without reusing its motion or corner history.
+                gate = CalibrationStabilityGate()
+
             calibrator = self.calibrator_factory(
                 led=self.led,
                 capture=self.capture,
@@ -987,9 +1000,14 @@ class GeometryCalibrationService:
                 calibrator.configure_live(
                     before_capture=lambda phase, current, _total: self._wait_stable(gate, phase, current, reset=False),
                     frame_guard=lambda frame, dark: self._guard_live_frame(gate, frame, dark),
-                    anchor_roi=gate.anchor_roi,
+                    anchor_roi=lambda row, col: gate.anchor_roi(row, col),
                     on_lighting=lambda reason: self._wait_lighting(reason, gate),
                 )
+                if hasattr(calibrator, "configure_batch"):
+                    calibrator.configure_batch(
+                        confirm_reference=confirm_batch_reference,
+                        reset_reference=reset_batch_reference,
+                    )
             self._progress("converging_exposure", 0, 5)
             self._converge_exposure()
             if hasattr(calibrator, "configure_live"):

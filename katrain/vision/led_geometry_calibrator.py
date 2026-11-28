@@ -101,6 +101,10 @@ class _CalibrationCancelled(RuntimeError):
     """Stop five-point capture without retrying the current sample."""
 
 
+class _LedCaptureFailed(RuntimeError):
+    """A strict lighting command failed to return a usable SHOW acknowledgement."""
+
+
 @dataclass(frozen=True)
 class LedCentroidResult:
     ok: bool
@@ -687,12 +691,18 @@ class FivePointLedGeometryCalibrator(LedGeometryCalibrator):
         self.frame_guard = lambda _frame, _dark: None
         self.anchor_roi = lambda _row, _col: None
         self.on_lighting = lambda _reason: None
+        self.confirm_batch_reference = lambda _before, _after: None
+        self.reset_batch_reference = lambda: None
 
     def configure_live(self, *, before_capture, frame_guard, anchor_roi, on_lighting):
         self.before_capture = before_capture
         self.frame_guard = frame_guard
         self.anchor_roi = anchor_roi
         self.on_lighting = on_lighting
+
+    def configure_batch(self, *, confirm_reference, reset_reference):
+        self.confirm_batch_reference = confirm_reference
+        self.reset_batch_reference = reset_reference
 
     def _guard_frame(self, frame: np.ndarray, *, dark: bool) -> None:
         self.frame_guard(frame, dark)
@@ -708,7 +718,9 @@ class FivePointLedGeometryCalibrator(LedGeometryCalibrator):
         self._check_cancel()
         if (
             frame is None
+            or (self._frame_shape is not None and frame.shape != self._frame_shape)
             or not isinstance(seq, (int, np.integer))
+            or isinstance(seq, (bool, np.bool_))
             or seq <= self._last_frame_seq
             or not isinstance(ts, (int, float, np.integer, np.floating))
             or not np.isfinite(ts)
@@ -716,56 +728,171 @@ class FivePointLedGeometryCalibrator(LedGeometryCalibrator):
         ):
             raise _UntrustedFrame()
         self._last_frame_seq, self._last_frame_ts = seq, ts
-        self._frame_shape = frame.shape[:2]
+        self._frame_shape = frame.shape
         return frame, seq, ts
 
-    def calibrate(self) -> CalibrationResult:
+    def _batch_rois(self):
+        rois = []
+        for row, col in self.anchors:
+            roi = self.anchor_roi(row, col)
+            if roi is None or not np.isfinite(roi).all() or roi[2] <= 0:
+                return None
+            # The detector rasterizes these circles. Check the same integer
+            # centers and radii so two ROIs cannot claim the same bright pixel.
+            x, y, radius = (round(value) for value in roi)
+            if self._frame_shape is not None:
+                height, width = self._frame_shape[:2]
+                if not (0 <= x < width and 0 <= y < height):
+                    return None
+            rois.append((x, y, max(1, radius)))
+        if any(
+            np.hypot(ax - bx, ay - by) <= ar + br
+            for (ax, ay, ar), (bx, by, br) in itertools.combinations(rois, 2)
+        ):
+            return None
+        return rois
+
+    @staticmethod
+    def _ack_time(response, failure):
+        shown_at = response.get("shown_at")
+        if (
+            not response.get("ok")
+            or not isinstance(shown_at, (int, float, np.integer, np.floating))
+            or isinstance(shown_at, (bool, np.bool_))
+            or not np.isfinite(shown_at)
+        ):
+            raise _LedCaptureFailed(failure)
+        return shown_at
+
+    def _clear_batch(self):
+        return self._ack_time(self.led.clear(strict=True), "led_clear_failed")
+
+    def _locate_batch(self, attempts):
+        started_at = time.monotonic()
+        total = len(self.anchors)
+        self.before_capture("flashing_corners", 0, total)
+        self._check_cancel()
+        dark, _, _ = self._grab_fresh(after_ts=self._clear_batch(), settle_ms=self.settle_ms)
+        self._guard_frame(dark, dark=True)
+        self._check_cancel()
+        rois = self._batch_rois()
+        if rois is None:
+            logger.info("geometry five-point batch lost trusted grid ROIs; using serial capture")
+            return None
+
+        channel, color = self.COLOR_CHANNELS[0]
+        level = self.FLASH_LEVELS[0]
+        rgb = self._rgb_for(channel, level)
+        shown = self.led.set_rgb_points(
+            [{"row": row, "col": col, "rgb": rgb} for row, col in self.anchors], strict=True,
+        )
+        lit, _, ts = self._grab_fresh(
+            after_ts=self._ack_time(shown, "led_show_failed"), settle_ms=self.settle_ms,
+        )
+        self._guard_frame(lit, dark=False)
+        held = self._hold_min(lit, ts)
+        cleared_at = self._clear_batch()
+        self._check_cancel()
+
+        self.progress("verifying", 0, total)
         detected = []
+        for (row, col), roi in zip(self.anchors, rois):
+            result = detect_led_centroid(dark, held, channel=channel, roi=roi)
+            self._check_cancel()
+            attempts.append({
+                "row": row, "col": col, "color": color, "level": level, "batch": True,
+                "ok": result.ok, "peak": result.peak, "area": result.area,
+                "margin": result.margin, "reason": result.reason,
+            })
+            if result.ok:
+                detected.append(((row, col), result.centroid))
+        fit = fit_five_point_geometry(detected, frame_shape=self._frame_shape, out_size=self.out_size)
+        self._check_cancel()
+        if not fit.ok:
+            issues = [entry["reason"] for entry in attempts if not entry["ok"]]
+            logger.info("geometry five-point batch rejected (%s, %s); using serial capture", fit.reason, issues)
+            return None
+
+        # Compare dark frames across the SHOW. The clean sample becomes the
+        # drift reference before the observer publishes the confirmed points.
+        clean, _, _ = self._grab_fresh(after_ts=cleared_at, settle_ms=self.settle_ms)
+        self.confirm_batch_reference(dark, clean)
+        self._guard_frame(clean, dark=True)
+        self._check_cancel()
+        for (row, col), point in detected:
+            self.anchor_observer(row, col, point, color)
+        logger.info(
+            "geometry five-point batch located in %.2fs, center residual %.2fpx",
+            time.monotonic() - started_at, fit.max_residual,
+        )
+        return detected, fit
+
+    def calibrate(self) -> CalibrationResult:
         attempts = []
         total = len(self.anchors)
         self._last_frame_seq, self._last_frame_ts = -1, float("-inf")
         self._frame_shape = None
         try:
-            for index, (row, col) in enumerate(self.anchors):
-                phase = "flashing_corners" if index < 4 else "verifying"
-                failed_flashes = 0
-                while not self.cancel_event.is_set():
-                    self.before_capture(phase, index, total)
-                    if self.cancel_event.is_set():
-                        break
-                    try:
-                        roi = self.anchor_roi(row, col)
-                        # Printed-grid localization is advisory. Without a trusted ROI,
-                        # use the existing full-frame LED difference and quality checks.
-                        point = self._locate_anchor(row, col, attempts, roi=roi)
-                    except LightingInterrupted as exc:
-                        self.led.clear(strict=True)
-                        self.on_lighting(exc.reason)
-                        continue
-                    except CalibrationInterrupted:
-                        self.led.clear(strict=True)
-                        continue
-                    if point is None:
-                        failed_flashes += 1
-                        if failed_flashes >= 2:
-                            return CalibrationResult(ok=False, reason=f"anchor_not_found:{row},{col}",
-                                                     attempts=tuple(attempts))
-                        logger.info("geometry anchor (%d,%d) unresolved; retrying the unconfirmed point", row, col)
-                        continue
+            self._check_cancel()
+            batch = None
+            if self._batch_rois() is None:
+                logger.info("geometry five-point batch needs distinct grid ROIs; using serial capture")
+            else:
+                try:
+                    batch = self._locate_batch(attempts)
+                except (CalibrationInterrupted, LightingInterrupted) as exc:
+                    self._clear_batch()
                     self._check_cancel()
-                    detected.append(((row, col), point))
-                    break
-                if self.cancel_event.is_set():
-                    return CalibrationResult(ok=False, reason="cancelled", attempts=tuple(attempts))
+                    if isinstance(exc, LightingInterrupted):
+                        self.on_lighting(exc.reason)
+                    logger.info("geometry five-point batch interrupted (%s); using serial capture", exc)
+                if batch is None:
+                    self.reset_batch_reference()
 
-            # The center was never included in the fit; it validates the four corners.
-            self._check_cancel()
-            if self._frame_shape is None:
-                return CalibrationResult(ok=False, reason="no_frames", attempts=tuple(attempts))
-            fit = fit_five_point_geometry(detected, frame_shape=self._frame_shape, out_size=self.out_size)
-            self._check_cancel()
-            if not fit.ok:
-                return CalibrationResult(ok=False, reason=fit.reason, fit=fit, attempts=tuple(attempts))
+            if batch is not None:
+                detected, fit = batch
+            else:
+                detected = []
+                for index, (row, col) in enumerate(self.anchors):
+                    phase = "flashing_corners" if index < 4 else "verifying"
+                    failed_flashes = 0
+                    while not self.cancel_event.is_set():
+                        self.before_capture(phase, index, total)
+                        if self.cancel_event.is_set():
+                            break
+                        try:
+                            roi = self.anchor_roi(row, col)
+                            # Printed-grid localization is advisory. Without a trusted ROI,
+                            # use the existing full-frame LED difference and quality checks.
+                            point = self._locate_anchor(row, col, attempts, roi=roi)
+                        except LightingInterrupted as exc:
+                            self.led.clear(strict=True)
+                            self.on_lighting(exc.reason)
+                            continue
+                        except CalibrationInterrupted:
+                            self.led.clear(strict=True)
+                            continue
+                        if point is None:
+                            failed_flashes += 1
+                            if failed_flashes >= 2:
+                                return CalibrationResult(ok=False, reason=f"anchor_not_found:{row},{col}",
+                                                         attempts=tuple(attempts))
+                            logger.info("geometry anchor (%d,%d) unresolved; retrying the unconfirmed point", row, col)
+                            continue
+                        self._check_cancel()
+                        detected.append(((row, col), point))
+                        break
+                    if self.cancel_event.is_set():
+                        return CalibrationResult(ok=False, reason="cancelled", attempts=tuple(attempts))
+
+                # The center was never included in the fit; it validates the four corners.
+                self._check_cancel()
+                if self._frame_shape is None:
+                    return CalibrationResult(ok=False, reason="no_frames", attempts=tuple(attempts))
+                fit = fit_five_point_geometry(detected, frame_shape=self._frame_shape, out_size=self.out_size)
+                self._check_cancel()
+                if not fit.ok:
+                    return CalibrationResult(ok=False, reason=fit.reason, fit=fit, attempts=tuple(attempts))
 
             baseline_failures = 0
             while not self.cancel_event.is_set():
@@ -820,6 +947,8 @@ class FivePointLedGeometryCalibrator(LedGeometryCalibrator):
             return CalibrationResult(ok=False, reason="cancelled", attempts=tuple(attempts))
         except _UntrustedFrame:
             return CalibrationResult(ok=False, reason="no_frames", attempts=tuple(attempts))
+        except _LedCaptureFailed as exc:
+            return CalibrationResult(ok=False, reason=str(exc), attempts=tuple(attempts))
         finally:
             try:
                 self.led.clear(strict=True)

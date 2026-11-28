@@ -134,20 +134,24 @@ class CalibrationStabilityGate:
         if point is not None and (row, col) in ((0, 0), (0, 18), (18, 18), (18, 0)):
             self._led_corners.append(np.asarray(point, np.float32) * self._frame_scale)
             if len(self._led_corners) == 4 and self._anchor_frame is not None:
-                from katrain.vision.geometry_drift import GeometryDriftMonitor
-
-                corners = np.asarray(self._led_corners, np.float32)
-                spacing = float(np.median(np.linalg.norm(np.roll(corners, -1, axis=0) - corners, axis=1))) / 18
-                height, width = self._anchor_frame.shape[:2]
-                x0, y0 = np.maximum(np.floor(corners.min(axis=0)).astype(int), 0)
-                x1, y1 = np.minimum(np.ceil(corners.max(axis=0)).astype(int) + 1, (width, height))
-                if x1 <= x0 or y1 <= y0:
-                    return  # final corner geometry validation will reject invalid points
-                self._led_bounds = (x0, y0, x1, y1)
-                self._led_drift = GeometryDriftMonitor(
-                    self._anchor_frame[y0:y1, x0:x1], cell_spacing_px=spacing,
-                    threshold_cells=0.25, consecutive_frames=1,
+                self._led_drift, self._led_bounds = self._drift_reference(
+                    self._anchor_frame, np.asarray(self._led_corners, np.float32),
                 )
+
+    @staticmethod
+    def _drift_reference(frame, corners):
+        from katrain.vision.geometry_drift import GeometryDriftMonitor
+
+        spacing = float(np.median(np.linalg.norm(np.roll(corners, -1, axis=0) - corners, axis=1))) / 18
+        height, width = frame.shape[:2]
+        x0, y0 = np.maximum(np.floor(corners.min(axis=0)).astype(int), 0)
+        x1, y1 = np.minimum(np.ceil(corners.max(axis=0)).astype(int) + 1, (width, height))
+        if x1 <= x0 or y1 <= y0:
+            return None, None
+        monitor = GeometryDriftMonitor(
+            frame[y0:y1, x0:x1], cell_spacing_px=spacing, threshold_cells=0.25, consecutive_frames=1,
+        )
+        return monitor, (x0, y0, x1, y1)
 
     def _led_displaced(self, small: np.ndarray) -> bool:
         if self._led_drift is None:
@@ -161,11 +165,40 @@ class CalibrationStabilityGate:
             return True
         if self.anchor_quad is None or self.quad is None:
             return False
-        edges = np.linalg.norm(np.roll(self.anchor_quad, -1, axis=0) - self.anchor_quad, axis=1)
+        return self._quad_displaced(self.anchor_quad, self.quad)
+
+    @staticmethod
+    def _quad_displaced(reference: np.ndarray, current: np.ndarray) -> bool:
+        edges = np.linalg.norm(np.roll(reference, -1, axis=0) - reference, axis=1)
         cell_px = float(np.median(edges)) / 18.0
-        # One corner can jump a few pixels when an LED or passing shadow changes
-        # the contour; a moved board shifts multiple corners together.
-        return bool(np.median(np.linalg.norm(self.quad - self.anchor_quad, axis=1)) > 0.25 * cell_px)
+        # One contour corner can jump when an LED or passing shadow changes
+        # the outline. Board shifts move multiple corners together.
+        return bool(np.median(np.linalg.norm(current - reference, axis=1)) > 0.25 * cell_px)
+
+    def prepare_batch_confirmation(self, before: np.ndarray, after: np.ndarray) -> str | None:
+        """Compare dark references across the full flash before confirming any anchor."""
+        reference_quad = find_visible_grid(before)
+        if reference_quad is None:
+            return "grid_not_visible"
+        current_quad = find_visible_grid(after, reference_quad)
+        if current_quad is None:
+            return "grid_not_visible"
+        if self._quad_displaced(reference_quad, current_quad):
+            return "board_moved"
+
+        reference = self._small(before)
+        monitor, bounds = self._drift_reference(reference, reference_quad * (reference.shape[1] / before.shape[1]))
+        if monitor is not None:
+            x0, y0, x1, y1 = bounds
+            if monitor.update(self._small(after)[y0:y1, x0:x1]).degraded:
+                return "board_moved"
+
+        # Compare the next dark guard with the first dark frame. Five LEDs
+        # turning off should not count as motion or enter the drift reference.
+        self.quad = current_quad
+        self.capture_motion.reset()
+        self.capture_motion.is_stable_with_regions(reference)
+        return None
 
     @staticmethod
     def _board_mask(small: np.ndarray, frame: np.ndarray, quad: np.ndarray | None) -> np.ndarray | None:

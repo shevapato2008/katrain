@@ -196,6 +196,18 @@ describe('屏 26 棋盘标定', () => {
     expect(screen.queryByText(/失败时给/)).toBeNull();
   });
 
+  it.each(['led_clear_failed', 'led_show_failed'])('五点定位的 %s 未显示五点完成', (error) => {
+    status = {
+      ...status, phase: 'failed', stopped_phase: 'verifying', error,
+      progress: { current: 0, total: 5 }, detected_anchors: [],
+    };
+    renderScreen();
+    expect(steps().map((s) => s.getAttribute('data-state'))).toEqual(['done', 'done', 'bad', 'todo']);
+    expect(screen.getByTestId('geometry-diagnostic-card')).toHaveTextContent('检查灯带和摄像头的接线');
+    expect(screen.getByTestId('geometry-diagnostic-card')).not.toHaveTextContent('前面五个点都找到了');
+    expect(screen.queryByText('5 / 5 已定位')).toBeNull();
+  });
+
   it('几何失效(degraded)走同一张诊断卡,不另开一种形状', () => {
     status = { ...status, phase: 'degraded' };
     renderScreen();

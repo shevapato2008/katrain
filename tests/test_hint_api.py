@@ -51,6 +51,13 @@ class FakeOrch:
     def __init__(self):
         self.shown = None
         self.owner = None
+        self.revoked = []
+
+    def revoke_ranked_hint(self, *, owner):
+        if self.owner != owner:
+            return False
+        self.revoked.append(owner)
+        return True
 
     async def show_ranked_hint(self, points, *, owner, position_is_current, report=False, replace_owner=None):
         assert position_is_current()
@@ -332,10 +339,12 @@ def test_paid_show_reuses_owned_result_matching_current_fingerprint(monkeypatch)
     assert not c.app.state.router.payloads
 
     # Once the receipt no longer identifies the authorized cursor, it cannot write the lamps.
+    previous_owner = c.app.state.physical_play.owner
     receipt["fingerprint"] = "0" * 64
     lease["revision"] += 1
     response = c.post("/hint/show", json=source, headers=headers)
     assert response.status_code == 409
+    assert c.app.state.physical_play.revoked == [previous_owner]
 
 
 def test_strict_box_requires_current_signed_identity_and_local_origin(monkeypatch):

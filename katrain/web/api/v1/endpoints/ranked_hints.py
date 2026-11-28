@@ -136,10 +136,20 @@ def capture_live_position(state, session_id, session, lease: LiveHintLease) -> L
 
 def begin_hint(request, user, lease: HintLease, source: tuple) -> HintIntent | None:
     state = request.app.state
-    if getattr(state, "physical_play", None) is None or not hint_transport_allowed(request):
+    orchestrator = getattr(state, "physical_play", None)
+    if orchestrator is None or not hint_transport_allowed(request):
         return None
     principal = hint_principal(request, user)
-    return hint_registry(state).begin((principal, lease.channel), lease.revision, source)
+    registry = hint_registry(state)
+    channel = (principal, lease.channel)
+    intent = registry.begin(channel, lease.revision, source)
+    if intent is not None:
+        # The new request may reach us before the old request's dismiss. Fence
+        # the old SHOW before using any await to resolve the new candidates.
+        previous = registry.submitted_owner(channel)
+        if previous is not None:
+            orchestrator.revoke_ranked_hint(owner=previous)
+    return intent
 
 
 async def deliver_hint(request, intent, points, position_is_current, *, report=False) -> bool:

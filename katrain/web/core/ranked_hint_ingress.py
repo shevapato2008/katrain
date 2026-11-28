@@ -55,6 +55,10 @@ class HintIntents:
         state = self._channels.get(intent.channel)
         return state is not None and state.intent is intent
 
+    def submitted_owner(self, channel: Channel) -> Owner | None:
+        state = self._channels.get(channel)
+        return state.submitted.owner if state is not None and state.submitted is not None else None
+
     def prepare(self, intent: HintIntent) -> Owner | None:
         state = self._channels[intent.channel]
         previous = state.submitted

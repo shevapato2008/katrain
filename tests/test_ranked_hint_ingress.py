@@ -98,3 +98,30 @@ async def test_report_hints_stay_off_during_recalibration_with_a_saved_geometry(
     calibrating = False
     assert await hint._report_hint(request, source, object(), None, None) is False
     assert calls == ["begin", "deliver"]
+
+
+def test_new_revision_synchronously_revokes_the_submitted_owner(monkeypatch):
+    from types import SimpleNamespace
+
+    from katrain.web.api.v1.endpoints import ranked_hints
+
+    revoked = []
+    orchestrator = SimpleNamespace(revoke_ranked_hint=lambda *, owner: revoked.append(owner))
+    state = SimpleNamespace(physical_play=orchestrator)
+    request = SimpleNamespace(app=SimpleNamespace(state=state))
+    user = SimpleNamespace(id=12)
+    channel = uuid4()
+    monkeypatch.setattr(ranked_hints, "hint_transport_allowed", lambda _: True)
+    monkeypatch.setattr(ranked_hints, "strict_box_sso_enabled", lambda: False)
+
+    first_lease = ranked_hints.HintLease(channel=channel, revision=1)
+    first = ranked_hints.begin_hint(request, user, first_lease, ("personal", 123))
+    state.hint_intents.prepare(first)
+    second_lease = ranked_hints.HintLease(channel=channel, revision=2)
+
+    second = ranked_hints.begin_hint(request, user, second_lease, ("professional", 456))
+
+    assert revoked == [first.owner]
+    assert state.hint_intents.current(second)
+    assert ranked_hints.begin_hint(request, user, first_lease, ("personal", 123)) is None
+    assert revoked == [first.owner]

@@ -1040,7 +1040,8 @@ def test_terminal_history_releases_recovery_but_counting_keeps_it():
             assert led.calls[-1] == ("clear",)
 
 
-def test_ranked_hint_waits_for_dark_show_before_releasing_vision():
+@pytest.mark.parametrize("trigger", ["motion", "dismiss_during_show", "failed_blackout"])
+def test_ranked_hint_waits_for_dark_show_before_releasing_vision(trigger):
     import threading
     from types import SimpleNamespace
 
@@ -1048,6 +1049,7 @@ def test_ranked_hint_waits_for_dark_show_before_releasing_vision():
         token = None
         sensed = False
         finished = None
+        deferred = None
 
         def begin_hint_lighting(self, token, points):
             self.token = token
@@ -1059,6 +1061,10 @@ def test_ranked_hint_waits_for_dark_show_before_releasing_vision():
 
         def hint_lighting_shown(self, token, *, shown_at):
             assert self.token == token
+
+        def defer_hint_blackout(self, token, *, attempted_at, connection_generation):
+            assert self.token == token
+            self.deferred = (attempted_at, connection_generation)
 
         def finish_hint_lighting(self, token, *, shown_at, dark):
             assert self.token == token
@@ -1072,6 +1078,10 @@ def test_ranked_hint_waits_for_dark_show_before_releasing_vision():
             self.clearing = threading.Event()
             self.ack = threading.Event()
             self.shown_at = None
+            self.showing = threading.Event()
+            self.send_show = threading.Event()
+            self.revoked = threading.Event()
+            self.clear_attempts = 0
 
         def claim_hint(self, owner):
             self.owner = SimpleNamespace(owner=owner, connection_generation=1)
@@ -1080,15 +1090,27 @@ def test_ranked_hint_waits_for_dark_show_before_releasing_vision():
         def hint_is_current(self, hint):
             return self.owner is hint
 
+        def freeze_hint(self, hint):
+            if hint is self.owner:
+                self.revoked.set()
+
         def set_points(self, points, *, strict=False, hint=None, preserve_hint=False):
             assert hint is self.owner and strict
+            if trigger == "dismiss_during_show":
+                self.showing.set()
+                assert self.send_show.wait(1)
+                if self.revoked.is_set():
+                    return {"ok": False, "shown_at": None}
             self.calls.append(("set_points", points))
             return {"ok": True, "shown_at": time.monotonic()}
 
         def clear(self, *, strict=False, hint=None, preserve_hint=False):
             assert hint is self.owner and strict
+            self.clear_attempts += 1
             self.clearing.set()
             assert self.ack.wait(1)
+            if trigger == "failed_blackout":
+                return {"ok": False, "shown_at": None}
             self.shown_at = time.monotonic()
             return {"ok": True, "shown_at": self.shown_at}
 
@@ -1102,7 +1124,10 @@ def test_ranked_hint_waits_for_dark_show_before_releasing_vision():
                 shown_at=self.shown_at,
             )
 
-        def release_hint(self, hint):
+        def hint_recovery_blackout_at(self, **kwargs):
+            return self.shown_at
+
+        def release_hint(self, hint, *, blackout_verified=True):
             assert self.owner is hint
             self.owner = None
 
@@ -1110,7 +1135,23 @@ def test_ranked_hint_waits_for_dark_show_before_releasing_vision():
         orch, _, _, _ = _orch(clock=time.monotonic)
         orch._led = led = RankedLed()
         orch._vision = vision = RankedVision()
-        assert await orch.show_ranked_hint([(9, 3), (11, 12)], owner="new", position_is_current=lambda: True)
+        orch.HINT_TAKEOVER_ACK_S = 0.03
+        show = asyncio.create_task(
+            orch.show_ranked_hint([(9, 3), (11, 12)], owner="new", position_is_current=lambda: True)
+        )
+        if trigger == "dismiss_during_show":
+            assert await asyncio.to_thread(led.showing.wait, 0.5)
+            dismiss = asyncio.create_task(orch.dismiss_ranked_hint(owner="new"))
+            revoked_before_show = await asyncio.to_thread(led.revoked.wait, 0.2)
+            led.ack.set()
+            led.send_show.set()
+            assert revoked_before_show
+            assert not await show
+            assert await dismiss
+            assert not led.calls
+            return
+
+        assert await show
         assert not vision.paused
         assert led.calls == [
             (
@@ -1129,7 +1170,46 @@ def test_ranked_hint_waits_for_dark_show_before_releasing_vision():
         assert vision.finished is None and vision.lit == [(9, 3), (11, 12)]
         led.ack.set()
         await orch._ranked_hint_task
-        assert vision.finished == (led.shown_at, True) and vision.lit == []
+        if trigger == "failed_blackout":
+            assert vision.finished is None and vision.deferred is not None
+            assert vision.lit == [(9, 3), (11, 12)]
+            assert led.clear_attempts == 2
+        else:
+            assert vision.finished == (led.shown_at, True) and vision.lit == []
         assert led.owner is None
 
     asyncio.run(run())
+
+
+def test_game_state_commit_revokes_ranked_hint_without_entering_its_position_validator():
+    import threading
+    from types import SimpleNamespace
+
+    orch, led, _, _ = _orch()
+    runtime_commit = threading.Lock()
+    validators_called = []
+    revoked = []
+
+    def position_is_current():
+        validators_called.append(runtime_commit.locked())
+        return True
+
+    hint = SimpleNamespace(
+        revoked=False,
+        report=False,
+        binding="s1",
+        source=None,
+        lighting=object(),
+        position_is_current=position_is_current,
+        state_identity=("g1", 1001),
+    )
+    orch._ranked_hint = hint
+    orch._latest_state = {**state([]), "game_id": "g1"}
+    led.freeze_hint = revoked.append
+    with runtime_commit:
+        orch.on_game_state({**state([]), "game_id": "g1"})
+        assert not hint.revoked
+        orch.on_game_state({**state([], current_node_id=1002), "game_id": "g1"})
+
+    assert validators_called == []
+    assert hint.revoked and revoked == [hint.lighting]

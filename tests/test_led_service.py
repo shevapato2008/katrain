@@ -2269,3 +2269,100 @@ def test_physical_writer_takes_over_ranked_guidance_and_rejects_old_clear(takeov
         assert serial.written.count("SHOW") == before
     finally:
         service.stop()
+
+
+def test_revoking_hint_rejects_late_show_but_allows_exact_owner_blackout():
+    service, serial = _make_service(clock=time.monotonic)
+    service.start()
+    try:
+        owner = service.claim_hint("pending")
+        service.freeze_hint(owner)
+        assert not service.set_points([{"row": 9, "col": 3, "color": "red"}], strict=True, hint=owner)["ok"]
+        assert not serial.seti_lines()
+        assert service.clear(strict=True, hint=owner)["shown_at"] is not None
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("revocation_point", ["drain", "show"])
+def test_revocation_at_the_serial_boundary_prevents_late_show(revocation_point):
+    service, serial, _ = _reference_dark_service()
+    try:
+        owner = service.claim_hint("pending")
+        assert service.set_points([{"row": 9, "col": 3, "color": "red"}], hint=owner)["ok"]
+        batch = service._queue.get_nowait()
+        before = serial.written.count("SHOW")
+        drain = service._drain_prewrite_input
+        send = service._send_and_ack
+
+        def revoke_while_draining():
+            drain()
+            if serial.seti_lines():
+                service.freeze_hint(owner)
+
+        def revoke_before_write(command, **kwargs):
+            if command == "SHOW":
+                service.freeze_hint(owner)
+            return send(command, **kwargs)
+
+        if revocation_point == "drain":
+            service._drain_prewrite_input = revoke_while_draining
+        else:
+            service._send_and_ack = revoke_before_write
+        service._run_batch(batch)
+
+        assert serial.seti_lines()
+        assert serial.written.count("SHOW") == before
+        assert not batch.result["ok"]
+    finally:
+        service._close_serial()
+
+
+def test_hint_blackout_recovery_requires_new_connection_to_ack_its_startup_clear():
+    service, serial, clock = _reference_dark_service()
+    before = service.reference_lighting_snapshot()
+    service._close_serial()
+    assert (
+        service.hint_recovery_blackout_at(attempted_at=clock(), connection_generation=before.connection_generation)
+        is None
+    )
+
+    after = clock()
+    clock.advance(1.0)
+    fresh = LinkSerial(_link_line(), clock)
+    fresh._buf.append(b"READY\n")
+    service._serial_factory = lambda: fresh
+    try:
+        service._open_serial()
+        assert not service.reference_lighting_snapshot().all_dark
+        assert (
+            service.hint_recovery_blackout_at(attempted_at=after, connection_generation=before.connection_generation)
+            == clock()
+        )
+        assert fresh.written == ["CLEAR", "SHOW", "BRIGHT 255"]
+    finally:
+        service._close_serial()
+
+
+def test_panel_link_recovery_retries_ranked_blackout_without_relighting_guidance():
+    service, serial, clock = _reference_dark_service()
+    attempted_at = clock()
+    owner = service.claim_hint("ranked")
+    lifetime = {"attempted_at": attempted_at, "connection_generation": owner.connection_generation}
+    service.set_points([{"row": 9, "col": 3, "color": "red"}], hint=owner)
+    service._run_batch(service._queue.get_nowait())
+
+    serial.response = _link_line("OPEN", "ABSENT", "DOWN")
+    clock.advance(1.0)
+    service._poll_board_link()
+    assert not service.hint_is_current(owner)
+    service.clear()
+    service._run_batch(service._queue.get_nowait())
+    assert service.hint_recovery_blackout_at(**lifetime) is None
+
+    serial.response = _link_line()
+    clock.advance(1.0)
+    service._poll_board_link()
+    assert serial.written[-3:] == ["LINK", "CLEAR", "SHOW"]
+    assert service.hint_recovery_blackout_at(**lifetime) == clock()
+    service._close_serial()

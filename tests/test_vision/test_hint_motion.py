@@ -75,3 +75,40 @@ def test_unlit_confirmation_rejects_ack_old_frames_duplicates_and_old_tokens():
     assert gate.allows_frame(camera_seq=52, camera_ts=12.1)
     assert not gate.allows_frame(camera_seq=52, camera_ts=12.1)
     assert gate.allows_frame(camera_seq=53, camera_ts=12.2)
+
+
+def test_unknown_blackout_retains_the_move_fence_until_proven_dark():
+    from katrain.vision.gating import HintObservationGate
+
+    gate = HintObservationGate()
+    gate.begin("hint", {(9, 3)}, started_at=10.0)
+    assert not gate.finish("hint", shown_at=12.0, dark=False)
+    assert gate.holds_moves and gate.cells == {(9, 3)}
+    assert gate.allows_frame(camera_seq=20, camera_ts=13.0)
+    assert gate.holds_moves
+    assert gate.finish("hint", shown_at=14.0, dark=True)
+    assert not gate.allows_frame(camera_seq=21, camera_ts=14.0)
+    assert gate.allows_frame(camera_seq=22, camera_ts=14.1)
+
+
+def test_vision_service_waits_for_explicit_blackout_receipt_after_failure():
+    from katrain.vision.ipc import CommandType, WorkerStatus
+
+    service = VisionService(VisionServiceConfig(), lighting_owner=MagicMock())
+    service._lighting_owner.hint_recovery_blackout_at.return_value = None
+    service._worker = MagicMock()
+    service._worker.get_status.return_value = WorkerStatus()
+    service._worker.get_event.return_value = None
+    service._hint_camera_token = "hint"
+
+    service.defer_hint_blackout("hint", attempted_at=10.0, connection_generation=3)
+    service.refresh_status()
+    assert service._hint_camera_token == "hint"
+    service._worker.send_command.assert_not_called()
+
+    service._lighting_owner.hint_recovery_blackout_at.return_value = 14.0
+    service.refresh_status()
+    assert service._hint_camera_token is None
+    command = service._worker.send_command.call_args.args[0]
+    assert command.action == CommandType.FINISH_HINT_LIGHTING
+    assert command.data == {"token": "hint", "shown_at": 14.0, "dark": True}

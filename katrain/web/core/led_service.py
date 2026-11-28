@@ -106,6 +106,7 @@ class HintLighting:
     owner: Hashable
     connection_generation: int
     blackout_at: Optional[float] = None
+    frozen: bool = False
 
 
 @dataclass(frozen=True)
@@ -147,6 +148,7 @@ class _Batch:
         "request_revision",
         "final_dark",
         "hint_handoff",
+        "hint_display",
         "io_started",
     )
 
@@ -154,6 +156,7 @@ class _Batch:
         self.commands = commands
         self.wants_show_at = any(c.startswith("SHOW") for c in commands)
         self.hint_handoff: Optional[HintLighting] = None
+        self.hint_display: Optional[HintLighting] = None
         self.event = threading.Event() if strict else None
         self.result: Dict = {}
         self.deadline = None
@@ -236,6 +239,8 @@ class LedService:
         self._intent_lock = threading.RLock()
         self._hint_lighting: Optional[HintLighting] = None
         self._hint_handoff: Optional[HintLighting] = None
+        self._hint_takeover_dark_ack: Optional[tuple[int, float]] = None
+        self._startup_dark_ack: Optional[tuple[int, float]] = None
         self._prepared_display = None
         self._guidance_revision = 0
         self._recovery_needed = False
@@ -523,6 +528,7 @@ class LedService:
             lighting = self.reference_lighting_snapshot()
             if (
                 self._hint_lighting is not None
+                or self._hint_handoff is not None
                 or not lighting.available
                 or self.is_board_connected() is False
                 or (self._reference_request_generation == self._generation and not lighting.all_dark)
@@ -547,15 +553,18 @@ class LedService:
         """Invalidate pending repaints while keeping the owner's exclusive blackout."""
         with self._intent_lock:
             if self._hint_lighting is hint:
+                hint.frozen = True
                 self._guidance_revision += 1
                 self._last_guidance = None
                 self._recovery_needed = False
 
-    def release_hint(self, hint: HintLighting) -> None:
+    def release_hint(self, hint: HintLighting, *, blackout_verified: bool = True) -> None:
         with self._intent_lock:
             if self._hint_lighting is hint:
                 self.freeze_hint(hint)
                 self._hint_lighting = None
+                if not blackout_verified:
+                    self._hint_handoff = hint
 
     def _admit_display(self, hint: Optional[HintLighting], preserve_hint: bool) -> bool:
         """Caller holds _intent_lock. Game ticks yield and physical writers may take over."""
@@ -570,6 +579,39 @@ class LedService:
     def hint_blackout_at(self, hint: HintLighting) -> Optional[float]:
         with self._intent_lock, self._usb_lock:
             return hint.blackout_at if self._generation == hint.connection_generation else None
+
+    def hint_recovery_blackout_at(self, *, attempted_at: float, connection_generation: int) -> Optional[float]:
+        """Return a live firmware receipt which rules out the old hint frame."""
+        with self._usb_lock:
+            current = self.reference_lighting_snapshot()
+            if not current.available or self.is_board_connected() is False:
+                return None
+            generation = current.connection_generation
+            if (
+                current.shown_at is not None
+                and current.shown_at > attempted_at
+                and current.shown_revision == current.request_revision
+                and (
+                    current.all_dark
+                    or (
+                        self._hint_takeover_dark_ack is not None
+                        and self._hint_takeover_dark_ack[0] == generation
+                        and self._hint_takeover_dark_ack[1] > attempted_at
+                    )
+                )
+            ):
+                return current.shown_at
+            if (
+                generation != connection_generation
+                and self._startup_dark_ack is not None
+                and self._startup_dark_ack[0] == generation
+                and self._startup_dark_ack[1] > attempted_at
+            ):
+                if self._reference_request_generation != generation:
+                    return self._startup_dark_ack[1]
+                if current.shown_revision == current.request_revision:
+                    return current.shown_at
+            return None
 
     def _display_rejected(self) -> Dict:
         return {"ok": False, "connected": self._connected, "shown_at": None, "errors": ["display owner changed"]}
@@ -586,7 +628,7 @@ class LedService:
         with self._intent_lock:
             if self._usb_paused():
                 return self._usb_rejected()
-            if not self._admit_display(hint, preserve_hint):
+            if (hint is not None and hint.frozen) or not self._admit_display(hint, preserve_hint):
                 return self._display_rejected()
             self._guidance_revision += 1
             revision = self._prepared_display = self._guidance_revision
@@ -595,8 +637,8 @@ class LedService:
             scale = self._guidance_scale
             commands = self._guidance_commands(points)
             if not strict:
-                return self._submit(commands, strict=False, guidance_revision=revision)
-        result = self._submit(commands, strict=True, guidance_revision=revision)
+                return self._submit(commands, strict=False, guidance_revision=revision, hint_display=hint)
+        result = self._submit(commands, strict=True, guidance_revision=revision, hint_display=hint)
         if hint is not None and result.get("ok") and result.get("shown_at") is not None:
             with self._intent_lock:
                 if not self.hint_is_current(hint) or revision != self._guidance_revision:
@@ -674,7 +716,9 @@ class LedService:
         return self._submit(["CLEAR", "SHOW"], strict=True, guidance_revision=revision)
 
     # -- queue plumbing ---------------------------------------------------- #
-    def _submit(self, commands: List[str], *, strict: bool, guidance_revision=None) -> Dict:
+    def _submit(
+        self, commands: List[str], *, strict: bool, guidance_revision=None, hint_display: Optional[HintLighting] = None
+    ) -> Dict:
         with self._intent_lock, self._usb_lock:
             if guidance_revision is not None and guidance_revision != self._guidance_revision:
                 return self._display_rejected()
@@ -684,6 +728,7 @@ class LedService:
                 commands = ["CLEAR", "SHOW", *commands]
             batch = _Batch(commands, strict)
             batch.hint_handoff = self._hint_handoff
+            batch.hint_display = hint_display
             self._register_reference_request(batch)
             if self._usb_request is not None or self._usb_close_failed or self._stop.is_set():
                 return self._usb_rejected()
@@ -788,16 +833,6 @@ class LedService:
             if self._usb_paused():
                 errors.append("USB recovery")
                 break
-            with self._intent_lock, self._usb_lock:
-                superseded = (
-                    batch.request_revision is not None and batch.request_revision != self._reference_request_revision
-                ) or (batch.guidance_revision is not None and batch.guidance_revision != self._guidance_revision)
-            if superseded:
-                errors.append("display request replaced")
-                break
-            if batch.generation is not None and batch.generation != self._generation:
-                errors.append("connection changed")
-                break
             if batch.cancelled or self._batch_remaining(batch) <= 0 or self._stop.is_set():
                 errors.append("timeout" if not self._stop.is_set() else "stopped")
                 if batch.io_started:
@@ -809,8 +844,26 @@ class LedService:
             # discarding its buffered tail would leave framing out of sync.
             if not self._link_partial_line:
                 self._drain_prewrite_input()
+            with self._intent_lock, self._usb_lock:
+                superseded = (
+                    batch.request_revision is not None and batch.request_revision != self._reference_request_revision
+                ) or (batch.guidance_revision is not None and batch.guidance_revision != self._guidance_revision)
+            if superseded:
+                errors.append("display request replaced")
+                break
+            if batch.generation is not None and batch.generation != self._generation:
+                errors.append("connection changed")
+                break
             batch.io_started = True
-            ok, resp = self._send_and_ack(cmd, deadline=batch.deadline, real_deadline=batch.real_deadline)
+            ok, resp = self._send_and_ack(
+                cmd,
+                deadline=batch.deadline,
+                real_deadline=batch.real_deadline,
+                hint_batch=batch if cmd == "SHOW" and batch.hint_display is not None else None,
+            )
+            if resp == "hint display revoked":
+                errors.append(resp)
+                break
             if batch.cancelled or self._batch_remaining(batch) <= 0:
                 errors.append("timeout")
                 self._close_serial()
@@ -824,8 +877,12 @@ class LedService:
                 shown_at = self._clock()
                 if index == 1 and batch.hint_handoff is not None and not errors:
                     with self._intent_lock, self._usb_lock:
-                        if self._generation == batch.hint_handoff.connection_generation:
+                        if (
+                            self._generation == batch.hint_handoff.connection_generation
+                            and self.is_board_connected() is not False
+                        ):
                             batch.hint_handoff.blackout_at = shown_at
+                            self._hint_takeover_dark_ack = (self._generation, shown_at)
                             if self._hint_handoff is batch.hint_handoff:
                                 self._hint_handoff = None
         if errors:
@@ -871,7 +928,9 @@ class LedService:
                 break
         return bytes(data)
 
-    def _send_and_ack(self, cmd: str, *, deadline=None, real_deadline=None) -> tuple:
+    def _send_and_ack(
+        self, cmd: str, *, deadline=None, real_deadline=None, hint_batch: Optional[_Batch] = None
+    ) -> tuple:
         deadline = min(
             deadline if deadline is not None else float("inf"), self._clock() + self.config.handshake_timeout
         )
@@ -879,7 +938,25 @@ class LedService:
             real_deadline if real_deadline is not None else float("inf"),
             time.monotonic() + self.config.handshake_timeout,
         )
-        self._write((cmd + "\n").encode("ascii"), deadline, real_deadline)
+        data = (cmd + "\n").encode("ascii")
+        if hint_batch is not None:
+            # Serialize the irreversible SHOW write against synchronous revocation.
+            # Do not hold these locks while waiting for the firmware response.
+            with self._intent_lock, self._usb_lock:
+                hint = hint_batch.hint_display
+                if (
+                    hint is None
+                    or hint is not self._hint_lighting
+                    or hint.frozen
+                    or hint_batch.guidance_revision != self._guidance_revision
+                    or hint_batch.request_revision != self._reference_request_revision
+                    or hint_batch.generation != self._generation
+                    or hint_batch.cancelled
+                ):
+                    return False, "hint display revoked"
+                self._write(data, deadline, real_deadline)
+        else:
+            self._write(data, deadline, real_deadline)
         # Read response lines until OK/ERR or a couple of blanks (READY etc. ignored).
         for _ in range(4):
             raw = self._read_protocol_line(deadline, real_deadline)
@@ -926,6 +1003,7 @@ class LedService:
 
     def _poll_board_link(self) -> None:
         """Worker-only standalone LINK read with a total 200 ms timeout budget."""
+        was_down = self._board_link is not None and self._board_link[1] != "UP"
         self._board_link = None
         port = self._serial
         previous_timeout = getattr(port, "timeout", None)
@@ -972,21 +1050,36 @@ class LedService:
             if self._link_failures >= 3:
                 self._close_serial()
                 return
-        if self.is_board_connected() is not True:
-            with self._intent_lock:
-                if self.is_board_connected() is False and self._hint_lighting is not None:
-                    self.release_hint(self._hint_lighting)
+        connected = self.is_board_connected()
+        if connected is not True:
+            with self._intent_lock, self._usb_lock:
+                if connected is False:
+                    if self._hint_lighting is not None:
+                        self.release_hint(self._hint_lighting, blackout_verified=False)
+                    if self._hint_handoff is not None:
+                        self._hint_takeover_dark_ack = None
+                        self._invalidate_reference_lighting()
                 self._recovery_needed = bool(self._last_guidance)
-        elif self.is_board_connected() is True:
-            self._recover_guidance()
+        else:
+            self._recover_guidance(reconnected=was_down)
 
-    def _recover_guidance(self) -> None:
+    def _recover_guidance(self, *, reconnected: bool = False) -> None:
         # Recovery is a fresh full frame from the current intent. Never replay
         # commands from a calibration/capture transaction or a former session.
         with self._intent_lock:
-            if not self._recovery_needed or not self._last_guidance:
+            handoff = self._hint_handoff
+            retry_blackout = reconnected and handoff is not None
+            restore_guidance = self._recovery_needed and bool(self._last_guidance)
+            if not (retry_blackout or restore_guidance):
                 return
-            batch = _Batch(self._guidance_commands(self._last_guidance), strict=False)
+            if handoff is not None and (not self._queue.empty() or self._prepared_display == self._guidance_revision):
+                return  # The admitted writer will blank the old hint before displaying its frame.
+            commands = self._guidance_commands(self._last_guidance) if restore_guidance else []
+            if handoff is not None:
+                commands = ["CLEAR", "SHOW", *commands]
+            batch = _Batch(commands, strict=False)
+            batch.hint_display = self._hint_lighting
+            batch.hint_handoff = handoff
             with self._usb_lock:
                 self._register_reference_request(batch)
             batch.guidance_revision = self._guidance_revision
@@ -1051,6 +1144,7 @@ class LedService:
             elif (
                 batch.request_revision == self._reference_request_revision
                 and batch.generation == self._generation
+                and self.is_board_connected() is not False
                 and self.reference_lighting_snapshot().available
             ):
                 self._reference_shown_revision = batch.request_revision if shown_at is not None else None
@@ -1116,6 +1210,7 @@ class LedService:
             if self._usb_request is not None or self._usb_close_failed or self._stop.is_set():
                 return
             self._generation += 1
+            opening_generation = self._generation
             self._connected = False
             self._invalidate_reference_lighting()
         self._board_link = None
@@ -1165,9 +1260,12 @@ class LedService:
                 ok, _ = self._send_and_ack(command, deadline=deadline, real_deadline=real_deadline)
                 if not ok:
                     break
+                if command == "SHOW":
+                    dark_shown_at = self._clock()
             else:
                 with self._usb_lock:
-                    if not self._stop.is_set() and not self._usb_paused():
+                    if opening_generation == self._generation and not self._stop.is_set() and not self._usb_paused():
+                        self._startup_dark_ack = (opening_generation, dark_shown_at)
                         self._connected = True
                         self._recovery_needed = bool(self._last_guidance)
                         log.info("LED serial opened on %s", self.config.serial_port)

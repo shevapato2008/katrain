@@ -96,7 +96,7 @@ class VisionService:
         self._latest_status: WorkerStatus = WorkerStatus()
         self._pending_events: deque = deque()
         self._hint_camera_token: str | None = None
-        self._retired_hint_token: str | None = None
+        self._pending_hint_blackout: tuple[str, float, int] | None = None
         self._monitor_active = False
         self._pending_moves: deque = deque()
         self._pending_local_observations: deque = deque(maxlen=1)
@@ -227,14 +227,16 @@ class VisionService:
                 self._latest_status = status
         if self.usb_business_blocked:
             self._latest_status = replace(self._latest_status, recognition_ready=False, local_confirmation_ready=False)
-        elif self._retired_hint_token and self._lighting_owner is not None:
+        elif self._pending_hint_blackout is not None and self._lighting_owner is not None:
             with self._metadata_lock:
-                token = self._retired_hint_token
-                if token and not self._hint_camera_token and self._worker:
-                    lighting = self._lighting_owner.reference_lighting_snapshot()
-                    if lighting.all_dark and lighting.shown_revision == lighting.request_revision:
-                        self._send_hint_blackout(token, shown_at=lighting.shown_at, dark=True)
-                        self._retired_hint_token = None
+                pending = self._pending_hint_blackout
+                if pending is not None and self._worker:
+                    token, attempted_at, generation = pending
+                    shown_at = self._lighting_owner.hint_recovery_blackout_at(
+                        attempted_at=attempted_at, connection_generation=generation
+                    )
+                    if shown_at is not None:
+                        self.finish_hint_lighting(token, shown_at=shown_at, dark=True)
 
     @property
     def last_motion_at(self) -> float | None:
@@ -900,7 +902,7 @@ class VisionService:
             if self._pending_moves:
                 return False
             self._hint_camera_token = token
-            self._retired_hint_token = None
+            self._pending_hint_blackout = None
             self._worker.send_command(
                 WorkerCommand(
                     action=CommandType.BEGIN_HINT_LIGHTING,
@@ -926,27 +928,26 @@ class VisionService:
                 WorkerCommand(action=CommandType.HINT_LIGHTING_SHOWN, data={"token": token, "shown_at": shown_at})
             )
 
+    def defer_hint_blackout(self, token: str, *, attempted_at: float, connection_generation: int) -> None:
+        """Keep the camera fence armed while the LED transport has no blackout receipt."""
+        with self._metadata_lock:
+            if token == self._hint_camera_token:
+                self._pending_hint_blackout = token, attempted_at, connection_generation
+
     def finish_hint_lighting(self, token: str, *, shown_at: float, dark: bool) -> None:
         with self._metadata_lock:
-            if token != self._hint_camera_token:
+            if not dark or token != self._hint_camera_token:
                 return
             self._drain_worker()
-            self._hint_camera_token = None
             if self._worker:
-                self._send_hint_blackout(token, shown_at=shown_at, dark=dark)
-                self._retired_hint_token = None if dark else token
-
-    def _send_hint_blackout(self, token: str, *, shown_at: float, dark: bool) -> None:
-        self._worker.send_command(
-            WorkerCommand(
-                action=CommandType.FINISH_HINT_LIGHTING,
-                data={
-                    "token": token,
-                    "shown_at": shown_at,
-                    "dark": dark,
-                },
-            )
-        )
+                self._worker.send_command(
+                    WorkerCommand(
+                        action=CommandType.FINISH_HINT_LIGHTING,
+                        data={"token": token, "shown_at": shown_at, "dark": True},
+                    )
+                )
+            self._hint_camera_token = None
+            self._pending_hint_blackout = None
 
     def set_lit_points(
         self, points: list[tuple[int, int]], *, mask_points: list[tuple[int, int]] | None = None

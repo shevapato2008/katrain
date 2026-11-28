@@ -69,9 +69,11 @@ class _RankedHint:
     report: bool
     binding: str | None
     source: object
+    state_identity: tuple[str | None, int | None]
     camera_token: str | None = None
     revoked: bool = False
-    display_attempted: bool = False
+    attempted_at: float | None = None
+    blackout_confirmed: bool = False
 
 
 class PhysicalPlayOrchestrator:
@@ -282,9 +284,16 @@ class PhysicalPlayOrchestrator:
     def _game_is_over(state: Dict) -> bool:
         return bool(state.get("terminal_result") or state.get("end_result")) and not state.get("awaiting_count")
 
+    @staticmethod
+    def _game_position_identity(state: Dict | None) -> tuple[str | None, int | None]:
+        return (None, None) if state is None else (state.get("game_id"), state.get("current_node_id"))
+
     def _apply_game_state(self, state: Dict) -> None:
         self._latest_state = state
-        if self._ranked_hint is not None and not self._ranked_hint_is_valid(self._ranked_hint):
+        hint = self._ranked_hint
+        # This runs under runtime commit locks. Full position validators may
+        # themselves acquire session locks, so use only the published identity here.
+        if hint is not None and not hint.report and hint.state_identity != self._game_position_identity(state):
             self._invalidate_ranked_hint()
         ended = self._game_is_over(state)
         local_confirm = state.get("game_type") == "pvp_local" and not ended and not state.get("awaiting_count")
@@ -866,7 +875,14 @@ class PhysicalPlayOrchestrator:
             lighting = self._led.claim_hint(owner)
             if lighting is None:
                 return False
-            hint = _RankedHint(lighting, position_is_current, report, self._session_id, self._binding_source)
+            hint = _RankedHint(
+                lighting,
+                position_is_current,
+                report,
+                self._session_id,
+                self._binding_source,
+                self._game_position_identity(self._latest_state),
+            )
             self._ranked_hint = hint
             lamps = [{"row": r, "col": c, "color": color} for (r, c), color in zip(points, HINT_COLORS)]
             started = False
@@ -888,7 +904,7 @@ class PhysicalPlayOrchestrator:
                         await asyncio.sleep(self.HINT_POLL_S)
                 if not self._ranked_hint_is_valid(hint) or not self._led.hint_is_current(lighting):
                     return False
-                hint.display_attempted = True
+                hint.attempted_at = time.monotonic()
                 result = await asyncio.to_thread(self._led.set_points, lamps, strict=True, hint=lighting)
                 if (
                     not result.get("ok")
@@ -907,19 +923,28 @@ class PhysicalPlayOrchestrator:
                 if not started:
                     await self._close_ranked_hint(hint)
 
+    def revoke_ranked_hint(self, *, owner: Hashable) -> bool:
+        """Revoke this owner's pending light writes before waiting for serial I/O."""
+        hint = self._ranked_hint
+        if hint is None or hint.lighting.owner != owner:
+            return False
+        self._invalidate_ranked_hint()
+        return True
+
     async def dismiss_ranked_hint(self, *, owner: Hashable) -> bool:
+        hint = self._ranked_hint
+        if not self.revoke_ranked_hint(owner=owner):
+            return False
         async with self._ranked_hint_lock:
-            hint = self._ranked_hint
-            if hint is None or hint.lighting.owner != owner:
-                return False
-            return await self._close_ranked_hint(hint)
+            if self._ranked_hint is hint:
+                return await self._close_ranked_hint(hint)
+            return hint.blackout_confirmed
 
     def _invalidate_ranked_hint(self) -> None:
         hint = self._ranked_hint
         if hint is not None and not hint.revoked:
             hint.revoked = True
-            if hasattr(self._led, "freeze_hint"):
-                self._led.freeze_hint(hint.lighting)
+            self._led.freeze_hint(hint.lighting)
 
     async def _watch_ranked_hint(self, hint: _RankedHint) -> None:
         deadline = asyncio.get_running_loop().time() + self.config.hint_timeout_s
@@ -944,44 +969,56 @@ class PhysicalPlayOrchestrator:
                     await self._close_ranked_hint(hint)
 
     async def _close_ranked_hint(self, hint: _RankedHint) -> bool:
+        self._invalidate_ranked_hint()
         lighting = hint.lighting
+        attempted_at = hint.attempted_at
         shown_at = None
-        dark = not hint.display_attempted
         displaced = not self._led.hint_is_current(lighting)
         try:
-            if not displaced and hint.display_attempted:
-                result = await asyncio.to_thread(self._led.clear, strict=True, hint=lighting)
-                if result.get("ok") and self._led.hint_is_current(lighting):
-                    shown_at = result.get("shown_at")
-                    dark = shown_at is not None
-            if hint.camera_token and not dark:
-                # A higher-priority writer owns the board now. Its full display
-                # replaces the hint, so wait for its receipt and leave its mask alone.
-                deadline = asyncio.get_running_loop().time() + self.HINT_TAKEOVER_ACK_S
-                while asyncio.get_running_loop().time() < deadline:
-                    current = self._led.reference_lighting_snapshot()
-                    if not current.available or current.connection_generation != lighting.connection_generation:
+            if attempted_at is not None:
+                for _ in range(2):
+                    if not self._led.hint_is_current(lighting):
                         break
-                    if (
-                        current.shown_at is not None
-                        and current.shown_revision == current.request_revision
-                        and (current.all_dark or self._led.hint_blackout_at(lighting) is not None)
-                    ):
-                        shown_at, dark = current.shown_at, True
-                        break
-                    await asyncio.sleep(self.HINT_POLL_S)
+                    result = await asyncio.to_thread(self._led.clear, strict=True, hint=lighting)
+                    if result.get("ok") and self._led.hint_is_current(lighting):
+                        shown_at = result.get("shown_at")
+                        if shown_at is not None:
+                            break
+                if shown_at is None:
+                    # A different display may be finishing its takeover. If its
+                    # blackout cannot be proven now, the camera keeps the fence.
+                    deadline = asyncio.get_running_loop().time() + self.HINT_TAKEOVER_ACK_S
+                    while True:
+                        shown_at = self._led.hint_recovery_blackout_at(
+                            attempted_at=attempted_at, connection_generation=lighting.connection_generation
+                        )
+                        if shown_at is not None or asyncio.get_running_loop().time() >= deadline:
+                            break
+                        if not self._led.reference_lighting_snapshot().available:
+                            break
+                        await asyncio.sleep(self.HINT_POLL_S)
         finally:
+            hint.blackout_confirmed = shown_at is not None or attempted_at is None
             try:
                 if hint.camera_token:
-                    self._vision.finish_hint_lighting(
-                        hint.camera_token, shown_at=time.monotonic() if shown_at is None else shown_at, dark=dark
-                    )
+                    if hint.blackout_confirmed:
+                        # When no light write was attempted the armed mask itself
+                        # is the only camera state to retire.
+                        self._vision.finish_hint_lighting(
+                            hint.camera_token, shown_at=time.monotonic() if shown_at is None else shown_at, dark=True
+                        )
+                    else:
+                        self._vision.defer_hint_blackout(
+                            hint.camera_token,
+                            attempted_at=attempted_at,
+                            connection_generation=lighting.connection_generation,
+                        )
             finally:
-                self._led.release_hint(lighting)
+                self._led.release_hint(lighting, blackout_verified=hint.blackout_confirmed)
                 self._ranked_hint = None
                 if not displaced:
                     self._last_points = None
-        return dark
+        return hint.blackout_confirmed
 
     # -- hint (Task 8 wires the endpoint) ----------------------------------------
 

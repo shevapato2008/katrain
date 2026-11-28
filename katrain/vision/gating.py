@@ -25,7 +25,6 @@ class HintObservationGate:
         self.cells: set[tuple[int, int]] = set()
         self.started_at = 0.0
         self._stone_seen = False
-        self._retired_token: str | None = None
         self._after: float | None = None
         self._last_camera_seq = 0
 
@@ -43,7 +42,6 @@ class HintObservationGate:
 
     def begin(self, token: str, cells: set[tuple[int, int]], *, started_at: float) -> None:
         self.token = token
-        self._retired_token = None
         self.cells = cells
         self.started_at = started_at
         self._stone_seen = False
@@ -59,14 +57,12 @@ class HintObservationGate:
             )
 
     def finish(self, token: str, *, shown_at: float, dark: bool = True) -> bool:
-        if token != self.token and not (dark and token == self._retired_token):
+        if not dark or token != self.token:
             return False
         self.token = None
-        self._retired_token = None if dark else token
         self._stone_seen = False
         self._after = max(shown_at, self._after or 0)
-        if dark:
-            self.cells = set()
+        self.cells = set()
         return True
 
     def status_with_motion(self, last_motion_at: float | None) -> tuple[str | None, bool]:

@@ -36,6 +36,9 @@ class CommandType(Enum):
     PAUSE_DETECTION = "pause_detection"
     RESUME_DETECTION = "resume_detection"
     SET_LIT_POINTS = "set_lit_points"
+    BEGIN_HINT_LIGHTING = "begin_hint_lighting"
+    HINT_LIGHTING_SHOWN = "hint_lighting_shown"
+    FINISH_HINT_LIGHTING = "finish_hint_lighting"
     DENY_STONE = "deny_stone"  # 用户在弹窗上按了「不是落子」
     SHUTDOWN = "shutdown"
 
@@ -80,6 +83,7 @@ class WorkerStatus:
     reference_source_node_id: int | None = None
     reference_source_revision: int | None = None
     last_motion_at: float | None = None  # monotonic; lets hint lamps yield when a hand enters
+    hint_lighting: tuple[str | None, bool] = (None, False)
     # Which board observation `detected_board` came from. Consumers compare it against a
     # ConfirmedMove's own observation_seq to tell "a genuinely newer look at the board"
     # from "the last thing this worker happened to publish" — worker.py publishes at 1 Hz,

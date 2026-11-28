@@ -32,6 +32,7 @@ from katrain.vision.camera import CAMERA_AUTO_EXPOSURE_MANUAL, CameraManager
 from katrain.vision.config import BoardConfig, CameraConfig
 from katrain.vision.enhance import enhance_for_inference
 from katrain.vision.gating import (
+    HintObservationGate,
     mean_detection_confidence,
     move_event,
     should_detect_moves,
@@ -150,6 +151,8 @@ class _VisionWorkerLoop:
         self._sync = SyncStateMachine()
 
         self._paused = False
+        self._hint_gate = HintObservationGate()
+        self._last_hint_status = (None, False)
         self._lit_points: set[tuple[int, int]] = set()
         self._masked_lit_points: set[tuple[int, int]] = set()
         self._expected_np: np.ndarray | None = None
@@ -281,7 +284,14 @@ class _VisionWorkerLoop:
                 time.sleep(0.25)
                 continue
 
-            frame = self._camera.read_frame()
+            if self._hint_gate.holds_moves or self._hint_gate.needs_frame_identity:
+                frame, camera_seq, camera_ts = self._camera.read_frame_identified()
+                if frame is not None and not self._hint_gate.allows_frame(camera_seq=camera_seq, camera_ts=camera_ts):
+                    self._maybe_publish_status()
+                    time.sleep(0.01)
+                    continue
+            else:
+                frame = self._camera.read_frame()
             board_detected = False
             observed_board = None
             mean_confidence = 0.0
@@ -344,9 +354,16 @@ class _VisionWorkerLoop:
 
                     # Board state + move detection
                     masked = None
-                    if self._masked_lit_points:
+                    lit = self._masked_lit_points | self._hint_gate.cells
+                    if lit:
                         exp = self._expected_np
-                        masked = {p for p in self._masked_lit_points if exp is None or int(exp[p[0]][p[1]]) == 0}
+                        masked = {p for p in lit if exp is None or int(exp[p[0]][p[1]]) == 0}
+                    if self._hint_gate.holds_moves:
+                        self._hint_gate.observe_stones(
+                            self._state_extractor.cell_confidences(detections, img_w=w, img_h=h),
+                            self._expected_np,
+                            threshold=self._add_threshold,
+                        )
                     observed_board = self._state_extractor.detections_to_board(
                         detections,
                         img_w=w,
@@ -390,7 +407,8 @@ class _VisionWorkerLoop:
                     # game pipeline (ambiguous dialog / ConfirmedMove); monitor (physical tsumego) →
                     # our move_event dict, no ambiguous dialog (the tsumego frontend consumes move_confirmed).
                     if (
-                        should_detect_moves(
+                        not self._hint_gate.holds_moves
+                        and should_detect_moves(
                             self._game_active, self._monitor, self._paused, self._move_armed, self._sync.state.value
                         )
                         and self._sync.has_confirmed_move is not True
@@ -579,9 +597,13 @@ class _VisionWorkerLoop:
                         }
 
             # Sync state machine update
-            if should_feed_sync(
-                self._game_active, self._monitor or self._sync.state == SyncState.SETUP_IN_PROGRESS, self._paused
-            ) and should_feed_sync_frame(frame is not None, stable_ok):
+            if (
+                not self._hint_gate.holds_moves
+                and should_feed_sync(
+                    self._game_active, self._monitor or self._sync.state == SyncState.SETUP_IN_PROGRESS, self._paused
+                )
+                and should_feed_sync_frame(frame is not None, stable_ok)
+            ):
                 events = self._sync.update(
                     observed_board=observed_board,
                     mean_confidence=mean_confidence,
@@ -833,6 +855,28 @@ class _VisionWorkerLoop:
                 self._paused = True
             elif cmd.action == CommandType.RESUME_DETECTION:
                 self._paused = False
+            elif cmd.action == CommandType.BEGIN_HINT_LIGHTING:
+                if (
+                    self._game_active
+                    and not self._paused
+                    and self._expected_np is not None
+                    and not self._sync.has_confirmed_move
+                    and self._move_detector.pending_move is None
+                    and cmd.data["binding_epoch"] == self._binding_epoch
+                ):
+                    self._hint_gate.begin(
+                        cmd.data["token"], {tuple(p) for p in cmd.data["points"]}, started_at=cmd.data["started_at"]
+                    )
+            elif cmd.action == CommandType.FINISH_HINT_LIGHTING:
+                if self._hint_gate.finish(cmd.data["token"], shown_at=cmd.data["shown_at"], dark=cmd.data["dark"]):
+                    self._averager.reset()
+                    self._prev_observed_board = self._last_stable_board = self._last_detected_board = None
+                    self._prev_conf_map = {}
+                    self._conf_peak.observe(None, {})
+                    self._ambig_last_emit.clear()
+                    self._promoter.reset()
+                    if self._expected_np is not None:
+                        self._move_detector.force_sync(self._expected_np)
             elif cmd.action == CommandType.SET_LIT_POINTS:
                 self._lit_points = {tuple(p) for p in cmd.data.get("points", [])}
                 self._masked_lit_points = {tuple(p) for p in cmd.data.get("mask_points", cmd.data.get("points", []))}
@@ -944,8 +988,10 @@ class _VisionWorkerLoop:
     def _maybe_publish_status(self) -> None:
         """Publish status to main process every ~1 second."""
         now = time.monotonic()
-        if now - self._last_status_time < 1.0:
+        hint_status = self._hint_gate.status_with_motion(self._last_motion_at)
+        if now - self._last_status_time < 1.0 and hint_status == self._last_hint_status:
             return
+        self._last_hint_status = hint_status
 
         status = WorkerStatus(
             camera_status="connected" if self._camera.is_connected else "disconnected",
@@ -955,6 +1001,7 @@ class _VisionWorkerLoop:
             sync_state=self._sync.state.value,
             detected_board=self._last_detected_board,
             last_motion_at=self._last_motion_at,
+            hint_lighting=hint_status,
             camera_ready=bool(self._camera.is_connected),
             geometry_ready=self._board_finder.last_transform_matrix is not None,
             model_ready=self._detector is not None,

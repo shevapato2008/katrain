@@ -669,9 +669,12 @@ class TestSubprocessDispatcher:
 
 
 def _subprocess_motion_worker():
+    from katrain.vision.gating import HintObservationGate
     from katrain.vision.worker import _VisionWorkerLoop
 
     w = _VisionWorkerLoop.__new__(_VisionWorkerLoop)
+    w._hint_gate = HintObservationGate()
+    w._last_hint_status = (None, False)
     w._game_over = False
     w._bound = False
     w._monitor = False
@@ -1406,7 +1409,9 @@ def test_subprocess_promoter_runs_unless_a_confirmation_is_one_frame_away(about_
 test_subprocess_promoter_runs_unless_a_confirmation_is_one_frame_away.__doc__ = _PROMOTER_DOC
 
 
-def _run_real_detector_confirmation(kind, peak, frames, *, binding_epoch=31, expected_revision=4, monitor=False):
+def _run_real_detector_confirmation(
+    kind, peak, frames, *, binding_epoch=31, expected_revision=4, monitor=False, ranked_hint=False
+):
     """The confirmation and sync debounce mature on the SAME fifth frame."""
     from katrain.vision.move_detector import MoveDetector
     from katrain.vision.sync import SyncStateMachine
@@ -1466,6 +1471,36 @@ def _run_real_detector_confirmation(kind, peak, frames, *, binding_epoch=31, exp
         return np.zeros((10, 10, 3), dtype=np.uint8)
 
     camera.read_frame = read
+    if ranked_hint:
+        offered = (3, 3)
+        worker._last_motion_at = None
+        worker._cmd_queue.put(
+            WorkerCommand(
+                CommandType.BEGIN_HINT_LIGHTING,
+                {"token": "ranked", "points": [offered], "binding_epoch": binding_epoch, "started_at": 1.0},
+            )
+        )
+        extractor.detections_to_board.side_effect = lambda *args, **kwargs: (
+            empty if offered in (kwargs.get("masked_cells") or ()) else board
+        )
+        samples = iter([(1, 2.0), (2, 3.0), (3, 4.0), (4, 4.9), (5, 5.1), (5, 5.1), (6, 5.2), (7, 5.3)])
+
+        def read_identified():
+            seq, timestamp = next(samples)
+            if seq == 3:
+                assert worker._hint_gate.status == ("ranked", True)
+                assert worker._event_queue.empty()
+                worker._cmd_queue.put(
+                    WorkerCommand(
+                        CommandType.FINISH_HINT_LIGHTING,
+                        {"token": "ranked", "shown_at": 5.0, "dark": True},
+                    )
+                )
+            if seq == 7:
+                worker._running = False
+            return np.zeros((10, 10, 3), dtype=np.uint8), seq, timestamp
+
+        camera.read_frame_identified = read_identified
     (worker._loop if kind == "inprocess" else worker._processing_loop)()
     return worker
 
@@ -1482,6 +1517,16 @@ def test_real_detector_confirmation_owns_only_its_uncommitted_point(kind, peak, 
     assert confirmed[0].expected_revision == 4
     assert confirmed[0].observation_seq == SEEDED_OBSERVATION_SEQ + frames
     assert not np.any(worker._sync._expected_board)
+
+
+@pytest.mark.parametrize("kind", ["inprocess", "subprocess"])
+def test_ranked_hint_stone_confirms_only_from_three_distinct_post_show_frames(kind):
+    worker = _run_real_detector_confirmation(kind, 0.8, 3, ranked_hint=True)
+    events = list(worker._event_queue.queue)
+    pending = [e for e in events if isinstance(e, dict) and e["type"] == "move_pending"]
+    confirmed = [e for e in events if isinstance(e, ConfirmedMove)]
+    assert len(pending) == len(confirmed) == 1
+    assert confirmed[0].observation_seq == SEEDED_OBSERVATION_SEQ + 6
 
 
 @pytest.mark.parametrize("kind", ["inprocess", "subprocess"])

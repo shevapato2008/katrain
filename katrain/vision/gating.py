@@ -17,6 +17,72 @@ from typing import Sequence
 from katrain.vision.ipc import ConfirmedMove
 
 
+class HintObservationGate:
+    """Allow masked observations while a lamp is on, then confirm only from fresh frames."""
+
+    def __init__(self):
+        self.token: str | None = None
+        self.cells: set[tuple[int, int]] = set()
+        self.started_at = 0.0
+        self._stone_seen = False
+        self._retired_token: str | None = None
+        self._after: float | None = None
+        self._last_camera_seq = 0
+
+    @property
+    def status(self) -> tuple[str | None, bool]:
+        return self.token, self._stone_seen
+
+    @property
+    def holds_moves(self) -> bool:
+        return self.token is not None
+
+    @property
+    def needs_frame_identity(self) -> bool:
+        return self._after is not None
+
+    def begin(self, token: str, cells: set[tuple[int, int]], *, started_at: float) -> None:
+        self.token = token
+        self._retired_token = None
+        self.cells = cells
+        self.started_at = started_at
+        self._stone_seen = False
+
+    def observe_stones(self, cell_confidences: dict, expected, *, threshold: float) -> None:
+        if self.holds_moves and not self._stone_seen and expected is not None:
+            # Unmasked, stone-class boxes can request darkness even when a small
+            # placement never trips the hand-motion threshold. Only later dark
+            # frames can supply evidence for a physical move.
+            self._stone_seen = any(
+                confidence >= threshold and expected[row][col] == 0
+                for (row, col), confidence in cell_confidences.items()
+            )
+
+    def finish(self, token: str, *, shown_at: float, dark: bool = True) -> bool:
+        if token != self.token and not (dark and token == self._retired_token):
+            return False
+        self.token = None
+        self._retired_token = None if dark else token
+        self._stone_seen = False
+        self._after = max(shown_at, self._after or 0)
+        if dark:
+            self.cells = set()
+        return True
+
+    def status_with_motion(self, last_motion_at: float | None) -> tuple[str | None, bool]:
+        changed = bool(self.holds_moves and last_motion_at is not None and last_motion_at > self.started_at)
+        return self.token, self._stone_seen or changed
+
+    def allows_frame(self, *, camera_seq: int | None, camera_ts: float | None) -> bool:
+        if self._after is not None and (
+            camera_seq is None or camera_ts is None or camera_ts <= self._after or camera_seq <= self._last_camera_seq
+        ):
+            return False
+        if camera_seq is not None:
+            self._last_camera_seq = max(self._last_camera_seq, camera_seq)
+        return True
+
+
 def mean_detection_confidence(detections: Sequence) -> float:
     """Confidence of a board reading, shared by both vision workers.
 

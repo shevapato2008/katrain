@@ -44,3 +44,34 @@ def test_vision_service_reads_latest_worker_motion_without_a_websocket_viewer():
 
     assert getattr(service, "last_motion_at", None) == 123.0
 
+
+@pytest.mark.parametrize("placement", [(9, 3), (17, 17)])
+def test_lit_cell_stone_evidence_triggers_blackout_before_the_move_pipeline(placement):
+    from katrain.vision.gating import HintObservationGate
+
+    gate = HintObservationGate()
+    gate.begin("hint", {(9, 3)}, started_at=10.0)
+    expected = np.zeros((19, 19), dtype=np.uint8)
+    expected[3, 3] = 1
+    gate.observe_stones({(3, 3): 0.9}, expected, threshold=0.4)
+    assert gate.status == ("hint", False) and gate.holds_moves
+    assert gate.status_with_motion(9.0) == ("hint", False)
+    assert gate.status_with_motion(11.0) == ("hint", True)
+    gate.observe_stones({placement: 0.8}, expected, threshold=0.4)
+    assert gate.status == ("hint", True) and gate.holds_moves
+
+
+def test_unlit_confirmation_rejects_ack_old_frames_duplicates_and_old_tokens():
+    from katrain.vision.gating import HintObservationGate
+
+    gate = HintObservationGate()
+    gate.begin("current", {(9, 3)}, started_at=10.0)
+    assert gate.allows_frame(camera_seq=50, camera_ts=11.0)
+    assert not gate.finish("previous", shown_at=12.0)
+    assert gate.holds_moves
+    assert gate.finish("current", shown_at=12.0)
+    assert not gate.allows_frame(camera_seq=51, camera_ts=11.9)
+    assert not gate.allows_frame(camera_seq=51, camera_ts=12.0)
+    assert gate.allows_frame(camera_seq=52, camera_ts=12.1)
+    assert not gate.allows_frame(camera_seq=52, camera_ts=12.1)
+    assert gate.allows_frame(camera_seq=53, camera_ts=12.2)

@@ -28,6 +28,7 @@ from katrain.vision.config import DEFAULT_MARGIN_CELLS, BoardConfig, CameraConfi
 from katrain.vision.diagnostic_observation import diagnostic_projection
 from katrain.vision.enhance import enhance_for_inference
 from katrain.vision.gating import (
+    HintObservationGate,
     mean_detection_confidence,
     move_event,
     should_detect_moves,
@@ -401,6 +402,10 @@ class InProcessAdapter:
         self._sync = SyncStateMachine()
 
         self._paused = False
+        self._hint_gate = HintObservationGate()
+        self._hint_dark_frame = None
+        self._hint_glow_shown_at = None
+        self._ordinary_lighting: tuple[set[tuple[int, int]], set[tuple[int, int]]] = (set(), set())
         self._lit_points: set[tuple[int, int]] = set()
         self._masked_lit_points: set[tuple[int, int]] = set()
         # Guidance-lamp glow (ambient LED brightness loop, 2026-09-22): the raw frame from just before a lamp
@@ -1507,8 +1512,12 @@ class InProcessAdapter:
 
             observer = self._observer
             metadata = None
-            identified = (observer is not None or self._local_confirmation_mode or self._usb_waiting_fresh) and hasattr(
-                self._camera, "read_frame_identified"
+            identified = hasattr(self._camera, "read_frame_identified") and (
+                observer is not None
+                or self._local_confirmation_mode
+                or self._usb_waiting_fresh
+                or self._hint_gate.holds_moves
+                or self._hint_gate.needs_frame_identity
             )
             if callable(getattr(self._camera, "read_frame_with_metadata", None)):
                 frame, metadata = self._camera.read_frame_with_metadata()
@@ -1523,6 +1532,10 @@ class InProcessAdapter:
                     self._usb_waiting_fresh = False
                 else:
                     frame = None
+            if frame is not None and not self._hint_gate.allows_frame(camera_seq=camera_seq, camera_ts=camera_ts):
+                self._publish_status(None)
+                time.sleep(0.01)
+                continue
             emit = observer is not None and loop_start - self._observer_last >= self._observer_interval
             board_detected = False
             observed_board = None
@@ -1533,7 +1546,7 @@ class InProcessAdapter:
             local_inference = True
             local_active = False
             local_exposure = None
-            if self._local_confirmation_mode:
+            if self._local_confirmation_mode and not self._hint_gate.holds_moves:
                 window = self._local_window
                 local_active = window is not None or self._local_bootstrap_state == "bootstrap"
                 local_inference = local_active
@@ -1564,7 +1577,14 @@ class InProcessAdapter:
                 self._clear_reference_source()
             if self._local_window is not None and (frame is None or not motion_stable):
                 self._local_window.reset_lighting()
-            if self._glow_pending and frame is not None and motion_stable:
+            if (
+                self._glow_pending
+                and frame is not None
+                and motion_stable
+                and (
+                    self._hint_glow_shown_at is None or (camera_ts is not None and camera_ts > self._hint_glow_shown_at)
+                )
+            ):
                 if self._glow_wait > 0:
                     self._glow_wait -= 1
                 else:
@@ -1584,7 +1604,7 @@ class InProcessAdapter:
                         # Meter the raw warped frame (pre-average, pre-CLAHE) — the reading
                         # must reflect the actual sensor exposure, not our processing.
                         self._run_ae(meter_brightness(warped))
-                    window = self._local_window
+                    window = self._local_window if not self._hint_gate.holds_moves else None
                     if window is not None and local_inference:
                         _ok, light_reason, light_stats = check_frame_exposure(warped)
                         # Real camera owners use None while runtime controls are unknown/pending.
@@ -1713,6 +1733,12 @@ class InProcessAdapter:
                     if self._masked_lit_points:
                         exp = self._expected_np
                         masked = {p for p in self._masked_lit_points if exp is None or int(exp[p[0]][p[1]]) == 0}
+                    if self._hint_gate.holds_moves:
+                        self._hint_gate.observe_stones(
+                            self._active_extractor().cell_confidences(detections, img_w=w, img_h=h),
+                            self._expected_np,
+                            threshold=self._keep_threshold,
+                        )
                     weak = [d for d in all_detections if d.confidence < self._keep_threshold]
                     sustained = self._game_stone_sustain(weak, w, h)
                     observed_board = self._active_extractor().detections_to_board(
@@ -1763,7 +1789,7 @@ class InProcessAdapter:
                     if self._local_confirmation_mode and self._local_bootstrap_state == "bootstrap":
                         if self._reference is not None:
                             self._local_bootstrap_state = "ready"
-                    local_window = self._local_window
+                    local_window = window
                     if local_window is not None:
                         local_window.raw_voted = denied_stable.copy()
                         local_window.raw_observed = denied_observation.copy()
@@ -1817,6 +1843,7 @@ class InProcessAdapter:
                     if local_window is not None or (
                         self._sync.has_confirmed_move is not True
                         and not self._local_confirmation_mode
+                        and not self._hint_gate.holds_moves
                         and should_detect_moves(
                             self._game_active, self._monitor, self._paused, self._move_armed, self._sync.state.value
                         )
@@ -2030,6 +2057,7 @@ class InProcessAdapter:
 
             if (
                 not self._local_confirmation_mode
+                and not self._hint_gate.holds_moves
                 and should_feed_sync(
                     self._game_active, self._monitor or self._sync.state == SyncState.SETUP_IN_PROGRESS, self._paused
                 )
@@ -2151,6 +2179,7 @@ class InProcessAdapter:
             sync_state=self._sync.state.value,
             detected_board=observed_board.tolist() if observed_board is not None else None,
             last_motion_at=self._last_motion_at,
+            hint_lighting=self._hint_gate.status_with_motion(self._last_motion_at),
             camera_ready=bool(camera_connected),
             geometry_ready=self._geometry is not None or not self._require_geometry,
             model_ready=True,
@@ -2572,20 +2601,58 @@ class InProcessAdapter:
                 self._paused = True
             elif cmd.action == CommandType.RESUME_DETECTION:
                 self._paused = False
+            elif cmd.action == CommandType.BEGIN_HINT_LIGHTING:
+                if (
+                    self._game_active
+                    and not self._paused
+                    and not self._local_confirmation_mode
+                    and self._expected_np is not None
+                    and not self._sync.has_confirmed_move
+                    and self._move_detector.pending_move is None
+                    and cmd.data["binding_epoch"] == self._binding_epoch
+                ):
+                    self._hint_gate.begin(
+                        cmd.data["token"], {tuple(p) for p in cmd.data["points"]}, started_at=cmd.data["started_at"]
+                    )
+                    self._hint_dark_frame = self._last_raw
+                    self._update_lit_points(measure=False)
+            elif cmd.action == CommandType.HINT_LIGHTING_SHOWN:
+                if cmd.data["token"] == self._hint_gate.token:
+                    self._hint_glow_shown_at = cmd.data["shown_at"]
+                    self._schedule_glow(self._hint_gate.cells, self._hint_dark_frame)
+            elif cmd.action == CommandType.FINISH_HINT_LIGHTING:
+                if self._hint_gate.finish(cmd.data["token"], shown_at=cmd.data["shown_at"], dark=cmd.data["dark"]):
+                    self._hint_dark_frame = self._hint_glow_shown_at = None
+                    self._glow_pending -= self._hint_gate.cells
+                    self._update_lit_points()
+                    self._reset_local_accumulators(reset_motion=False)
+                    if self._expected_np is not None:
+                        self._move_detector.force_sync(self._expected_np)
             elif cmd.action == CommandType.SET_LIT_POINTS:
-                lit = {tuple(p) for p in cmd.data.get("points", [])}
-                for cell in self._lit_points - lit:
-                    self._denial_unlit_wait[cell] = GLOW_SETTLE_FRAMES
-                self._masked_lit_points = {tuple(p) for p in cmd.data.get("mask_points", cmd.data.get("points", []))}
-                if lit - self._lit_points:
-                    # A lamp just came on: the last frame read before this command is its dark reference.
-                    self._glow_ref = self._last_raw
-                    self._glow_pending = lit - self._lit_points
-                    self._glow_lit_at = time.monotonic()
-                    self._glow_wait = GLOW_SETTLE_FRAMES
-                elif not lit:
-                    self._glow_ref, self._glow_pending = None, set()
-                self._lit_points = lit
+                self._ordinary_lighting = (
+                    {tuple(p) for p in cmd.data.get("points", [])},
+                    {tuple(p) for p in cmd.data.get("mask_points", cmd.data.get("points", []))},
+                )
+                self._update_lit_points()
+
+    def _update_lit_points(self, *, measure: bool = True) -> None:
+        ordinary, mask = self._ordinary_lighting
+        lit = ordinary | self._hint_gate.cells
+        for cell in self._lit_points - lit:
+            self._denial_unlit_wait[cell] = GLOW_SETTLE_FRAMES
+        self._masked_lit_points = mask | self._hint_gate.cells
+        self._glow_pending &= lit
+        if measure and (lit - self._lit_points):
+            self._schedule_glow(lit - self._lit_points, self._last_raw)
+        elif not lit:
+            self._glow_ref = None
+        self._lit_points = lit
+
+    def _schedule_glow(self, cells: set[tuple[int, int]], dark_frame) -> None:
+        self._glow_ref = dark_frame
+        self._glow_pending = cells.copy()
+        self._glow_lit_at = time.monotonic()
+        self._glow_wait = GLOW_SETTLE_FRAMES
 
     def _maybe_send_preview(self, warped: np.ndarray, detections: list | None = None) -> None:
         if not self._viewer_active:

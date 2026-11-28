@@ -1038,3 +1038,98 @@ def test_terminal_history_releases_recovery_but_counting_keeps_it():
         assert (orch._awaiting_removal_context is None) is expected
         if expected:
             assert led.calls[-1] == ("clear",)
+
+
+def test_ranked_hint_waits_for_dark_show_before_releasing_vision():
+    import threading
+    from types import SimpleNamespace
+
+    class RankedVision(FakeVision):
+        token = None
+        sensed = False
+        finished = None
+
+        def begin_hint_lighting(self, token, points):
+            self.token = token
+            self.lit = points
+            return True
+
+        def hint_lighting_status(self, token):
+            return self.token == token, self.sensed
+
+        def hint_lighting_shown(self, token, *, shown_at):
+            assert self.token == token
+
+        def finish_hint_lighting(self, token, *, shown_at, dark):
+            assert self.token == token
+            self.finished = (shown_at, dark)
+            self.lit = []
+
+    class RankedLed(FakeLed):
+        def __init__(self):
+            super().__init__()
+            self.owner = None
+            self.clearing = threading.Event()
+            self.ack = threading.Event()
+            self.shown_at = None
+
+        def claim_hint(self, owner):
+            self.owner = SimpleNamespace(owner=owner, connection_generation=1)
+            return self.owner
+
+        def hint_is_current(self, hint):
+            return self.owner is hint
+
+        def set_points(self, points, *, strict=False, hint=None, preserve_hint=False):
+            assert hint is self.owner and strict
+            self.calls.append(("set_points", points))
+            return {"ok": True, "shown_at": time.monotonic()}
+
+        def clear(self, *, strict=False, hint=None, preserve_hint=False):
+            assert hint is self.owner and strict
+            self.clearing.set()
+            assert self.ack.wait(1)
+            self.shown_at = time.monotonic()
+            return {"ok": True, "shown_at": self.shown_at}
+
+        def reference_lighting_snapshot(self):
+            return SimpleNamespace(
+                available=True,
+                connection_generation=1,
+                shown_revision=1,
+                request_revision=1,
+                all_dark=True,
+                shown_at=self.shown_at,
+            )
+
+        def release_hint(self, hint):
+            assert self.owner is hint
+            self.owner = None
+
+    async def run():
+        orch, _, _, _ = _orch(clock=time.monotonic)
+        orch._led = led = RankedLed()
+        orch._vision = vision = RankedVision()
+        assert await orch.show_ranked_hint([(9, 3), (11, 12)], owner="new", position_is_current=lambda: True)
+        assert not vision.paused
+        assert led.calls == [
+            (
+                "set_points",
+                [
+                    {"row": 9, "col": 3, "color": "red"},
+                    {"row": 11, "col": 12, "color": "hint_orange"},
+                ],
+            )
+        ]
+        orch._tick_once()
+        assert len(led.calls) == 1
+        assert not await orch.dismiss_ranked_hint(owner="stale")
+        vision.sensed = True
+        assert await asyncio.to_thread(led.clearing.wait, 0.5)
+        assert vision.finished is None and vision.lit == [(9, 3), (11, 12)]
+        led.ack.set()
+        await orch._ranked_hint_task
+        assert vision.finished == (led.shown_at, True) and vision.lit == []
+        assert led.owner is None
+
+    asyncio.run(run())

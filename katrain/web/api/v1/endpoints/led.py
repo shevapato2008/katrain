@@ -54,7 +54,8 @@ async def led_point(request: Request, body: PointRequest):
     _touch(request)
     result = led.set_points([body.model_dump()], strict=False)
     cell = (body.row, body.col)
-    _tell_vision(request, [cell], [cell] if body.color == "remove" else [])
+    if result.get("ok"):
+        _tell_vision(request, [cell], [cell] if body.color == "remove" else [])
     return result
 
 
@@ -63,11 +64,12 @@ async def led_points(request: Request, body: PointsRequest):
     led = _get_led(request)
     _touch(request)
     result = led.set_points([p.model_dump() for p in body.points], strict=False)
-    _tell_vision(
-        request,
-        [(p.row, p.col) for p in body.points],
-        [(p.row, p.col) for p in body.points if p.color == "remove"],
-    )
+    if result.get("ok"):
+        _tell_vision(
+            request,
+            [(p.row, p.col) for p in body.points],
+            [(p.row, p.col) for p in body.points if p.color == "remove"],
+        )
     return result
 
 
@@ -76,7 +78,8 @@ async def led_clear(request: Request):
     led = _get_led(request)
     _touch(request)
     result = led.clear(strict=False)
-    _tell_vision(request, [], [])
+    if result.get("ok"):
+        _tell_vision(request, [], [])
     return result
 
 

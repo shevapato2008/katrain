@@ -95,6 +95,9 @@ class VisionService:
         self._event_callbacks: list[Callable] = []
         self._latest_status: WorkerStatus = WorkerStatus()
         self._pending_events: deque = deque()
+        self._hint_camera_token: str | None = None
+        self._retired_hint_token: str | None = None
+        self._monitor_active = False
         self._pending_moves: deque = deque()
         self._pending_local_observations: deque = deque(maxlen=1)
         self._local_confirmation_mode = False
@@ -224,6 +227,14 @@ class VisionService:
                 self._latest_status = status
         if self.usb_business_blocked:
             self._latest_status = replace(self._latest_status, recognition_ready=False, local_confirmation_ready=False)
+        elif self._retired_hint_token and self._lighting_owner is not None:
+            with self._metadata_lock:
+                token = self._retired_hint_token
+                if token and not self._hint_camera_token and self._worker:
+                    lighting = self._lighting_owner.reference_lighting_snapshot()
+                    if lighting.all_dark and lighting.shown_revision == lighting.request_revision:
+                        self._send_hint_blackout(token, shown_at=lighting.shown_at, dark=True)
+                        self._retired_hint_token = None
 
     @property
     def last_motion_at(self) -> float | None:
@@ -603,6 +614,7 @@ class VisionService:
 
     def set_monitor(self, active: bool) -> None:
         """Enable/disable monitor mode (tsumego physical board — no game session)."""
+        self._monitor_active = active
         if self._worker:
             self._worker.send_command(WorkerCommand(action=CommandType.SET_MONITOR, data={"active": active}))
 
@@ -867,6 +879,75 @@ class VisionService:
         if self._worker:
             self._worker.send_command(WorkerCommand(action=CommandType.RESUME_DETECTION))
 
+    @property
+    def report_hint_board_available(self) -> bool:
+        return not (self.usb_business_blocked or self._bound_session_id or self._monitor_active)
+
+    def begin_hint_lighting(self, token: str, points: list[tuple[int, int]]) -> bool:
+        """Arm the camera's lighting transition before sending the lamp SHOW."""
+        with self._metadata_lock:
+            self.refresh_status()
+            if (
+                self._worker is None
+                or self.usb_business_blocked
+                or not self._latest_status.recognition_ready
+                or not self._bound_session_id
+                or self._local_confirmation_mode
+                or self._hint_camera_token is not None
+            ):
+                return False
+            self._drain_worker()
+            if self._pending_moves:
+                return False
+            self._hint_camera_token = token
+            self._retired_hint_token = None
+            self._worker.send_command(
+                WorkerCommand(
+                    action=CommandType.BEGIN_HINT_LIGHTING,
+                    data={
+                        "token": token,
+                        "points": points,
+                        "started_at": time.monotonic(),
+                        "binding_epoch": self._binding_epoch,
+                    },
+                )
+            )
+            return True
+
+    def hint_lighting_status(self, token: str) -> tuple[bool, bool]:
+        """Return the worker's mask acknowledgement and fresh placement/hand evidence."""
+        self.refresh_status()
+        active, changed = self._latest_status.hint_lighting
+        return bool(active == token and self._latest_status.recognition_ready), changed
+
+    def hint_lighting_shown(self, token: str, *, shown_at: float) -> None:
+        if self._worker and token == self._hint_camera_token:
+            self._worker.send_command(
+                WorkerCommand(action=CommandType.HINT_LIGHTING_SHOWN, data={"token": token, "shown_at": shown_at})
+            )
+
+    def finish_hint_lighting(self, token: str, *, shown_at: float, dark: bool) -> None:
+        with self._metadata_lock:
+            if token != self._hint_camera_token:
+                return
+            self._drain_worker()
+            self._hint_camera_token = None
+            if self._worker:
+                self._send_hint_blackout(token, shown_at=shown_at, dark=dark)
+                self._retired_hint_token = None if dark else token
+
+    def _send_hint_blackout(self, token: str, *, shown_at: float, dark: bool) -> None:
+        self._worker.send_command(
+            WorkerCommand(
+                action=CommandType.FINISH_HINT_LIGHTING,
+                data={
+                    "token": token,
+                    "shown_at": shown_at,
+                    "dark": dark,
+                },
+            )
+        )
+
     def set_lit_points(
         self, points: list[tuple[int, int]], *, mask_points: list[tuple[int, int]] | None = None
     ) -> None:
@@ -925,6 +1006,8 @@ class VisionService:
             evt = self._worker.get_event()
             if evt is None:
                 break
+            if self._hint_camera_token is not None and isinstance(evt, dict) and evt.get("type") == "move_pending":
+                continue
             if self._game_over and (
                 isinstance(evt, (ConfirmedMove, LocalWindowObservation))
                 or (

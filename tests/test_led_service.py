@@ -1511,7 +1511,7 @@ def test_reconnect_never_replays_strict_or_superseded_guidance(replacement):
         svc.set_rgb_points([{"row": 2, "col": 2, "rgb": (0, 50, 0)}])
     else:
         # A strict request with no worker times out; it still invalidates guidance.
-        svc._submit = lambda commands, strict: {"ok": False}
+        svc._submit = lambda commands, strict, **kwargs: {"ok": False}
         svc.set_points([{"row": 2, "col": 2, "color": "black"}], strict=True)
     svc._close_serial()
     fresh = LinkSerial(_link_line(), clock)
@@ -2202,3 +2202,70 @@ def test_reference_lighting_obsolete_strict_timeout_preserves_new_dark_ack(monke
     assert svc.try_commit_reference_lighting(tokens[0], lambda: commits.append("newer"))
     assert commits == ["newer"]
     svc._close_serial()
+
+
+def test_ranked_guidance_uses_one_adaptive_frame_and_requires_current_owner():
+    service, serial = _make_service(clock=time.monotonic)
+    service.start()
+    try:
+        owner = service.claim_hint("hint-1")
+        assert owner is not None
+        colors = ("red", "hint_orange", "hint_yellow", "green", "hint_cyan", "hint_blue", "hint_violet")
+        points = [{"row": 9, "col": index, "color": color} for index, color in enumerate(colors)]
+        palette = (
+            (255, 0, 0),
+            (247, 155, 58),
+            (244, 211, 77),
+            (0, 255, 0),
+            (101, 230, 225),
+            (40, 92, 176),
+            (189, 147, 247),
+        )
+        shown = service.set_points(points, strict=True, hint=owner)
+        assert shown["ok"] and shown["shown_at"] is not None
+        assert serial.seti_lines()[-7:] == [
+            f"SETI {rc2idx(9, col)} {r} {g} {b}" for col, (r, g, b) in enumerate(palette)
+        ]
+        assert not service.clear(preserve_hint=True)["ok"]
+        old_count = serial.written.count("SHOW")
+        service.set_guidance_scale(0.5)
+        deadline = time.monotonic() + 1.0
+        while serial.written.count("SHOW") == old_count and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert serial.written.count("SHOW") == old_count + 1
+        assert serial.seti_lines()[-7] == f"SETI {rc2idx(9, 0)} 128 0 0"
+
+        assert service.clear(strict=True, hint=owner)["shown_at"] is not None
+        service.release_hint(owner)
+        replacement = service.claim_hint("hint-2")
+        assert replacement is not None
+        assert service.set_points(points[:1], strict=True, hint=replacement)["ok"]
+        assert not service.clear(strict=True, hint=owner)["ok"]
+        assert service.hint_is_current(replacement)
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("takeover", ["points", "rgb", "clear"])
+def test_physical_writer_takes_over_ranked_guidance_and_rejects_old_clear(takeover):
+    service, serial = _make_service(clock=time.monotonic)
+    service.start()
+    try:
+        owner = service.claim_hint("hint")
+        assert service.set_points([{"row": 9, "col": 9, "color": "red"}], strict=True, hint=owner)["ok"]
+        before = len(serial.written)
+        if takeover == "points":
+            result = service.set_points([{"row": 3, "col": 3, "color": "green"}], strict=True)
+        elif takeover == "rgb":
+            result = service.set_rgb_points([{"row": 3, "col": 3, "rgb": (4, 5, 6)}], strict=True)
+        else:
+            result = service.clear(strict=True)
+        assert result["ok"] and not service.hint_is_current(owner)
+        assert serial.written[before : before + 2] == ["CLEAR", "SHOW"]
+        assert service.hint_blackout_at(owner) is not None
+        before = serial.written.count("SHOW")
+        assert not service.clear(strict=True, hint=owner)["ok"]
+        service.set_guidance_scale(0.3)
+        assert serial.written.count("SHOW") == before
+    finally:
+        service.stop()

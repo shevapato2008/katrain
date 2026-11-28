@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { KIOSK_HINT_PALETTE } from '../../features/analysis/kioskCandidates';
 import { LED_HEX, LED_LABEL, type LedIntent } from '../constants/ledColors';
 
 const intents: LedIntent[] = ['black', 'white', 'remove', 'hint'];
@@ -13,6 +14,12 @@ describe('ledColors', () => {
     expect(LED_HEX.white).toBe('#34c759');
     expect(LED_HEX.remove).toBe('#2f6fff');
     expect(LED_HEX.hint).toBe('#ffffff');
+  });
+
+  it('shares the seven approved rank colours with candidate tables and canvases', () => {
+    expect(KIOSK_HINT_PALETTE.map(colour => colour.fill)).toEqual([
+      '#FF0000', '#F79B3A', '#F4D34D', '#00FF00', '#65E6E1', '#285CB0', '#BD93F7',
+    ]);
   });
 
   it('labels are the Chinese colour names', () => {

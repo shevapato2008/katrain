@@ -518,14 +518,16 @@ describe('屏 20 · 盘上的交互', () => {
     expect(boardProps.showCoordinates).toBe(false);
   });
 
-  it('前五推荐追加第六行实战，按SGF白方转换候选，PSV分母含未展示的候选', () => {
+  it('前七推荐追加第八行实战，按SGF白方转换候选，PSV分母含未展示的候选', () => {
     const top_moves = Array.from({ length: 10 }, (_, i) => ({ ...analysis.top_moves[0], move: `A${i + 1}`, psv: 1, visits: i === 0 ? 900 : 1 }));
     detail = { ...baseDetail(), game: { ...game, sgf_content: '(;SZ[19];B[pd];B[dd];W[qp])' }, analysisByMove: { 2: { ...analysis, top_moves } } };
     renderPage();
     const rows = screen.getAllByTestId('ai-recommend-row');
-    expect(rows).toHaveLength(6);
+    expect(rows).toHaveLength(8);
     expect(rows[0]).toHaveTextContent('A1');
-    expect(rows[5]).toHaveTextContent('R4实战');
+    expect(rows[6]).toHaveTextContent('A7');
+    expect(rows[7]).toHaveTextContent('R4实战');
+    expect(within(rows[7]).queryByTestId('hint-rank-badge-8')).toBeNull();
     expect(rows[0]).toHaveTextContent('10%');
     expect(rows[0]).toHaveTextContent('−4.1');
     expect(rows[0]).toHaveTextContent('36.0%');

@@ -48,11 +48,12 @@ function pickTab(name: string) {
 describe('职业报告固定右栏', () => {
   beforeEach(() => { vi.clearAllMocks(); mocks.getAlbum.mockResolvedValue(album); analysisByMove = { 0: analysis }; analysisFailed = false; analysisParameters = null; parametersValid = undefined; analysisCompleted = false; });
 
-  it('让子局按SGF白方视角显示前五和第六行实战，PSV分母包含全部十条候选', async () => {
+  it('让子局按SGF白方视角显示前七和第八行实战，PSV分母包含全部十条候选', async () => {
     renderPage(); await loaded();
     const rows = screen.getAllByTestId('ai-recommend-row');
-    expect(rows).toHaveLength(6);
-    expect(rows[5]).toHaveTextContent('D4实战');
+    expect(rows).toHaveLength(8);
+    expect(rows[6]).toHaveTextContent('A7');
+    expect(rows[7]).toHaveTextContent('D4实战');
     expect(rows[0]).toHaveTextContent('10%');
     expect(rows[0]).toHaveTextContent('−4.1');
     expect(rows[0]).toHaveTextContent('36.0%');
@@ -129,7 +130,7 @@ describe('职业报告固定右栏', () => {
       expect(screen.getByRole('button', { name, exact: true })).toHaveAttribute('aria-pressed', 'true');
     }
     pickTab('推荐');
-    expect(screen.getAllByTestId('ai-recommend-row')).toHaveLength(6);
+    expect(screen.getAllByTestId('ai-recommend-row')).toHaveLength(8);
   });
 
   it('详情保留赛事日期结果段位规则贴目状态来源，查看棋谱仍跳转原页', async () => {
@@ -200,7 +201,7 @@ describe('职业报告固定右栏', () => {
     mocks.getAlbum.mockResolvedValue({ ...album, rules: 'japanese', komi });
     renderPage(); await loaded();
     expect(screen.queryByTestId('kifu-report-head')).toBeNull();
-    expect(screen.getAllByTestId('ai-recommend-row')).toHaveLength(6);
+    expect(screen.getAllByTestId('ai-recommend-row')).toHaveLength(8);
     fireEvent.click(screen.getByRole('button', { name: '对局详情' }));
     const dialog = screen.getByRole('dialog', { name: '对局详情' });
     const metadata = screen.getByTestId('kifu-report-metadata');

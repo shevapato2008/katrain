@@ -15,7 +15,8 @@ import { formatKifuRank } from '../../utils/rank';
 import { useSound } from '../../hooks/useSound';
 import { useReplayStoneSound } from '../../hooks/useReplayStoneSound';
 import { useTranslation } from '../../hooks/useTranslation';
-import LiveBoard, { type AiMoveMarker } from '../../components/live/LiveBoard';
+import LiveBoard from '../../components/live/LiveBoard';
+import { kioskReportCandidates } from '../../features/analysis/kioskCandidates';
 import { reportPlayerToMove } from '../../utils/reportPlayer';
 import PhysicalBoardButton from '../components/PhysicalBoardButton';
 import { ReportAnalysisRail } from '../components/report/ReportAnalysisRail';
@@ -79,13 +80,12 @@ export default function KifuReportDetailPage() {
     ready: !!parsed && !!detail, boardSize, selected: selectedPosition?.id === id });
   const playerToMove = reportPlayerToMove(parsed?.stoneColors, boardCursor, parsed?.setupCount);
   const currentAnalysis = analysisByMove[at] ?? null;
-  const markers = useMemo((): AiMoveMarker[] | null => {
-    if (!showAiMarkers || !currentAnalysis?.top_moves?.length) return null;
-    return currentAnalysis.top_moves.slice(0, 5).map((move, rank) => ({
-      move: move.move, rank: rank + 1, visits: move.visits,
-      winrate: playerToMove === 'B' ? move.winrate ?? 0 : 1 - (move.winrate ?? 0), score_lead: playerToMove === 'B' ? move.score_lead ?? 0 : -(move.score_lead ?? 0),
-    }));
-  }, [currentAnalysis, showAiMarkers, playerToMove]);
+  const candidates = useMemo(() => kioskReportCandidates(
+    currentAnalysis?.top_moves ?? [],
+    currentAnalysis ? parsed?.moves[boardCursor] ?? analysisByMove[at + 1]?.move : null,
+    { moves: parsed?.moves ?? [], cursor: boardCursor, boardSize,
+      colors: parsed?.stoneColors, setupCount: parsed?.setupCount },
+  ), [currentAnalysis, parsed, boardCursor, analysisByMove, at, boardSize]);
   const grades = useMemo(() => gradedMoves(analysisByMove), [analysisByMove]);
   const points = useMemo((): WinratePoint[] => (detail?.moves ?? []).filter((row) => row.winrate != null && analysisByMove[row.move_number]).map((row) => ({
     moveNumber: row.move_number, winrate: row.winrate!,
@@ -118,16 +118,15 @@ export default function KifuReportDetailPage() {
             moves={parsed.moves} stoneColors={parsed.stoneColors}
             currentMove={boardCursor} boardSize={boardSize} nextColor={playerToMove}
             showCoordinates={false} minimumCanvasSize={0} minContainerHeight={0}
-            aiMarkers={markers} showAiMarkers={showAiMarkers} pvMoves={pvMoves}
+            rankedCandidates={candidates.ranked} showAiMarkers={showAiMarkers} pvMoves={pvMoves}
             onIntersectionClick={(x, y) => {
               if (activeMove) { setVariation(null); return; }
               if (!showAiMarkers) return;
               const move = `${'ABCDEFGHJKLMNOPQRSTUVWXYZ'[x]}${y + 1}`;
-              if (currentAnalysis?.top_moves.some((candidate) => candidate.move === move)) {
+              if (candidates.ranked.some((candidate) => candidate.move === move)) {
                 setVariation({ id, position: at, move });
               }
             }}
-            aiMarkerLimit={5}
             showMoveNumbers={showMoveNumbers} showTerritory={showTerritory}
             ownership={showTerritory ? currentAnalysis?.ownership ?? null : null}
             tryMoves={tryMoveMode ? tryMoves : undefined}
@@ -159,7 +158,7 @@ export default function KifuReportDetailPage() {
             sub={interpolate(t("{value1} · {at} / {totalMoves} {value4}", "{value1} · {at} / {totalMoves} {value4}"), { value1: album.date_played ?? '', at: at, totalMoves: totalMoves, value4: t('kifu:moves_unit', '手') })}
           />)}
           analysis={currentAnalysis} analysisByMove={analysisByMove}
-          playerToMove={playerToMove} actualMove={parsed.moves[boardCursor]}
+          playerToMove={playerToMove} candidates={candidates.rows}
           currentMove={at} totalMoves={totalMoves} points={points} lead={leadPoints}
           onMoveClick={selectMove} activeMove={activeMove}
           onCandidateClick={(move) => {

@@ -5,7 +5,8 @@ import Modal from '@mui/material/Modal';
 import type { MoveAnalysis } from '../../../types/live';
 import type { WinratePoint } from '../../../features/report/reportStats';
 import { useTranslation } from '../../../hooks/useTranslation';
-import { reportCandidates } from '../../../features/analysis/reportCandidates';
+import type { KioskReportCandidate } from '../../../features/analysis/kioskCandidates';
+import { HintCandidateCount, HintColumnLabels, HintRankBadge, hintPercent, hintScore } from '../physical/HintPanel';
 import { Icon } from '../../shell/icons';
 import MoveGradePanel from './MoveGradePanel';
 import { ReviewWinratePlot, type LeadPoint } from './ReviewWinratePlot';
@@ -23,7 +24,7 @@ interface Props {
   analysis: MoveAnalysis | null;
   analysisByMove: Record<number, MoveAnalysis>;
   playerToMove: 'B' | 'W';
-  actualMove?: string;
+  candidates: readonly KioskReportCandidate[];
   currentMove: number;
   totalMoves: number;
   points: readonly WinratePoint[];
@@ -44,33 +45,36 @@ export function ReportAnalysisRail(props: Props) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [expandControlContainer, setExpandControlContainer] = useState<HTMLDivElement | null>(null);
   const railRef = useRef<HTMLDivElement>(null);
-  const playedMove = props.actualMove ?? props.analysisByMove[props.currentMove + 1]?.move;
-  const displayCandidates = reportCandidates(props.analysis?.top_moves ?? [], props.analysis ? playedMove : null);
-  const percentage = (value: number | null | undefined) => value == null ? '—' : `${(value * 100).toFixed(1)}%`;
-  const leadLabel = (value: number | null | undefined) => value == null ? '—' : `${value >= 0 ? '+' : '−'}${Math.abs(value).toFixed(1)}`;
+  const displayCandidates = props.candidates;
+  const rankedCount = displayCandidates.filter(move => move.rank != null).length;
+  const percentage = (value: number | null | undefined) => hintPercent(value, 1);
   const black = t('review:black', '黑');
   const white = t('review:white', '白');
   const detailsLabel = t('report:game_details', '对局详情');
   const close = () => setDetailsOpen(false);
 
   const recommendation = <section className="report-analysis-rail__candidates" data-testid={`${props.testId}-ai`}>
-    <div className="report-analysis-rail__candidate-head"><strong>{t('report:ai_recommendation', 'AI推荐')} · {props.playerToMove === 'B' ? black : white}{t('report:to_play', '方待落子')}</strong>{props.statusVisible && !detailsOpen && props.analysis ? props.status : <span>{t('report:after_move', '第 {n} 手后').replace('{n}', String(props.currentMove))}</span>}</div>
+    <div className="report-analysis-rail__candidate-head"><strong>{t('report:ai_recommendation', 'AI推荐')} · {props.playerToMove === 'B' ? black : white}{t('report:to_play', '方待落子')} {props.analysis && <HintCandidateCount count={rankedCount} />}</strong>{props.statusVisible && !detailsOpen && props.analysis ? props.status : <span>{t('report:after_move', '第 {n} 手后').replace('{n}', String(props.currentMove))}</span>}</div>
     {props.analysis ? <>
       <div className="report-analysis-rail__columns">
-        <span>{t('live:suggested_move', '着点')}</span><span>{t('live:recommendation', '推荐度')}</span>
-        <span>{t('report:score_difference', '目差')}</span><span>{t('live:winrate', '胜率')}</span>
+        <HintColumnLabels />
       </div>
-      <div className="report-analysis-rail__candidate-list" data-testid="report-candidate-list">
+      <div key={props.currentMove} className="report-analysis-rail__candidate-list" data-testid="report-candidate-list">
         {displayCandidates.map((move, index) => {
           const score = move.score_lead == null ? null : props.playerToMove === 'B' ? move.score_lead : -move.score_lead;
           const winrate = move.winrate == null ? null : props.playerToMove === 'B' ? move.winrate : 1 - move.winrate;
           return <button key={`${index}-${move.move}`} type="button" className="report-analysis-rail__candidate"
             data-actual={move.isActualMove || undefined} data-testid="ai-recommend-row"
-            disabled={!move.pv.length} aria-pressed={props.activeMove === move.move}
+            disabled={!move.pv?.length} aria-pressed={props.activeMove === move.move}
             onClick={() => props.onCandidateClick(move.move)}>
-            <span><i className={`kifu-record__stone kifu-record__stone--${props.playerToMove === 'B' ? 'black' : 'white'}`} aria-hidden="true" />{move.move}{move.isActualMove && <small>{index >= 5 ? t('report:actual_move_short', '实战') : '✓'}</small>}</span>
+            <span className="hint-candidate-point">
+              {move.rank != null ? <HintRankBadge rank={move.rank} /> : <i aria-hidden="true" />}
+              <span>{move.move.toLowerCase() === 'pass' ? t('kifu:pass', '虚手') : move.move}
+                {move.isActualMove && <small>{move.rank == null ? t('report:actual_move_short', '实战') : '✓'}</small>}
+              </span>
+            </span>
             <span>{move.percentage == null ? '—' : `${move.percentage.toFixed(0)}%`}</span>
-            <span>{leadLabel(score)}</span><span>{percentage(winrate)}</span>
+            <span>{hintScore(score)}</span><span>{hintPercent(winrate, 1)}</span>
           </button>;
         })}
       </div>
@@ -88,7 +92,7 @@ export function ReportAnalysisRail(props: Props) {
     <MoveGradePanel expandControlContainer={expandControlContainer} analysis={props.analysisByMove} totalMoves={props.totalMoves} onMoveClick={props.onMoveClick}
       recommendation={recommendation}
       trend={<div className="report-trend">
-        <div className="tline"><span className="wr">{t('live:black_winrate', '黑方胜率')} <b>{percentage(props.analysis?.winrate)}</b></span><span className="sl">{t('live:black_lead', '黑方领先')} <b>{leadLabel(props.analysis?.score_lead)}</b> {t('live:points_unit', '目')}</span></div>
+        <div className="tline"><span className="wr">{t('live:black_winrate', '黑方胜率')} <b>{percentage(props.analysis?.winrate)}</b></span><span className="sl">{t('live:black_lead', '黑方领先')} <b>{hintScore(props.analysis?.score_lead)}</b> {t('live:points_unit', '目')}</span></div>
         <div className="evalpad"><ReviewWinratePlot points={props.points} lead={props.lead}
           empty={props.points.length < 2 ? t('review:plot_thin', '报告里还没有算出来的手') : ''}
           axisTop="100%" axisMid="50%" axisBottom="0%"

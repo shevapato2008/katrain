@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import type { GameState } from '../../api';
 import type { PositionAnalysis } from '../membership/types';
 import { usePaidPosition } from './usePaidPosition';
+import { kataGoKioskCandidates } from './kioskCandidates';
 
 /** Project a private receipt without mutating the shared session or its history. */
 export function projectPaidPlayPosition(raw: GameState, result: PositionAnalysis['result'] | null): GameState {
@@ -48,7 +49,10 @@ export function usePaidPlayPosition({ gameState: raw, sessionId, identityKey, st
   const paid = usePaidPosition({ identityKey, status, token, snapshotKey, profile: 'normal',
     input: { session_id: sessionId, expected_position_key: raw?.expected_position_key ?? undefined }, enabled: eligible });
   const gameState = useMemo(() => !raw ? null : active ? projectPaidPlayPosition(raw, paid.result) : raw, [active, raw, paid.result]);
-  return { ...paid, active, eligible, gameState,
+  const hintCandidates = useMemo(() => raw && paid.showHints && paid.result
+    ? kataGoKioskCandidates(paid.result.moves, raw)
+    : null, [raw, paid.result, paid.showHints]);
+  return { ...paid, active, eligible, gameState, hintCandidates,
     requiresLogin: active ? !authenticated : raw?.analysis_delivered === false,
     unavailable: (active && authenticated && !eligible) || (raw?.game_type === 'free' && raw.analysis_allowed === false),
   };

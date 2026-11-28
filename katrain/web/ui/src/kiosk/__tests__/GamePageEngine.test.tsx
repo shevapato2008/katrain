@@ -462,7 +462,7 @@ describe('GamePage engine mode', () => {
     it('ok:true sets activeEngineKind and passes the decoded overlay through to Board (options)', async () => {
       const candidates = [
         { col: 3, row: 3, prob: 0.6, winrate: 0.55, delta: -1.2 },
-        { col: 15, row: 15, prob: 0.3, winrate: 0.5, delta: -2.1 },
+        { col: 15, row: 15, prob: 0, winrate: 0, delta: 0, missing_metrics: ['prob', 'winrate', 'delta'] },
       ];
       (API.platformEngineAnalysis as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
         ok: true, kind: 'options', data: { candidates },
@@ -476,6 +476,9 @@ describe('GamePage engine mode', () => {
       });
       const overlay = JSON.parse(screen.getByTestId('board').getAttribute('data-overlay')!);
       expect(overlay).toEqual({ kind: 'options', candidates });
+      const rows = screen.getAllByTestId('game-hint-row');
+      expect(rows[0]).toHaveTextContent('1D460%−1.255.0%');
+      expect(rows[1]).toHaveTextContent('2Q16———');
     });
 
     it('clicking the same active area kind closes and reopens its cache (one request)', async () => {

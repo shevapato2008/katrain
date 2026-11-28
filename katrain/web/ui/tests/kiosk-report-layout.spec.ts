@@ -6,7 +6,7 @@ const sgf = '(;SZ[19]PB[黑棋手]PW[白棋手];B[pd];W[dd];B[qp];W[dq])';
 const top_moves = Array.from({ length: 10 }, (_, i) => ({ move: ['Q10', 'D10', 'C3', 'R6', 'K10', 'S3', 'A4', 'B4', 'E10', 'F10'][i], visits: 100, winrate: .64, score_lead: 4.1, prior: .1, psv: 1, pv: ['Q10', 'D10'] }));
 const rows = Array.from({ length: 5 }, (_, n) => ({
   id: n, task_id: 42, move_number: n, status: 'success', winrate: .62, score_lead: 3.2, visits: 1000,
-  top_moves, ownership: null, actual_move: n ? 'D4' : null, actual_player: n ? (n % 2 ? 'B' : 'W') : null,
+  top_moves: n === 3 ? top_moves.slice(0, 5) : top_moves, ownership: null, actual_move: n ? 'D4' : null, actual_player: n ? (n % 2 ? 'B' : 'W') : null,
   delta_score: 0, delta_winrate: 0, grade: 'best', points_lost: 0, is_top_move: true,
 }));
 const game = {
@@ -38,7 +38,13 @@ for (const professional of [false, true]) {
     await page.goto(professional ? '/kiosk/kifu/7' : '/kiosk/report/42');
     const rail = page.locator('.report-analysis-rail');
     await expect(rail).toBeVisible();
-    await expect(page.getByTestId('ai-recommend-row')).toHaveCount(5);
+    await expect(page.getByTestId('ai-recommend-row')).toHaveCount(7);
+    await page.getByTestId('hint-rank-badge-7').scrollIntoViewIfNeeded();
+    await expect(page.getByTestId('hint-rank-badge-7')).toBeInViewport();
+    await page.getByRole('button', { name: '上一手', exact: true }).click();
+    await expect(page.getByTestId('hint-rank-badge-5')).toHaveCount(1);
+    await expect(page.getByTestId('hint-rank-badge-6')).toHaveCount(0);
+    await page.getByRole('button', { name: '下一手', exact: true }).click();
     const rect = await rail.boundingBox();
     expect(rect?.width).toBe(460); expect(rect?.height).toBe(516);
     expect(await rail.evaluate((el) => el.scrollHeight)).toBeLessThanOrEqual(516);

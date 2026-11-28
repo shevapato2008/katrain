@@ -3,7 +3,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useNavigate, useParams } from 'react-router-dom';
 
 import { isActiveReportStatus, ReportsAPI, type ReportTaskSummary } from '../../api/reportApi';
-import LiveBoard, { type AiMoveMarker } from '../../components/live/LiveBoard';
+import LiveBoard from '../../components/live/LiveBoard';
+import { kioskReportCandidates } from '../../features/analysis/kioskCandidates';
 import { useAuth } from '../../context/AuthContext';
 import { membershipErrorCode, membershipErrorText } from '../../features/membership/presentation';
 import { winrateSeries } from '../../features/report/reportStats';
@@ -210,16 +211,12 @@ export default function ReportDetailPage() {
     : (game?.move_count || 0);
   const ownership = currentAnalysis?.ownership || null;
 
-  const aiMarkers = useMemo((): AiMoveMarker[] | null => {
-    if (!currentAnalysis?.top_moves?.length) return null;
-    return currentAnalysis.top_moves.slice(0, 5).map((move, index) => ({
-      move: move.move,
-      rank: index + 1,
-      visits: move.visits,
-      winrate: playerToMove === 'B' ? move.winrate ?? 0 : 1 - (move.winrate ?? 0),
-      score_lead: playerToMove === 'B' ? move.score_lead ?? 0 : -(move.score_lead ?? 0),
-    }));
-  }, [currentAnalysis, playerToMove]);
+  const candidates = useMemo(() => kioskReportCandidates(
+    currentAnalysis?.top_moves ?? [],
+    currentAnalysis ? previewData?.moves[boardCursor] ?? analysisByMove[currentMove + 1]?.move : null,
+    { moves: previewData?.moves ?? [], cursor: boardCursor, boardSize,
+      colors: previewData?.stoneColors, setupCount },
+  ), [currentAnalysis, previewData, boardCursor, analysisByMove, currentMove, boardSize, setupCount]);
 
   const pvMoves = useMemo(() => {
     if (!activeMove) return null;
@@ -386,8 +383,7 @@ export default function ReportDetailPage() {
             boardSize={boardSize}
             showCoordinates={false}
             pvMoves={pvMoves}
-            aiMarkers={aiMarkers}
-            aiMarkerLimit={5}
+            rankedCandidates={candidates.ranked}
             showAiMarkers={showAiMarkers}
             showMoveNumbers={showMoveNumbers}
             showTerritory={showTerritory}
@@ -398,7 +394,7 @@ export default function ReportDetailPage() {
             // 盘上的标记与候选行都可打开变化，点其它位置关闭。
             onIntersectionClick={!tryMoveMode ? (x, y) => {
               const coord = coordAt(x, y);
-              const hit = showAiMarkers && aiMarkers?.some((m) => m.move === coord);
+              const hit = showAiMarkers && candidates.ranked.some((m) => m.move === coord);
               setActiveVariation(hit ? { identity: reportIdentity, position: currentMove, move: coord } : null);
             } : undefined}
           />
@@ -423,7 +419,7 @@ export default function ReportDetailPage() {
           sub={sub}
         />)}
         analysis={currentAnalysis} analysisByMove={analysisByMove}
-        playerToMove={playerToMove} actualMove={previewData.moves[boardCursor]}
+        playerToMove={playerToMove} candidates={candidates.rows}
         currentMove={currentMove} totalMoves={totalMoves} points={points} lead={leadPoints}
         onMoveClick={handleMoveChange} activeMove={activeMove}
         onCandidateClick={(move) => {

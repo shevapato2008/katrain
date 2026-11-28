@@ -383,6 +383,7 @@ async def test_options_missing_parallel_arrays_defaults_to_zero_for_every_coord(
         assert candidate.prob == pytest.approx(0.0)
         assert candidate.winrate == pytest.approx(0.0)
         assert candidate.delta == pytest.approx(0.0)
+        assert candidate.missing_metrics == ["prob", "winrate", "delta"]
 
 
 async def test_options_shorter_prob_array_does_not_truncate_candidates():

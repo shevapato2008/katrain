@@ -32,6 +32,7 @@ interface Props {
   onTimeout?: (color: 'B' | 'W') => void;
   onHint?: () => void;
   hintEnabled?: boolean;
+  hintPanel?: React.ReactNode;
   isGameOver?: boolean;
   /**
    * 升降级对弈。**不是只把请求掐掉,是整块不渲染** —— 规范 §8:
@@ -318,7 +319,7 @@ function SeatRow({ gameState, color, displayName, turn, state, untimed, lang, t,
  * —— 这个数只在真浏览器里量,见 `tests/kiosk-screen-05-game.spec.ts` 的本地对局那几条。
  */
 const GameControlPanel = ({
-  gameState, playerRanks, onAction, onNavigate, analysisToggles, onToggleAnalysis, onHint, hintEnabled = false,
+  gameState, playerRanks, onAction, onNavigate, analysisToggles, onToggleAnalysis, onHint, hintEnabled = false, hintPanel,
   isGameOver = false, isRanked = false, analysisRequiresLogin = false, analysisUnavailable = false, engineMode = false,
   activeEngineKind = null, onEngineAnalysis, engineItemCounts = null, hardwareFault = null, physicalStatus = null, onTimeExpired,
   onTimeout, counting = false, statusSlot = null, territory, platformClock = null, platformPhase = null,
@@ -499,15 +500,13 @@ const GameControlPanel = ({
       reason: analysisReason,
     },
     {
-      // AI 支招 = 一次性动作(顶部 N 个候选点,实体盘上白闪),**不是开关** ——
-      // 所以它没有 `pressed`。原来那个独立的顶栏支招键在 kiosk-ui-redesign 里已经并进来了。
-      key: 'hint', icon: 'lightbulb', label: t('Suggest', '支招'),
+      key: 'hint', icon: 'lightbulb', label: t('Suggest', '支招'), pressed: !!hintPanel,
       onClick: () => onHint?.(), disabled: !hintEnabled || analysisDisabled,
       reason: analysisReason,
     },
     ...(evalAllowed ? [{
       key: 'score', icon: 'trend-up' as const, label: t('Chart', '图表'),
-      pressed: !analysisDisabled && showScore,
+      pressed: !hintPanel && !analysisDisabled && showScore,
       onClick: () => onToggleAnalysis('score'),
       disabled: analysisDisabled,
       reason: analysisReason,
@@ -624,7 +623,8 @@ const GameControlPanel = ({
           在此之前 engineMode 下右栏中段是**空着约 148px** 的,登记在 scope.md 屏 10。
           `scrollbar` 是显式画的那根 —— `.kiosk-fold__body.mvrows` 把原生条宽度设成 0
           (460 的算术不许被滚动条改),所以「能滚」这件事得自己说出来。 */}
-      {showMoves && (
+      {hintPanel}
+      {!hintPanel && showMoves && (
         <KioskFold
           fold="moves"
           grow
@@ -645,7 +645,7 @@ const GameControlPanel = ({
 
 
 
-      {showScore && (
+      {!hintPanel && showScore && (
         <KioskFold
           fold="eval"
           title={t('game:eval_title_short', '胜率 · KataGo')}

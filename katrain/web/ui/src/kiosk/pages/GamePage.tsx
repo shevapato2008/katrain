@@ -1,5 +1,5 @@
 import { displayPlayerName } from '../../features/auth/accountDisplay';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Typography, Button, CircularProgress, Alert, Dialog, DialogTitle, DialogContent, DialogContentText, DialogActions, Snackbar } from '@mui/material';
 // TipsAndUpdates is intentionally NOT imported: the standalone header hint button is gone
 // (AI 支招 is folded into the right-panel button in GameControlPanel). EmojiEvents is used
@@ -48,6 +48,7 @@ import { getCurrentKioskActivityStorage } from '../storage/kioskActivityStorage'
 import { useGameCelebration } from '../hooks/useGameCelebration';
 import { isStrictBoxKiosk } from '../shell/boxUrls';
 import { usePaidPlayPosition } from '../../features/analysis/usePaidPlayPosition';
+import { KIOSK_HINT_LIMIT, legacyKioskCandidates, platformKioskCandidates } from '../../features/analysis/kioskCandidates';
 import { ConsumptionQuoteDialog } from '../../features/membership/ConsumptionQuoteDialog';
 
 type EngineAnalysisKind = 'area' | 'options' | 'judge' | 'variation';
@@ -267,7 +268,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
     score: true,
   }));
   const displayAnalysisToggles = paid.active ? { ...analysisToggles,
-    hints: paid.showHints, ownership: paid.showOwnership, score: paid.showScore,
+    ownership: paid.showOwnership, score: paid.showScore,
   } : analysisToggles;
 
   const [showResignConfirm, setShowResignConfirm] = useState(false);
@@ -285,9 +286,15 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
   // frame before the effect below catches up, flashing over the escalation dialog it's
   // supposed to defer to (board-loss precedence: escalation > recalibration > board-lost).
   const [escalationOpen, setEscalationOpen] = useState(() => session.physicalReminder?.kind === 'escalation');
-  const hintPositionKey = `${sessionId ?? ''}|${session.gameState?.game_id ?? ''}|${session.gameState?.current_node_id ?? ''}`;
+  const hintPositionKey = `${identityKey ?? ''}|${sessionId ?? ''}|${session.gameState?.game_id ?? ''}|${session.gameState?.current_node_id ?? ''}`;
   const [hintState, setHintState] = useState<{ key: string; data: HintResponse } | null>(null);
   const hint = hintState?.key === hintPositionKey ? hintState.data : null;
+  const hintRequestRef = useRef<{ position: string } | null>(null);
+  const currentHintPosition = useRef(hintPositionKey);
+  currentHintPosition.current = hintPositionKey;
+  const legacyCandidates = useMemo(() => hint && session.gameState
+    ? legacyKioskCandidates(hint.moves, session.gameState)
+    : null, [hint, session.gameState]);
   const [hintFailure, setHintError] = useState<'ranked' | 'disabled' | 'insufficient' | 'failed' | null>(null);
   const hintError = hintFailure === 'ranked' ? t('Not available in ranked games', '升降级对局不可用')
     : hintFailure === 'disabled' ? t('Hint is not enabled', '支招功能未开放')
@@ -452,6 +459,11 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
     geometry?.completeRecalibration,
     session.gameState?.game_id,
   );
+  const hintConfirming = physicalPlay && visionSync.latestEvent?.type === 'move_pending';
+  const confirmationRef = useRef({ active: false, epoch: 0 });
+  if (confirmationRef.current.active !== hintConfirming) {
+    confirmationRef.current = { active: hintConfirming, epoch: confirmationRef.current.epoch + 1 };
+  }
   const localPhysicalGame = physicalPlay && session.gameState?.game_type === 'pvp_local';
   const recoveryScope = `${sessionId}|${session.gameState?.game_id}`;
   const geometryValid = !geometry?.status || (geometry.loaded !== false && geometry.status.phase === 'ready'
@@ -778,47 +790,43 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
 
   const closeHint = useCallback(() => {
     setHintState(null);
-    if (paid.active) {
-      paid.hideHints();
-      if (physicalPlay) API.hintDismiss().catch(() => undefined);
-      return;
-    }
-    API.hintDismiss().catch(() => undefined);
+    if (paid.active) paid.hideHints();
+    if (physicalPlay && !paid.active) API.hintDismiss().catch(() => undefined);
   }, [paid.active, paid.hideHints, physicalPlay]);
 
-  // Clear stale free-play hint state and physical LEDs whenever the board position advances.
+  // Drop screen candidates as soon as the physical move starts confirming.
+  useEffect(() => {
+    if (!hintConfirming) return;
+    hintRequestRef.current = null;
+    if (hint || paid.showHints) closeHint();
+    if (activeEngineKind === 'options') {
+      setActiveEngineKind(null);
+      setEngineOverlay(null);
+    }
+  }, [hintConfirming, hint, paid.showHints, closeHint, activeEngineKind]);
+
   useEffect(() => {
     if (hintState && hintState.key !== hintPositionKey) {
       setHintState(null);
-      if (physicalPlay) {
-        API.hintDismiss().catch(() => undefined);
-      }
+      if (physicalPlay) API.hintDismiss().catch(() => undefined);
     }
   }, [hintState, hintPositionKey, physicalPlay]);
 
-  // Synchronize paid-mode free-play hints with physical board Red/Yellow/Green LEDs.
+  // Use the same ranked points as the screen, keeping the existing lamp count
+  // until physical hint ownership is migrated.
+  const paidHintPoints = physicalPlay && !hintConfirming && paid.hintCandidates?.length
+    ? JSON.stringify(paid.hintCandidates.slice(0, 3).map(candidate => candidate.vision_rc))
+    : null;
   const paidHintLedActiveRef = useRef(false);
   useEffect(() => {
-    if (!paid.active || !physicalPlay) return;
-    const bSize = session.gameState?.board_size?.[0] ?? 19;
-    const points = paid.showHints && paid.result
-      ? paid.result.moves
-          .filter((move) => move.move.toLowerCase() !== 'pass')
-          .slice(0, 3)
-          .map((move) => {
-            const col = 'ABCDEFGHJKLMNOPQRSTUVWXYZ'.indexOf(move.move[0]);
-            const row = Number(move.move.slice(1)) - 1;
-            return [bSize - 1 - row, col] as [number, number];
-          })
-      : null;
-    if (points && points.length > 0) {
+    if (paidHintPoints) {
       paidHintLedActiveRef.current = true;
-      API.hintShow(points).catch(() => undefined);
+      API.hintShow(JSON.parse(paidHintPoints)).catch(() => undefined);
     } else if (paidHintLedActiveRef.current) {
       paidHintLedActiveRef.current = false;
       API.hintDismiss().catch(() => undefined);
     }
-  }, [paid.active, physicalPlay, paid.showHints, paid.result, session.gameState?.board_size]);
+  }, [paidHintPoints]);
 
   // Remaining-道具 counts for the button badges. Account-level (not per-game),
   // so it's safe to fetch once on mount and re-fetch after each analysis settles
@@ -1288,16 +1296,22 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
     (paid.active ? paid.eligible : gameState.analysis_delivered !== false);
 
   const handleHint = async () => {
-    if (!sessionId) return;
+    if (!sessionId || !hintVisible || hintConfirming || isGameOver) return;
+    if (hint || paid.hintCandidates) { closeHint(); return; }
     if (paid.active) {
       if (paid.eligible) void paid.toggle('hints');
       return;
     }
-    const requestedKey = hintPositionKey;
+    if (hintRequestRef.current?.position === hintPositionKey) return;
+    const request = { position: hintPositionKey };
+    hintRequestRef.current = request;
+    const stillCurrent = () => engineMountedRef.current && currentHintPosition.current === request.position
+      && hintRequestRef.current === request;
     try {
-      const response = await API.hint(sessionId);
-      setHintState({ key: requestedKey, data: response });
+      const response = await API.hint(sessionId, KIOSK_HINT_LIMIT);
+      if (stillCurrent()) setHintState({ key: request.position, data: response });
     } catch (e) {
+      if (!stillCurrent()) return;
       const msg = String(e);
       setHintError(
         msg.includes('ranked_forbidden') ? 'ranked'
@@ -1305,6 +1319,8 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
         : msg.includes('insufficient') ? 'insufficient'
         : 'failed'
       );
+    } finally {
+      if (hintRequestRef.current === request) hintRequestRef.current = null;
     }
   };
 
@@ -1343,11 +1359,13 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
       stopJudgeVoice();
       return;
     }
-    if (!sessionId || !isAuthenticated || sessionIsGameOver) return;
+    if (!sessionId || !isAuthenticated || sessionIsGameOver || (kind === 'options' && hintConfirming)) return;
     const requestedPosition = enginePositionKey;
     const requestedGeneration = engineGeneration;
     const pending = { kind, generation: requestedGeneration };
-    const stillCurrent = () => engineMountedRef.current && enginePositionRef.current.generation === requestedGeneration;
+    const requestedConfirmation = confirmationRef.current.epoch;
+    const stillCurrent = () => engineMountedRef.current && enginePositionRef.current.generation === requestedGeneration
+      && (kind !== 'options' || confirmationRef.current.epoch === requestedConfirmation);
     engineAnalysisPendingRef.current = pending;
     if (kind === 'area') updateEngineTerritory({ generation: requestedGeneration, phase: 'loading', visible: true });
     try {
@@ -1505,15 +1523,10 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
     </div>
   ) : null;
 
-  const visibleHint = paid.active ? paid.showHints && paid.result ? {
-    timeout_s: 30,
-    moves: paid.result.moves.filter((move) => move.move.toLowerCase() !== 'pass').slice(0, 3).map((move) => {
-      const col = 'ABCDEFGHJKLMNOPQRSTUVWXYZ'.indexOf(move.move[0]);
-      const row = Number(move.move.slice(1)) - 1;
-      return { gtp: move.move, coords: [col, row] as [number, number], vision_rc: [boardSize - 1 - row, col] as [number, number],
-        winrate: move.winrate, score_lead: move.score_lead, visits: move.visits };
-    }),
-  } : null : hint;
+  const platformOptions = engineOverlay?.kind === 'options' ? engineOverlay : null;
+  const rankedCandidates = isGameOver || hintConfirming ? null
+    : platformOptions ? platformKioskCandidates(platformOptions.candidates, gameState)
+      : hintVisible ? (paid.active ? paid.hintCandidates : legacyCandidates) : null;
 
   // Only visible content switches; the session hook, SGF and game identity remain mounted.
   if (localPhysicalGame && localRecovery.calibration) return <GeometryCalibrationScreen
@@ -1683,8 +1696,8 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
               onMove={handleBoardMove}
               analysisToggles={boardAnalysisToggles}
               playerColor={humanColor}
-              engineOverlay={lobbyGame ? lobbyTerritory.overlay : isRanked ? rankedTerritory.overlay : engineOverlay}
-              hintMoves={visibleHint?.moves ?? null}
+              engineOverlay={lobbyGame ? lobbyTerritory.overlay : isRanked ? rankedTerritory.overlay : platformOptions && !rankedCandidates ? null : engineOverlay}
+              rankedCandidates={rankedCandidates}
               externalRulers
               suppressEndResultOverlay={!!timeoutLoserColor}
               onPaintedNode={session.acknowledgePaintedNode}
@@ -1735,6 +1748,10 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
             onNavigate={session.onNavigate}
             analysisToggles={displayAnalysisToggles}
             onToggleAnalysis={(key) => {
+              if (key === 'score' && rankedCandidates) {
+                closeHint();
+                if (displayAnalysisToggles.score) return;
+              }
               if (paid.active && (key === 'ownership' || key === 'score')) {
                 if (paid.eligible) void paid.toggle(key);
               } else {
@@ -1745,7 +1762,10 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
               }
             }}
             onHint={handleHint}
-            hintEnabled={hintVisible}
+            hintEnabled={hintVisible && !hintConfirming}
+            hintPanel={rankedCandidates && <HintPanel moves={rankedCandidates}
+              timeoutS={platformOptions ? undefined : paid.active ? 30 : hint?.timeout_s}
+              onClose={platformOptions ? () => { void handleEngineAnalysis('options'); } : closeHint} />}
             analysisRequiresLogin={paid.requiresLogin}
             analysisUnavailable={paid.unavailable}
             isGameOver={isGameOver}
@@ -2026,7 +2046,6 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
       )}
 
       {/* AI hint panel + error */}
-      {visibleHint && <HintPanel moves={visibleHint.moves} timeoutS={visibleHint.timeout_s} onClose={closeHint} physicalLamps={physicalPlay} />}
       <ConsumptionQuoteDialog kiosk quote={paid.pendingQuote} busy={paid.busy} error={paid.error} onConfirm={() => void paid.confirm()} onCancel={paid.cancel} />
       <Snackbar className="kiosk-game-toast" open={!!paid.error && !paid.pendingQuote} anchorOrigin={{ vertical: 'top', horizontal: 'center' }} message={paid.error} />
       <Snackbar className="kiosk-game-toast" open={!!hintError} autoHideDuration={5000} onClose={() => setHintError(null)}

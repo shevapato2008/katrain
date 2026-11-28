@@ -14,6 +14,7 @@ from katrain.web.api.v1.endpoints.auth import get_current_user, require_writable
 from katrain.web.api.v1.endpoints.billing import NoStoreBillingRoute, _cloud, _membership_error, resolve_analysis_input
 from katrain.web.core import billing_operations as ops, models_db as m
 from katrain.web.core.billing_catalog import get_profile
+from katrain.web.core.candidate_recommendation import recommendation_shares
 from katrain.web.core.config import settings
 from katrain.web.core.db import get_db
 from katrain.web.core.paid_analysis import operation_receipt, paid_engine_client, session_position_sgf
@@ -147,6 +148,7 @@ async def create_position(
                 min_visits=profile["visits"],
             )
             # Bounded, finite output; never persist the unrestricted upstream response.
+            recommendations = recommendation_shares(raw["moveInfos"])
             result = {
                 "ownership": raw["ownership"],
                 "moves": [
@@ -156,8 +158,9 @@ async def create_position(
                         "winrate": move["winrate"],
                         "score_lead": move["scoreLead"],
                         "pv": move.get("pv", [])[:500],
+                        "recommendation": recommendation,
                     }
-                    for move in raw["moveInfos"][:30]
+                    for move, recommendation in zip(raw["moveInfos"][:30], recommendations)
                 ],
                 "rootInfo": {key: raw["rootInfo"][key] for key in ("visits", "winrate", "scoreLead")},
             }

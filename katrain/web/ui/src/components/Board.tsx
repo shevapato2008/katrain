@@ -4,6 +4,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { type GameState, type HintMove } from '../api';
 import { useTranslation } from '../hooks/useTranslation';
 import { resolveBoardIntersectionAction } from './boardInteraction';
+import type { RankedCandidatePoint } from '../features/analysis/kioskCandidates';
+import { drawRankedCandidate } from './board/drawRankedCandidate';
 
 // Top-3 AI hint candidate palette — synchronized with physical board LEDs & HintPanel:
 // 1st choice (首选): Red, 2nd choice (次选): Yellow, 3rd choice (三选): Green.
@@ -50,6 +52,7 @@ export interface BoardProps {
   engineOverlay?: EngineOverlay | null;
   /** Top-N AI hint candidates (free play 支招), synchronized with physical Red/Yellow/Green LEDs. */
   hintMoves?: HintMove[] | null;
+  rankedCandidates?: RankedCandidatePoint[] | null;
   /**
    * 「刻度带在外面」模式 —— kiosk 布局 A 的 `.kiosk-board` 自己有四条 28px 刻度带,
    * 盘只负责 460×460 的落子区。默认 `false`,galaxy / ZenMode / 复盘一个字节都不变。
@@ -102,7 +105,7 @@ const EVAL_COLORS = [
 
 const Board: React.FC<BoardProps> = ({
   gameState, onMove, onNavigate, analysisToggles, playerColor, engineOverlay = null,
-  hintMoves = null,
+  hintMoves = null, rankedCandidates = null,
   externalRulers = false, suppressEndResultOverlay = false, onPaintedNode,
   previewMove = null, interactionDisabled = false,
 }) => {
@@ -192,7 +195,7 @@ const Board: React.FC<BoardProps> = ({
       const interval = setInterval(renderBoard, 100);
       return () => clearInterval(interval);
     }
-  }, [gameState, analysisToggles, canvasSize, engineOverlay, hintMoves, externalRulers, suppressEndResultOverlay, imagesReady, assetsVersion, boardStyle, stoneStyle, previewMove, interactionDisabled]);
+  }, [gameState, analysisToggles, canvasSize, engineOverlay, hintMoves, rankedCandidates, externalRulers, suppressEndResultOverlay, imagesReady, assetsVersion, boardStyle, stoneStyle, previewMove, interactionDisabled]);
 
   const boardLayout = (canvas: HTMLCanvasElement, boardSize: number) => {
     const m = externalRulers ? 0.5 : 1.5;
@@ -450,9 +453,16 @@ const Board: React.FC<BoardProps> = ({
       }
     });
 
+    if (rankedCandidates) {
+      for (const { coords, rank } of rankedCandidates) {
+        const pos = gridToCanvas(layout, coords[0], coords[1], boardSize);
+        drawRankedCandidate(ctx, pos.x, pos.y, layout.gridSize, rank);
+      }
+    }
+
     // Engine analysis overlay — options/variation (kiosk engineMode; drawn AFTER
     // stones so markers sit on top). NO flip: same (col,row) space as gameState.stones.
-    if (engineOverlay?.kind === 'options') {
+    if (engineOverlay?.kind === 'options' && !rankedCandidates) {
       engineOverlay.candidates.forEach((c, index) => {
         const pos = gridToCanvas(layout, c.col, c.row, boardSize);
         const radius = layout.gridSize * 0.42;

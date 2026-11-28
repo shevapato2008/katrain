@@ -1,3 +1,5 @@
+import type { RankedCandidatePoint } from '../../features/analysis/kioskCandidates';
+import { drawRankedCandidate } from '../board/drawRankedCandidate';
 import { drawStoneSprite, loadBoardImages, stoneImage } from '../board/boardUtils';
 import { type StoneStyleId, useBoardAppearance } from '../board/stoneAppearance';
 import { useEffect, useRef, useState } from 'react';
@@ -40,6 +42,7 @@ export interface LiveBoardProps {
   rejectOccupiedIntersections?: boolean;
   nextColor?: 'B' | 'W'; // Color of the next stone to place (for hover preview)
   pvMoves?: string[] | null; // Principal variation moves to display as semi-transparent stones
+  rankedCandidates?: RankedCandidatePoint[];
   aiMarkers?: AiMoveMarker[] | null; // AI recommended moves to mark on board
   aiMarkerLimit?: number; // Maximum AI markers to display (default 3)
   showAiMarkers?: boolean; // Whether to display AI markers (default true)
@@ -201,6 +204,7 @@ export default function LiveBoard({
   nextColor,
   pvMoves,
   aiMarkers,
+  rankedCandidates,
   aiMarkerLimit = 3,
   showAiMarkers = true,
   showMoveNumbers = false,
@@ -435,7 +439,13 @@ export default function LiveBoard({
     }
 
     // Draw AI move markers (colored circles on empty intersections)
-    if (showAiMarkers && aiMarkers && aiMarkers.length > 0 && !pvMoves) {
+    if (showAiMarkers && rankedCandidates && !pvMoves) {
+      for (const { coords: [x, y], rank } of rankedCandidates) {
+        if (board[y][x]) continue;
+        const pos = gridToCanvas(layout, x, y, boardSize);
+        drawRankedCandidate(ctx, pos.x, pos.y, layout.gridSize, rank);
+      }
+    } else if (showAiMarkers && aiMarkers && aiMarkers.length > 0 && !pvMoves) {
       // Only show AI markers when not hovering on PV (PV takes precedence)
       const markersToShow = aiMarkers.slice(0, aiMarkerLimit);
       for (const marker of markersToShow) {
@@ -510,14 +520,14 @@ export default function LiveBoard({
     renderBoard();
 
     const needsAnimation =
-      (showAiMarkers && aiMarkers && aiMarkers.length > 0) ||
+      (showAiMarkers && !rankedCandidates && aiMarkers && aiMarkers.length > 0) ||
       !!nextMovePoint ||
       (!!capturedPositions && capturedPositions.length > 0);
     if (needsAnimation) {
       const interval = setInterval(renderBoard, 100); // ~10fps for pulse
       return () => clearInterval(interval);
     }
-  }, [moves, stoneColors, currentMove, boardSize, canvasSize, imagesLoaded, assetsVersion, boardStyle, stoneStyle, showCoordinates, pvMoves, aiMarkers, aiMarkerLimit, showAiMarkers, showMoveNumbers, showTerritory, ownership, tryMoves, nextColor, nextMovePoint, capturedPositions]);
+  }, [moves, stoneColors, currentMove, boardSize, canvasSize, imagesLoaded, assetsVersion, boardStyle, stoneStyle, showCoordinates, pvMoves, aiMarkers, rankedCandidates, aiMarkerLimit, showAiMarkers, showMoveNumbers, showTerritory, ownership, tryMoves, nextColor, nextMovePoint, capturedPositions]);
 
   // Convert grid coordinates to move notation (e.g., Q16)
   const coordsToMove = (x: number, y: number): string => {

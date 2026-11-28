@@ -14491,3 +14491,12 @@ msgstr "The report did not start. Check your account and try again."
 
 msgid "membership:report_access_account"
 msgstr "View account"
+
+msgid "game:hint_title"
+msgstr "AI suggestions"
+
+msgid "game:hint_candidate_count"
+msgstr "{n} candidates"
+
+msgid "game:no_hint_candidates"
+msgstr "No candidate moves in this position"

@@ -268,6 +268,7 @@ export interface AnalysisCandidate {
   prob: number;
   winrate: number;
   delta: number;
+  missing_metrics?: Array<'prob' | 'winrate' | 'delta'> | null;
 }
 export interface AnalysisPoint {
   col: number;
@@ -443,6 +444,7 @@ export interface HintMove {
   winrate: number | null;
   score_lead: number | null;
   visits: number | null;
+  recommendation?: number | null;
 }
 export interface HintResponse { moves: HintMove[]; engine: string; timeout_s: number; }
 

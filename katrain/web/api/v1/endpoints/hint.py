@@ -1,11 +1,14 @@
 """POST /api/v1/hint — AI 支招: top-N candidate points, white blinking LEDs on the
 physical board, detection suspended while shown (PRD R4)."""
 
+import math
+import re
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from katrain.web.core.candidate_recommendation import recommendation_shares
 from katrain.web.core.hint_gate import DefaultHintGate
 from katrain.web.core.paid_analysis import require_legacy_analysis, session_position_sgf
 from katrain.web.core.physical_play import PhysicalPlayConfig
@@ -47,10 +50,15 @@ def _build_payload_from_game(game, max_visits: int) -> dict:
         "maxVisits": max_visits,
         "includeOwnership": False,
         "includePolicy": False,
+        "overrideSettings": {"reportAnalysisWinratesAs": "BLACK"},
         "initialStones": [[m.player, m.gtp()] for m in initial_stones],
         "initialPlayer": game.current_node.initial_player,
         "moves": [[m.player, m.gtp()] for m in moves],
     }
+
+
+def _finite_metric(value):
+    return value if type(value) in (int, float) and math.isfinite(value) else None
 
 
 @router.post("")
@@ -82,6 +90,7 @@ async def request_hint(request: Request, body: HintRequest, current_user: User =
 
     try:
         payload = _build_payload_from_game(katrain.game, config.hint_max_visits)
+        occupied = {stone.coords for stone in getattr(katrain.game, "stones", ())}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     payload["is_analysis"] = decision.engine == "cloud"  # RequestRouter: cloud-preferred routing
@@ -91,29 +100,38 @@ async def request_hint(request: Request, body: HintRequest, current_user: User =
             from katrain.core.game import Move
 
             top_n = body.top_n or config.hint_top_n
-            board_size = katrain.game.board_size[0]
+            width, height = payload["boardXSize"], payload["boardYSize"]
+            ranked = sorted(
+                result.get("moveInfos", []),
+                key=lambda move: move["order"] if type(move.get("order")) is int else math.inf,
+            )
             moves = []
-            for info in sorted(result.get("moveInfos", []), key=lambda m: m.get("order", 999)):
+            for info, recommendation in zip(ranked, recommendation_shares(ranked)):
                 if len(moves) >= top_n:
                     break
-                gtp = info.get("move", "pass")
-                if gtp.lower() == "pass":
+                gtp = info.get("move")
+                match = re.fullmatch(r"([A-Z]+)([1-9][0-9]*)", gtp.upper()) if isinstance(gtp, str) else None
+                if not match or match[1] not in Move.GTP_COORD:
                     continue
-                x, y = Move.from_gtp(gtp).coords
+                x, y = Move.GTP_COORD.index(match[1]), int(match[2]) - 1
+                if not (x < width and y < height) or (x, y) in occupied:
+                    continue
+                occupied.add((x, y))
                 moves.append(
                     {
-                        "gtp": gtp,
+                        "gtp": gtp.upper(),
                         "coords": [x, y],
-                        "vision_rc": [board_size - 1 - y, x],
-                        "winrate": info.get("winrate"),
-                        "score_lead": info.get("scoreLead"),
-                        "visits": info.get("visits"),
+                        "vision_rc": [height - 1 - y, x],
+                        "winrate": _finite_metric(info.get("winrate")),
+                        "score_lead": _finite_metric(info.get("scoreLead")),
+                        "visits": _finite_metric(info.get("visits")),
+                        "recommendation": recommendation,
                     }
                 )
 
             orchestrator = getattr(request.app.state, "physical_play", None)
             if orchestrator is not None and moves:
-                orchestrator.show_hint([tuple(m["vision_rc"]) for m in moves])
+                orchestrator.show_hint([tuple(m["vision_rc"]) for m in moves[:config.hint_top_n]])
             gate.settle(decision.charge_ref, success=True)
             return {"moves": moves, "engine": result.get("engine", decision.engine), "timeout_s": config.hint_timeout_s}
     except HTTPException:

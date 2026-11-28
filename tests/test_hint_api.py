@@ -188,3 +188,23 @@ class TestHintEndpoint:
         node = c.app.state.session_manager._s.katrain.game.current_node
         node.clear_placements = [FakeMove("B", "D4")]
         assert c.post("/hint", json={"session_id": "s1"}).status_code == 400
+
+
+@pytest.mark.parametrize("metric, recommendation", [("playSelectionValue", 1 / 11), ("visits", 1 / 11), (None, None)])
+def test_requested_seven_use_complete_candidate_denominator(metric, recommendation):
+    client = _client(FakeSession())
+    moves = ["Q16", "pass", "Q16", "Z99", "D10", "C3", "A1", "B2", "E5", "F6", "G7"]
+
+    async def analyze(_payload):
+        return {"moveInfos": [
+            {"move": move, "order": order, **({metric: 1} if metric else {})}
+            for order, move in reversed(list(enumerate(moves)))
+        ]}
+
+    client.app.state.router.route = analyze
+    result = client.post("/hint", json={"session_id": "s1", "top_n": 7})
+    assert result.status_code == 200, result.text
+    candidates = result.json()["moves"]
+    assert [move["gtp"] for move in candidates] == ["Q16", "D10", "C3", "A1", "B2", "E5", "F6"]
+    assert candidates[0]["recommendation"] == recommendation
+    assert candidates[1]["vision_rc"] == [9, 3]

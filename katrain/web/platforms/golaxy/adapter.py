@@ -246,6 +246,7 @@ class Candidate:
     prob: float
     winrate: float
     delta: float
+    missing_metrics: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -317,7 +318,7 @@ def _decode_options(result: OptionsResult, board_size: int) -> OptionsAnalysis:
     (the Golaxy `options` body sometimes omits them entirely). Use
     `zip_longest` (not `zip`) so a short/absent parallel array never silently
     truncates the candidate list, and default a missing field to 0.0 rather
-    than block on it.
+    than block on it. Track missing values so the Kiosk can label them.
     """
     candidates = []
     for coord, prob, winrate, delta in itertools.zip_longest(
@@ -335,6 +336,9 @@ def _decode_options(result: OptionsResult, board_size: int) -> OptionsAnalysis:
                 prob=0.0 if prob is None else prob,
                 winrate=0.0 if winrate is None else winrate,
                 delta=0.0 if delta is None else delta,
+                missing_metrics=[
+                    key for key, value in (("prob", prob), ("winrate", winrate), ("delta", delta)) if value is None
+                ],
             )
         )
     return OptionsAnalysis(candidates=candidates)

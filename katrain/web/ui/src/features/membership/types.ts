@@ -140,7 +140,7 @@ export interface PositionAnalysis {
   units: number;
   wallet_credits: number;
   catalog_version: string;
-  result?: { ownership: number[]; moves: Array<{ move: string; visits: number; winrate: number; score_lead: number; pv?: string[] }>; rootInfo?: { visits: number; winrate: number; scoreLead: number } };
+  result?: { ownership: number[]; moves: Array<{ move: string; visits: number; winrate: number; score_lead: number; recommendation?: number | null; pv?: string[] }>; rootInfo?: { visits: number; winrate: number; scoreLead: number } };
   error?: { code: string; message: string };
   revision?: number;
 }

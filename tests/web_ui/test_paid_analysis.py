@@ -187,6 +187,30 @@ async def test_position_replay_and_owned_territory_hint_reuse(service):
 
 
 @pytest.mark.asyncio
+async def test_position_recommendation_uses_candidates_beyond_receipt_limit(service):
+    app, _, _, _, _, _, payload = service
+
+    async def analyze(**kwargs):
+        raw = result(kwargs["request_id"], visits=kwargs["max_visits"])
+        best = raw["moveInfos"][0]
+        raw["moveInfos"] = [
+            {**best, "move": f"{col}{row}", "playSelectionValue": 1 if index < 30 else 10}
+            for index, (col, row) in enumerate((
+                (col, row) for col in "CDEF" for row in range(1, 9)
+            ))
+        ]
+        return raw
+
+    app.state.paid_analysis_client.analyze = analyze
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/api/v1/analysis/positions", json=payload())
+    assert response.status_code == 200, response.text
+    moves = response.json()["result"]["moves"]
+    assert len(moves) == 30
+    assert moves[0]["recommendation"] == pytest.approx(0.02)
+
+
+@pytest.mark.asyncio
 async def test_wrong_model_refunds_without_partial_result(service):
     app, Session, uid, _, _, calls, payload = service
 

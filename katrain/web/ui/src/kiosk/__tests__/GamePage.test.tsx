@@ -273,14 +273,17 @@ describe('GamePage', () => {
     });
   });
 
-  it('free play 支招 passes top-3 hintMoves to Board and HintPanel and clears on position change', async () => {
+  it('free play 支招 passes ranked hintMoves to Board and HintPanel and clears on position change', async () => {
     const sampleMoves = [
       { gtp: 'Q16', coords: [15, 15] as [number, number], vision_rc: [3, 15] as [number, number], winrate: 0.61, score_lead: 2.3, visits: 100 },
       { gtp: 'D4', coords: [3, 3] as [number, number], vision_rc: [15, 3] as [number, number], winrate: 0.58, score_lead: 1.9, visits: 80 },
       { gtp: 'C3', coords: [2, 2] as [number, number], vision_rc: [16, 2] as [number, number], winrate: 0.55, score_lead: 1.0, visits: 60 },
     ];
+    const extraMoves = ['pass', 'D4', 'I10', 'D10', 'E10', 'F10', 'G10', 'H10'].map(gtp => ({
+      ...sampleMoves[0], gtp,
+    }));
     const hintSpy = vi.spyOn(API, 'hint').mockResolvedValueOnce({
-      moves: sampleMoves,
+      moves: [...sampleMoves, ...extraMoves],
       engine: 'local',
       timeout_s: 30,
     });
@@ -289,16 +292,16 @@ describe('GamePage', () => {
     const { rerender } = renderPage();
 
     fireEvent.click(screen.getByRole('button', { name: '支招' }));
-    await waitFor(() => expect(hintSpy).toHaveBeenCalledWith('test-session'));
-    await waitFor(() => expect(boardProps.at(-1)?.hintMoves).toEqual(sampleMoves));
-    expect(screen.getByTestId('hint-rank-badge-1')).toHaveTextContent('红 · 首选');
-    expect(screen.getByTestId('hint-rank-badge-2')).toHaveTextContent('黄 · 次选');
-    expect(screen.getByTestId('hint-rank-badge-3')).toHaveTextContent('绿 · 三选');
+    await waitFor(() => expect(hintSpy).toHaveBeenCalledWith('test-session', 7));
+    await waitFor(() => expect((boardProps.at(-1)?.rankedCandidates as { move: string }[] | undefined)?.map((move) => move.move)).toEqual(['Q16', 'D4', 'C3', 'D10', 'E10', 'F10', 'G10']));
+    expect(screen.getByTestId('hint-rank-badge-1')).toHaveTextContent('1');
+    expect(screen.getByTestId('hint-rank-badge-2')).toHaveTextContent('2');
+    expect(screen.getByTestId('hint-rank-badge-7')).toHaveTextContent('7');
 
     // Advancing the board position clears hintMoves and HintPanel immediately
     sessionOverrides.gameState = { ...mockGameState, game_type: 'free', current_node_id: 43 };
     rerender(pageTree());
-    await waitFor(() => expect(boardProps.at(-1)?.hintMoves).toBeNull());
+    await waitFor(() => expect(boardProps.at(-1)?.rankedCandidates).toBeNull());
     expect(screen.queryByTestId('hint-rank-badge-1')).toBeNull();
     hintSpy.mockRestore();
     dismissSpy.mockRestore();

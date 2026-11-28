@@ -13674,3 +13674,12 @@ msgstr "报告尚未开始，请查看账户状态后重试。"
 
 msgid "membership:report_access_account"
 msgstr "查看账户"
+
+msgid "game:hint_title"
+msgstr "AI 支招"
+
+msgid "game:hint_candidate_count"
+msgstr "{n} 个候选"
+
+msgid "game:no_hint_candidates"
+msgstr "当前局面暂无候选着点"

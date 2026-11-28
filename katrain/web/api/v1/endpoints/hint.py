@@ -238,7 +238,12 @@ async def _paid_hint(request, source, user, db):
 async def _report_hint(request, source, user, db, report_db):
     state = request.app.state
     geometry = getattr(state, "geometry", None)
-    if geometry is None:
+
+    def board_available():
+        calibration = getattr(state, "geometry_calibration", None)
+        return state.geometry is geometry and (calibration is None or not calibration.board_operation_in_progress())
+
+    if geometry is None or not board_available():
         return False
     intent = begin_hint(request, user, source.lease, (source.kind, source.report_id))
     if intent is None:
@@ -277,7 +282,7 @@ async def _report_hint(request, source, user, db, report_db):
         (parse_candidate(candidate.get("move"), *size) for candidate in move["top_moves"]), size=size, occupied=occupied
     )
     guard_user_has_no_pending_ranked_game(request.app, user, "report analysis")
-    return await deliver_hint(request, intent, points, lambda: state.geometry is geometry, report=True)
+    return await deliver_hint(request, intent, points, board_available, report=True)
 
 
 @router.post("/show")

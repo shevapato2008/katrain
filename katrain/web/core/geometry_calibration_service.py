@@ -282,6 +282,15 @@ class GeometryCalibrationService:
             return not thread.is_alive()
         return True
 
+    def board_operation_in_progress(self) -> bool:
+        """Whether the board is reserved for geometry capture or verification."""
+        with self._lock:
+            return (
+                (self._thread is not None and self._thread.is_alive())
+                or self._relocating
+                or self._preflighting
+            )
+
     def status(self) -> dict:
         with self._lock:
             status = {

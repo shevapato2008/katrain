@@ -124,7 +124,7 @@ body.skbd-padded .kifu-library .compact-pagination:focus-within {
 .kifu-replay-playback{display:flex;align-items:center;gap:6px;min-width:0}
 .kifu-replay-playback button{width:44px;height:44px;flex:none;padding:0;border:1px solid #425f4c;border-radius:11px;background:linear-gradient(#344b3e,#1a3024);color:var(--text);box-shadow:inset 0 1px #66846e,0 3px 0 #0b1c12}
 .kifu-replay-playback button:disabled{opacity:.4;box-shadow:none}
-.kifu-replay-playback input{flex:1;min-width:0;accent-color:var(--accent)}
+.kifu-replay-playback .kiosk-move-range{flex:1}
 
 .archive-reviewed .kifu-library{grid-template-rows:38px 44px 44px minmax(0,1fr) 44px}
 .archive-reviewed .archive-library-heading{flex-direction:row;align-items:center;justify-content:space-between}

@@ -256,6 +256,30 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 2048, height: 108
   }
 }
 
+for (const [kind, url, testId] of [
+  ['personal', '/kiosk/report/42', 'report-detail-movenav'],
+  ['professional', '/kiosk/kifu/7', 'kifu-report-movenav'],
+]) {
+  test(`kiosk report playback exposes the opening and final move (${kind})`, async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 600 });
+    await prepare(page);
+    await page.goto(url);
+    const playback = page.getByTestId(testId);
+    const slider = playback.getByRole('slider');
+    await expect(slider).toHaveValue(String(MOVES));
+    expect((await slider.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+
+    await playback.getByRole('button', { name: '回到开局', exact: true }).click();
+    await expect(playback.locator('output')).toHaveText(`0/${MOVES} 手`);
+    await expect(slider).toHaveValue('0');
+    await slider.press('ArrowRight');
+    await expect(slider).toHaveValue('1');
+    await playback.getByRole('button', { name: '跳到最后', exact: true }).click();
+    await expect(slider).toHaveValue(String(MOVES));
+    await expect(playback.locator('output')).toHaveText(`${MOVES}/${MOVES} 手`);
+  });
+}
+
 test('unresolved report exposes raw SGF komi and keeps the WenKai dialog font', async ({ page }) => {
   await prepare(page, true); await page.goto('/kifu/7/report');
   await expect(page.getByTestId('report-meta-panel')).toContainText('规则待核验');

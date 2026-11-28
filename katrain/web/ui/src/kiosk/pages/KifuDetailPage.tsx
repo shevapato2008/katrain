@@ -13,6 +13,7 @@ import { colsFor, rowsFor } from '../shell/goBoard';
 import { GoBoardSvg } from '../shell/GoBoardSvg';
 import { KioskPagebar } from '../shell/KioskPagebar';
 import PhysicalBoardButton from '../components/PhysicalBoardButton';
+import '../components/moveRange.css';
 import './kifuLibrary.css';
 import { Icon } from '../shell/icons';
 import type { KifuAlbumDetail } from '../../types/kifu';
@@ -225,7 +226,8 @@ const KifuDetailPage = () => {
             <div className="kifu-replay-playback" data-testid="kifu-detail-movenav">
               <button type="button" aria-label={t('kifu:to_start', '回到开局')} disabled={at === 0} onClick={() => setCursor(0)}><Icon name="caret-double-left" /></button>
               <button type="button" aria-label={t('kifu:prev_move', '上一手')} disabled={at === 0} onClick={() => setCursor(value => Math.max(0, value - 1))}><Icon name="caret-left" /></button>
-              <input type="range" min="0" max={total} value={at} aria-label={t('kifu:move_slider', '棋谱手数')} onChange={event => setCursor(Number(event.target.value))} />
+              <input className="kiosk-move-range" type="range" min={0} max={total} value={at} disabled={total === 0}
+                aria-label={t('kifu:move_slider', '棋谱手数')} onChange={event => setCursor(Number(event.target.value))} />
               <button type="button" aria-label={t('kifu:next_move', '下一手')} disabled={at >= total} onClick={() => setCursor(value => Math.min(total, value + 1))}><Icon name="caret-right" /></button>
               <button type="button" aria-label={t('kifu:to_end', '跳到最后')} disabled={at >= total} onClick={() => setCursor(total)}><Icon name="caret-double-right" /></button>
             </div>

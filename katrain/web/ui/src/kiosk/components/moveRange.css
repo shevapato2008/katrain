@@ -1,0 +1,59 @@
+.kiosk-move-range {
+  --thumb-size: 16px;
+  --track-height: 4px;
+  --track-color: var(--accent);
+  /* The native thumb center travels between the two half-thumb insets. */
+  --track-paint: linear-gradient(var(--track-color), var(--track-color))
+    center / calc(100% - var(--thumb-size)) var(--track-height) no-repeat;
+  appearance: none;
+  min-width: 0;
+  height: 44px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.kiosk-move-range::-webkit-slider-runnable-track {
+  height: var(--track-height);
+  background: var(--track-paint);
+}
+
+.kiosk-move-range::-webkit-slider-thumb {
+  appearance: none;
+  width: var(--thumb-size);
+  height: var(--thumb-size);
+  margin-top: calc((var(--track-height) - var(--thumb-size)) / 2);
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.kiosk-move-range::-moz-range-track {
+  height: var(--track-height);
+  background: var(--track-paint);
+}
+
+.kiosk-move-range::-moz-range-thumb {
+  width: var(--thumb-size);
+  height: var(--thumb-size);
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.kiosk-move-range:focus {
+  box-shadow: none;
+}
+
+.kiosk-move-range:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+
+.kiosk-move-range:disabled {
+  --track-color: transparent;
+  opacity: 0.4;
+}

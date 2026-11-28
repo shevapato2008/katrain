@@ -198,6 +198,17 @@ describe('屏 16 棋谱详情 · 逐手回放', () => {
     expect(stoneAt('A18')).toBeNull();
   });
 
+  it('只有摆子时停在开局，滑块不可操作', async () => {
+    getAlbum.mockResolvedValue({ ...ALBUM, sgf_content: '(;SZ[19]AB[jj])' });
+    renderPage();
+    await waitLoaded();
+    expect(stoneAt('K10')).toHaveAttribute('data-stone', 'b');
+    expect(screen.getByTestId('kifu-detail-moves')).toHaveTextContent('第 0 / 0 手');
+    const range = screen.getByRole('slider');
+    expect(range).toHaveValue('0');
+    expect(range).toBeDisabled();
+  });
+
   it('让子的 setup 不算一手 —— 它在开局就在盘上,但手数还是 0', async () => {
     getAlbum.mockResolvedValue({ ...ALBUM, sgf_content: `(;SZ[19]AB[jj]${MOVES})` });
     renderPage();

@@ -1179,3 +1179,130 @@ async def test_legacy_retry_waits_for_its_old_reservation_to_settle(reports):
         assert task.charge_ref != old_ref
         assert db.query(m.CreditTransaction).filter_by(ref_id=old_ref).one().status == "refunded"
         assert db.query(m.CreditTransaction).filter_by(ref_id=task.charge_ref).one().status == "reserved"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["legacy", "enabled"])
+async def test_second_analyzer_waits_to_recover_until_owner_drains(reports, mode):
+    from katrain.cron.jobs import report_analyze
+
+    r = reports
+    r.monkeypatch.setattr(r.settings, "MEMBERSHIP_MODE", mode)
+    r.monkeypatch.setattr(report_analyze, "SessionLocal", r.Session)
+    created = await create(r)
+    active = asyncio.Event()
+    draining = asyncio.Event()
+    finish_draining = asyncio.Event()
+    standby_recovered = asyncio.Event()
+    owner, standby = report_analyze.ReportAnalyzerJob(), report_analyze.ReportAnalyzerJob()
+    for job in (owner, standby):
+        job.poll_interval = 0.01
+        job._katago.health_check = AsyncMock(return_value=True)
+
+    async def analyze_until_shutdown(**kwargs):
+        active.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            draining.set()
+            await finish_draining.wait()
+            raise
+
+    async def standby_analysis(**kwargs):
+        await asyncio.Future()
+
+    recover = standby._reset_stale_tasks
+
+    def record_recovery():
+        recover()
+        standby_recovered.set()
+
+    r.monkeypatch.setattr(owner, "_analyze_position", analyze_until_shutdown)
+    r.monkeypatch.setattr(standby, "_analyze_position", standby_analysis)
+    r.monkeypatch.setattr(standby, "_reset_stale_tasks", record_recovery)
+
+    owner_loop = asyncio.create_task(owner.run())
+    loops = [owner_loop]
+    try:
+        await asyncio.wait_for(active.wait(), timeout=5)
+        with r.Session() as db:
+            generation = db.get(m.ReportTask, created["id"]).generation
+        standby_loop = asyncio.create_task(standby.run())
+        loops.append(standby_loop)
+        await asyncio.sleep(0)
+        with r.Session() as db:
+            task = db.get(m.ReportTask, created["id"])
+            assert (task.status, task.generation) == ("running", generation)
+            if mode == "enabled":
+                assert db.get(m.BillingOperation, task.operation_id).status == "running"
+        assert not standby_recovered.is_set()
+
+        owner_loop.cancel()
+        await asyncio.wait_for(draining.wait(), timeout=5)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(standby_recovered.wait(), timeout=0.05)
+        assert not owner_loop.done()
+        finish_draining.set()
+        await asyncio.gather(owner_loop, return_exceptions=True)
+        await asyncio.wait_for(standby_recovered.wait(), timeout=5)
+        with r.Session() as db:
+            task = db.get(m.ReportTask, created["id"])
+            assert task.generation > generation
+            assert task.status == ("running" if mode == "legacy" else "failed")
+    finally:
+        finish_draining.set()
+        for loop in loops:
+            if not loop.done():
+                loop.cancel()
+        await asyncio.gather(*loops, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_analyzer_connection_loss_prevents_inflight_result_write(reports):
+    from sqlalchemy import text
+    from sqlalchemy.exc import DBAPIError
+    from katrain.cron.jobs import report_analyze
+
+    r = reports
+    r.monkeypatch.setattr(r.settings, "MEMBERSHIP_MODE", "legacy")
+    r.monkeypatch.setattr(report_analyze, "SessionLocal", r.Session)
+    created = await create(r)
+    analyzing, return_result = asyncio.Event(), asyncio.Event()
+    job = report_analyze.ReportAnalyzerJob()
+    job.poll_interval = 1.0
+    job._katago.health_check = AsyncMock(return_value=True)
+
+    async def delayed_analysis(**kwargs):
+        analyzing.set()
+        await return_result.wait()
+        return {"status": "success", "winrate": 0.5, "score_lead": 0}
+
+    r.monkeypatch.setattr(job, "_analyze_position", delayed_analysis)
+    loop = asyncio.create_task(job.run())
+    try:
+        await asyncio.wait_for(analyzing.wait(), timeout=5)
+        with r.Session.begin() as db:
+            owner_pid = db.execute(
+                text(
+                    """
+                SELECT pid FROM pg_locks
+                WHERE locktype = 'advisory' AND classid = 19467 AND objid = 1103
+                    AND objsubid = 2 AND granted
+                    AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+            """
+                )
+            ).scalar_one()
+            assert db.execute(text("SELECT pg_terminate_backend(:pid, 2000)"), {"pid": owner_pid}).scalar_one()
+        worker = next(iter(job._workers))
+        return_result.set()
+        with pytest.raises(DBAPIError) as result_write:
+            await asyncio.wait_for(asyncio.shield(worker), timeout=5)
+        assert result_write.value.connection_invalidated
+        with pytest.raises(RuntimeError, match="lock connection was lost"):
+            await asyncio.wait_for(loop, timeout=5)
+        with r.Session() as db:
+            assert db.get(m.ReportTask, created["id"]).status == "running"
+            assert db.query(m.ReportTaskMove).count() == 0
+    finally:
+        loop.cancel()
+        await asyncio.gather(loop, return_exceptions=True)

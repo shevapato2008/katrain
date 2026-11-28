@@ -83,6 +83,7 @@ class ReportAnalyzerJob(BaseJob):
         self._running = True
         self._katago = KataGoClient()
         self._workers: dict[asyncio.Task, tuple[int, int]] = {}
+        self._analyzer_connection = None
         self.max_concurrent_tasks = max(1, config.REPORT_CONCURRENCY)
         self.poll_interval = config.REPORT_POLL_INTERVAL
         self.last_iteration_at: datetime | None = None
@@ -90,6 +91,40 @@ class ReportAnalyzerJob(BaseJob):
     async def run(self) -> None:
         self._running = True
 
+        with SessionLocal() as db:
+            engine = db.get_bind()
+        if engine.dialect.name != "postgresql":
+            await self._run_analyzer()
+            return
+
+        with engine.connect() as connection:
+            # Exit physically closes this session and releases the lock, even
+            # on failed startup or cancellation. Never return it to the pool.
+            connection.detach()
+            while self._running:
+                self.last_iteration_at = datetime.now(timezone.utc)
+                acquired = connection.scalar(text("SELECT pg_try_advisory_lock(19467, 1103)"))
+                connection.commit()
+                if acquired:
+                    self._analyzer_connection = connection
+                    try:
+                        await self._run_analyzer()
+                    finally:
+                        self._analyzer_connection = None
+                    return
+                await asyncio.sleep(self.poll_interval)
+
+    def _db(self):
+        connection = self._analyzer_connection
+        if connection is None:
+            return SessionLocal()
+        if connection.invalidated or connection.closed:
+            raise RuntimeError("Report analyzer lock connection was lost")
+        # Short DB transactions end before workers await KataGo. Binding them
+        # to the lock session prevents a result from writing after session loss.
+        return SessionLocal(bind=connection)
+
+    async def _run_analyzer(self) -> None:
         # Startup health check: warn early if KataGo is unreachable
         healthy = await self._katago.health_check()
         if not healthy:
@@ -103,6 +138,12 @@ class ReportAnalyzerJob(BaseJob):
 
             while self._running:
                 self.last_iteration_at = datetime.now(timezone.utc)
+                if self._analyzer_connection is not None:
+                    # A disconnect must exit the loop and drain workers before
+                    # the scheduler retries with a new lock session.
+                    with self._db() as db:
+                        db.execute(text("SELECT 1"))
+                        db.commit()
                 try:
                     self._prune_finished_workers()
                     stale_check_counter += 1
@@ -149,7 +190,7 @@ class ReportAnalyzerJob(BaseJob):
 
     def _recover_running_tasks(self, *, cutoff=None):
         live = {claim for worker, claim in self._workers.items() if not worker.done()}
-        with SessionLocal() as db:
+        with self._db() as db:
             acquire_admission_lock(db)
             running = db.query(ReportTaskDB).filter_by(status="running")
             if cutoff is not None:
@@ -197,7 +238,7 @@ class ReportAnalyzerJob(BaseJob):
             del self._workers[w]
 
     def _claim_pending_task(self, *, with_fence=False):
-        with SessionLocal() as db:
+        with self._db() as db:
             acquire_admission_lock(db)
             running = aliased(ReportTaskDB)
             pending = (
@@ -270,7 +311,7 @@ class ReportAnalyzerJob(BaseJob):
             return
         if operation_id is not None:
             return await self._process_paid_task(task_id, generation=generation, operation_id=operation_id)
-        with SessionLocal() as db:
+        with self._db() as db:
             task = _lock_legacy_task(db, task_id, status="running", generation=generation)
             if task is None:
                 return
@@ -335,7 +376,7 @@ class ReportAnalyzerJob(BaseJob):
                 requested_visits=requested_visits,
                 generation=generation,
             )
-            with SessionLocal() as db:
+            with self._db() as db:
                 task = _lock_legacy_task(db, task_id, status="running", generation=generation)
                 if not task:
                     return
@@ -371,7 +412,7 @@ class ReportAnalyzerJob(BaseJob):
                 task.analyzed_moves = max(task.analyzed_moves, move_number)
                 db.commit()
 
-        with SessionLocal() as db:
+        with self._db() as db:
             task = _lock_legacy_task(db, task_id, status="running", generation=generation)
             if task:
                 task.status = "completed"
@@ -387,7 +428,7 @@ class ReportAnalyzerJob(BaseJob):
 
         if generation is None or operation_id is None:
             return
-        with SessionLocal() as db:
+        with self._db() as db:
             task, op = _lock_paid_task(db, task_id, generation=generation, operation_id=operation_id)
             if task is None or task.status != "running":
                 return
@@ -429,7 +470,7 @@ class ReportAnalyzerJob(BaseJob):
                 expected_model_sha256=expected_sha,
                 generation=generation,
             )
-            with SessionLocal() as db:
+            with self._db() as db:
                 task, op = _lock_paid_task(db, task_id, generation=generation, operation_id=operation_id)
                 if task is None:
                     return
@@ -452,7 +493,7 @@ class ReportAnalyzerJob(BaseJob):
                         setattr(record, key, value)
                 task.analyzed_moves = move_number
                 db.commit()
-        with SessionLocal() as db:
+        with self._db() as db:
             task, op = _lock_paid_task(db, task_id, generation=generation, operation_id=operation_id)
             if task is None:
                 return
@@ -548,7 +589,7 @@ class ReportAnalyzerJob(BaseJob):
 
         previous = None
         if move_number > 0:
-            with SessionLocal() as db:
+            with self._db() as db:
                 previous = (
                     db.query(ReportTaskMoveDB)
                     .filter(ReportTaskMoveDB.task_id == task_id, ReportTaskMoveDB.move_number == move_number - 1)

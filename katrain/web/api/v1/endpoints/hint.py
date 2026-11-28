@@ -257,7 +257,17 @@ async def _report_hint(request, source, user, db, report_db):
         moves = result["moves"]
         if hashlib.sha256(game["sgf_content"].encode("utf-8")).hexdigest() != result["sgf_sha256"]:
             return False
-    move = next((row for row in moves if row["move_number"] == source.move_number), None)
+    # Both report pages keep the last usable row when older data contains a duplicate.
+    move = next(
+        (
+            row
+            for row in reversed(moves)
+            if row["move_number"] == source.move_number
+            and row.get("winrate") is not None
+            and row.get("score_lead") is not None
+        ),
+        None,
+    )
     if not move or not move["top_moves"]:
         return False
     size, occupied = _saved_position(game["sgf_content"], source.move_number)

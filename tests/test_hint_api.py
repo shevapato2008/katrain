@@ -257,8 +257,14 @@ def test_saved_position_uses_source_candidates_and_follow_up_dismiss(kind):
     c = _client(FakeSession("free"))
     sgf = "(;SZ[19]AB[pd];W[dd];B[cc])"
     moves = [
-        {"move_number": 0, "top_moves": [{"move": "T19"}]},
-        {"move_number": 1, "top_moves": [{"move": move} for move in ("Q16", "D16", "pass", "D10", "d10", "Q4")]},
+        {"move_number": 0, "winrate": 0.5, "score_lead": 0, "top_moves": [{"move": "T19"}]},
+        {"move_number": 1, "winrate": 0.5, "score_lead": 0, "top_moves": [{"move": "T19"}]},
+        {
+            "move_number": 1,
+            "winrate": 0.5,
+            "score_lead": 0,
+            "top_moves": [{"move": move} for move in ("Q16", "D16", "pass", "D10", "d10", "Q4")],
+        },
     ]
     game = {"sgf_content": sgf}
     dispatcher = c.app.state.repository_dispatcher = SimpleNamespace(

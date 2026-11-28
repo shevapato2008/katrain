@@ -110,6 +110,12 @@ def _seed_tasks(SessionLocal, count: int):
         return task_ids
 
 
+async def _claim_and_process(job, task_id):
+    claimed_id, generation, operation_id = job._claim_pending_task(with_fence=True)
+    assert claimed_id == task_id
+    await job._process_task(task_id, generation=generation, operation_id=operation_id)
+
+
 @pytest.mark.asyncio
 async def test_old_partial_report_cannot_resume_with_new_model():
     SessionLocal = _make_session()
@@ -125,7 +131,7 @@ async def test_old_partial_report_cannot_resume_with_new_model():
     with patch("katrain.cron.jobs.report_analyze.SessionLocal", side_effect=SessionLocal), patch(
         "katrain.cron.jobs.report_analyze.config.KATAGO_EXPECTED_MODEL_SHA256", "new-model-sha"
     ), patch.object(job, "_analyze_position", new_callable=AsyncMock) as analyze:
-        await job._process_task(task_id)
+        await _claim_and_process(job, task_id)
         analyze.assert_not_awaited()
 
     with SessionLocal() as db:
@@ -152,7 +158,7 @@ async def test_report_rejects_sgf_that_parser_would_silently_change(sgf):
     with patch("katrain.cron.jobs.report_analyze.SessionLocal", side_effect=SessionLocal), patch.object(
         job, "_analyze_position", new_callable=AsyncMock
     ) as analyze:
-        await job._process_task(task_id)
+        await _claim_and_process(job, task_id)
         analyze.assert_not_awaited()
 
     with SessionLocal() as db:
@@ -194,7 +200,7 @@ async def test_report_analyzer_retries_then_fails():
             job._katago.analyze = AsyncMock(side_effect=RuntimeError("boom"))
 
             for _ in range(MAX_RETRIES):
-                await job._process_task(task_id)
+                await _claim_and_process(job, task_id)
 
     with SessionLocal() as session:
         task = session.query(models_db.ReportTask).filter_by(id=task_id).one()
@@ -222,7 +228,7 @@ async def test_report_analyzer_completes_task():
         job._katago = MagicMock()
         job._katago.analyze = AsyncMock(side_effect=fake_analyze)
 
-        await job._process_task(task_id)
+        await _claim_and_process(job, task_id)
 
     with SessionLocal() as session:
         task = session.query(models_db.ReportTask).filter_by(id=task_id).one()
@@ -277,7 +283,7 @@ async def test_report_analyzer_resumes_from_existing_moves():
         job._katago = MagicMock()
         job._katago.analyze = AsyncMock(side_effect=fake_analyze)
 
-        await job._process_task(task_id)
+        await _claim_and_process(job, task_id)
 
     with SessionLocal() as session:
         task = session.query(models_db.ReportTask).filter_by(id=task_id).one()
@@ -320,7 +326,7 @@ async def test_让子局带着让子石去分析_变化图不进主线():
         job._katago = MagicMock()
         job._katago.analyze = AsyncMock(side_effect=fake_analyze)
 
-        await job._process_task(task_id)
+        await _claim_and_process(job, task_id)
 
     # 主线四手 ⇒ 第 0…4 手五帧。变化图那两手要是被拼进来就会多两帧。
     assert len(calls) == 5

@@ -18,9 +18,11 @@ from katrain.web.core.report_settlement import (
     is_membership_report,
     membership_report_readable,
     reconcile_membership_report_in_transaction,
+    settle_legacy_charge_in_transaction,
 )
 from katrain.web.core.config import settings
 from katrain.web.core.db import SessionLocal
+from katrain.web.core.membership import ACTIVE_REPORT
 from katrain.web.core.repository import RemoteServiceUnavailableError
 from katrain.web.core.ranked_session_guard import guard_user_has_no_pending_ranked_game
 from katrain.web.models import User
@@ -266,7 +268,35 @@ async def _dispatch_remote_only(call):
 
 
 def _membership_http_error(exc):
-    return HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.detail})
+    detail = {"code": exc.code}
+    if exc.code != "report_game_busy":
+        detail["message"] = exc.detail
+    return HTTPException(status_code=exc.status_code, detail=detail)
+
+
+def _require_report_game_available(db, game_id):
+    try:
+        billing_operations.require_report_game_available(db, game_id)
+    except billing_operations.MembershipError as exc:
+        raise _membership_http_error(exc) from exc
+
+
+def _lock_report_user(db, user_id):
+    db.query(models_db.User).filter_by(id=user_id).with_for_update().populate_existing().one()
+
+
+def _lock_legacy_report(db, task_id, user_id):
+    _lock_report_user(db, user_id)
+    task = (
+        db.query(models_db.ReportTask)
+        .filter_by(id=task_id, user_id=user_id)
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
+    if task is None:
+        raise HTTPException(status_code=404, detail="Report task not found")
+    return task
 
 
 def _reconcile_paid_report(db, *, task_id, user_id):
@@ -355,15 +385,7 @@ def _retry_original_legacy_authorization(db, *, task_id, user_id):
     """A migration may resume an unexpired old authorization, never issue another."""
     from katrain.web.core.membership import utc
 
-    billing_operations.acquire_admission_lock(db)
-    db.query(models_db.User).filter_by(id=user_id).with_for_update().populate_existing().one()
-    task = (
-        db.query(models_db.ReportTask)
-        .filter_by(id=task_id, user_id=user_id)
-        .with_for_update()
-        .populate_existing()
-        .one()
-    )
+    task = _lock_legacy_report(db, task_id, user_id)
     cutoff = datetime.now(timezone.utc) - timedelta(seconds=settings.REPORT_RETRY_GRACE_SEC)
     reserved = bool(task.charge_ref and billing.transaction_status(db, task.charge_ref) == "reserved")
     original_free = bool(
@@ -387,8 +409,10 @@ def _retry_original_legacy_authorization(db, *, task_id, user_id):
         # Old expired reservations retain their original price and grace settlement.
         from katrain.web.core.report_settlement import settle_finished_reports
 
+        db.rollback()
         settle_finished_reports(db, user_id=user_id)
         raise HTTPException(status_code=409, detail={"code": "legacy_report_requires_new_request"})
+    _require_report_game_available(db, task.user_game_id)
     try:
         billing_operations._check_slots(
             db,
@@ -465,6 +489,16 @@ def _create_paid_report(db, *, body, game, user_id, trusted_free_eligible=False)
     return _task_to_dict(report)
 
 
+def _reserve_legacy_report(db, *, user_id, cost, ref_id):
+    try:
+        billing.reserve_in_transaction(db, user_id=user_id, amount=cost, reason="report", ref_id=ref_id)
+    except billing.InsufficientCredits:
+        raise HTTPException(
+            status_code=402,
+            detail={"code": "insufficient_credits", "need": cost, "have": billing.get_balance(db, user_id)},
+        ) from None
+
+
 @router.post("/", response_model=ReportTaskStatus)
 async def create_report_task(
     task: ReportTaskCreate,
@@ -499,6 +533,18 @@ async def create_report_task(
             db, body=task, game=game, user_id=current_user.id, trusted_free_eligible=trusted_free
         )
 
+    billing_operations.acquire_admission_lock(db)
+    _lock_report_user(db, current_user.id)
+    game = (
+        db.query(models_db.UserGame)
+        .filter_by(id=task.user_game_id, user_id=current_user.id)
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
+    if game is None:
+        raise HTTPException(status_code=404, detail="Game not found")
+
     if not task.force:
         existing = (
             db.query(models_db.ReportTask)
@@ -506,9 +552,7 @@ async def create_report_task(
                 models_db.ReportTask.user_id == current_user.id,
                 models_db.ReportTask.user_game_id == task.user_game_id,
                 models_db.ReportTask.report_type == task.report_type,
-                # "authorizing" 必须在这个集合里 —— 否则第二个并发请求会在第一个
-                # 还在授权(计费)时穿过去重,造成两次真实扣费 + 两份 GPU 工作。
-                models_db.ReportTask.status.in_(["authorizing", "pending", "running", "completed"]),
+                models_db.ReportTask.status.in_((*ACTIVE_REPORT, "completed")),
             )
             .order_by(models_db.ReportTask.created_at.desc(), models_db.ReportTask.id.desc())
             .first()
@@ -516,10 +560,10 @@ async def create_report_task(
         if existing:
             return _task_to_dict(existing)
 
+    _require_report_game_available(db, game.id)
     visits = REPORT_VISITS[task.report_type]
 
     if not settings.BILLING_ENFORCED:
-        # 闸关着:行为与今天完全一致,一个字节都不改。
         report_task = models_db.ReportTask(
             user_id=current_user.id,
             user_game_id=task.user_game_id,
@@ -539,42 +583,19 @@ async def create_report_task(
 
     cost = analysis_cost.report_cost(moves, visits)
 
-    # 1) 先落成 authorizing —— cron 只按 status == "pending" 认领(report_analyze.py),
-    #    这个状态它不会领走。计费落定之后(下面第 3 步)才翻成 pending 放给 cron,
-    #    避免「先 pending 再计费」两次 commit 之间被 cron 抢跑、崩溃后留下已运行未计费的任务。
     report_task = models_db.ReportTask(
         user_id=current_user.id,
         user_game_id=task.user_game_id,
         report_type=task.report_type,
         requested_visits=visits,
-        status="authorizing",
+        status="pending",
         total_moves=moves,
         sgf_hash=sgf_fingerprint(game.sgf_content),
     )
     db.add(report_task)
-    db.commit()
-    db.refresh(report_task)
-
-    # 2) 预扣前先保存 charge_ref，回收器据此找回中断的预扣。
-    charge_ref = f"report:{report_task.id}"
-    report_task.charge_ref = charge_ref
-    db.commit()
-    try:
-        billing.reserve(db, current_user.id, cost, "report", charge_ref)
-    except billing.InsufficientCredits:
-        db.delete(report_task)
-        db.commit()
-        raise HTTPException(
-            status_code=402,
-            detail={
-                "code": "insufficient_credits",
-                "need": cost,
-                "have": billing.get_balance(db, current_user.id),
-            },
-        )
-
-    # 3) 计费落定之后才放给 cron。
-    report_task.status = "pending"
+    db.flush()
+    report_task.charge_ref = f"report:{report_task.id}"
+    _reserve_legacy_report(db, user_id=current_user.id, cost=cost, ref_id=report_task.charge_ref)
     db.commit()
     db.refresh(report_task)
     return _task_to_dict(report_task)
@@ -642,6 +663,8 @@ async def retry_report_task(
             )
         )
 
+    # Take this before reconciling an old authorization or locking a legacy task.
+    billing_operations.acquire_admission_lock(db)
     task = (
         db.query(models_db.ReportTask)
         .filter(
@@ -656,8 +679,6 @@ async def retry_report_task(
         body = body or ReportTaskRetry()
         if settings.MEMBERSHIP_MODE != "enabled":
             raise HTTPException(status_code=503, detail={"code": f"membership_{settings.MEMBERSHIP_MODE}"})
-        # Admission lock must precede every user lock, including the old attempt's refund.
-        billing_operations.acquire_admission_lock(db)
         task, old = _reconcile_paid_report(db, task_id=task.id, user_id=current_user.id)
         game = db.query(models_db.UserGame).filter_by(id=task.user_game_id, user_id=current_user.id).one_or_none()
         if game is None:
@@ -697,10 +718,16 @@ async def retry_report_task(
         raise HTTPException(status_code=503, detail={"code": "membership_paused"})
     if settings.MEMBERSHIP_MODE == "enabled":
         return _retry_original_legacy_authorization(db, task_id=task.id, user_id=current_user.id)
+    task = _lock_legacy_report(db, task_id, current_user.id)
     if _membership_user(db, current_user.id, app=request.app):
         raise HTTPException(status_code=503, detail={"code": "membership_legacy"})
     if task.status != "failed":
         raise HTTPException(status_code=400, detail="Only failed tasks can be retried")
+    _require_report_game_available(db, task.user_game_id)
+
+    # Finish old partially settled charges before comparing the remaining work.
+    if task.charge_ref and billing.transaction_status(db, task.charge_ref) != "reserved":
+        settle_legacy_charge_in_transaction(db, task)
 
     # 计费闸开着、这个任务当初是走积分扣费的(不是免费周额度)、且它的预扣已经
     # 被结算器清掉(charge_ref 变 None) —— 只可能是 settle_finished_reports 在
@@ -720,33 +747,11 @@ async def retry_report_task(
             n += 1
         new_ref = f"{base_ref}:retry{n}"
 
-        # **先落意图、再动钱** —— 与建任务路径同形（见 create_report_task 里那段注释）。
-        # 反过来写会开一个没有任何管理者的窗口：billing.reserve 内部自己 commit,
-        # 钱当场落盘;若在它与最终 db.commit() 之间断连/锁超时,任务上就没有 charge_ref,
-        # 而四个管理者一个都够不着 ——
-        #   结算器顶层过滤 charge_ref.isnot(None)
-        #   孤儿回收器看见任务行还在就跳过
-        #   滞留回收器只收 status == "authorizing",这个任务是 failed
-        #   通用 TTL 回收器被 LONG_RUNNING_REASONS 排除
-        # 那笔预扣就永久冻结。终审用 probe_retry_frozen.py 实测过这条。
+        _reserve_legacy_report(db, user_id=current_user.id, cost=cost, ref_id=new_ref)
         task.charge_ref = new_ref
-        db.commit()
-        try:
-            billing.reserve(db, current_user.id, cost, "report", new_ref)
-        except billing.InsufficientCredits:
-            # 意图落了但钱没动 —— 把引用摘掉,别让任务指着一笔不存在的预扣。
-            task.charge_ref = None
-            db.commit()
-            raise HTTPException(
-                status_code=402,
-                detail={
-                    "code": "insufficient_credits",
-                    "need": cost,
-                    "have": billing.get_balance(db, current_user.id),
-                },
-            )
 
     task.status = "pending"
+    task.generation = (task.generation or 0) + 1
     task.retry_count = 0
     task.error_message = None
     # Both stamps, not just `completed_at`. A failed task can sit here for a night before

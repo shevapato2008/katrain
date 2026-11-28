@@ -1,8 +1,11 @@
 """RemoteAPIClient Report and delete methods use the server API contract."""
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from fastapi import FastAPI
 
 from katrain.web.core.remote_client import RemoteAPIClient
 
@@ -46,3 +49,45 @@ async def test_report_and_delete_methods_forward_paths_payloads_and_auth():
     ]
 
     await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path,body",
+    [
+        ("/api/v1/reports/", {"user_game_id": "g1", "report_type": "deep", "force": True}),
+        ("/api/v1/reports/7/retry", {"quote_token": "quote", "idempotency_key": "retry"}),
+    ],
+)
+async def test_board_proxies_report_game_busy_as_409(path, body):
+    from katrain.web.api.v1.endpoints import reports
+    from katrain.web.api.v1.endpoints.auth import require_writable_user
+    from katrain.web.core.repository import RepositoryDispatcher
+
+    detail = {"detail": {"code": "report_game_busy"}}
+    remote = RemoteAPIClient(base_url="http://up", device_id="test-dev")
+    remote.set_tokens("token", user_id=1)
+    await remote._client.aclose()
+
+    def refuse(request):
+        assert request.url.path == path
+        assert request.headers["authorization"] == "Bearer token"
+        return httpx.Response(409, json=detail)
+
+    remote._client = httpx.AsyncClient(base_url="http://up", transport=httpx.MockTransport(refuse))
+    app = FastAPI()
+    app.include_router(reports.router, prefix="/api/v1/reports")
+    app.state.repository_dispatcher = RepositoryDispatcher(
+        SimpleNamespace(is_online=True), None, None, None, None, remote_client=remote
+    )
+    app.dependency_overrides[require_writable_user] = lambda: SimpleNamespace(id=1)
+    app.dependency_overrides[reports.get_report_db] = lambda: None
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(path, json=body)
+    finally:
+        await remote.close()
+
+    assert response.status_code == 409
+    assert response.json() == detail

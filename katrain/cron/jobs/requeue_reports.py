@@ -34,6 +34,7 @@ import sys
 from katrain.cron import config
 from katrain.cron.db import SessionLocal
 from katrain.cron.models import ReportTaskDB, ReportTaskMoveDB
+from katrain.cron.report_queue import ACTIVE_REPORT, acquire_admission_lock
 
 logger = logging.getLogger("katrain_cron.requeue_reports")
 
@@ -71,6 +72,8 @@ def requeue(commit: bool = False, limit: int | None = None) -> dict[str, int]:
     stats = {"completed": 0, "already_has": 0, "no_candidates": 0, "requeued": 0, "rows_deleted": 0}
 
     with SessionLocal() as db:
+        if commit:
+            acquire_admission_lock(db)
         tasks = db.query(ReportTaskDB).filter(ReportTaskDB.status == "completed").order_by(ReportTaskDB.id.asc()).all()
         stats["completed"] = len(tasks)
 
@@ -82,6 +85,25 @@ def requeue(commit: bool = False, limit: int | None = None) -> dict[str, int]:
                 continue
             if limit is not None and stats["requeued"] >= limit:
                 break
+
+            if commit:
+                task = (
+                    db.query(ReportTaskDB)
+                    .filter_by(id=task.id, status="completed", billing_version=None, operation_id=None)
+                    .with_for_update()
+                    .populate_existing()
+                    .one_or_none()
+                )
+                if task is None:
+                    continue
+
+            if (
+                db.query(ReportTaskDB.id)
+                .filter(ReportTaskDB.user_game_id == task.user_game_id, ReportTaskDB.status.in_(ACTIVE_REPORT))
+                .first()
+            ):
+                logger.info("Skipping task %d with active work for game %s", task.id, task.user_game_id)
+                continue
 
             has = _task_has_human_prior(db, task.id)
             if has is True:
@@ -123,6 +145,7 @@ def requeue(commit: bool = False, limit: int | None = None) -> dict[str, int]:
                 # 预扣**全额退还**（结果都被删了，用户不该为一份不存在的报告付钱），
                 # 而不是按 analyzed_moves 结算。
                 task.billing_exempt_reason = "requeue"
+                db.flush()
 
         if commit:
             db.commit()

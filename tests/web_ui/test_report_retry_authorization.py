@@ -292,3 +292,22 @@ async def test_requeued_task_is_marked_exempt_and_skipped_by_settlement(app, db)
     db.commit()
 
     assert settle_finished_reports(db) == 0, "打了豁免标记的任务不得进入结算"
+
+
+@pytest.mark.asyncio
+async def test_retry_conflict_preserves_failed_report_and_balance(app_failed_task, db):
+    from katrain.web.core import models_db
+
+    client, token, user, task = app_failed_task
+    balance = _balance(user)
+    db.add(
+        models_db.ReportTask(user_id=user.id, user_game_id=task.user_game_id, report_type="deep", status="authorizing")
+    )
+    db.commit()
+
+    response = await client.post(f"/api/v1/reports/{task.id}/retry", headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 409, response.text
+    assert response.json() == {"detail": {"code": "report_game_busy"}}
+    assert _balance(user) == balance
+    failed = db.get(models_db.ReportTask, task.id)
+    assert (failed.status, failed.charge_ref, failed.analyzed_moves) == ("failed", task.charge_ref, 1)

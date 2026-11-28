@@ -12,7 +12,10 @@
 import logging
 from datetime import datetime, timedelta, timezone
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
+
+from katrain.cron.report_queue import acquire_admission_lock
 
 from katrain.web.core import analysis_cost, billing, models_db
 
@@ -192,9 +195,47 @@ def _incremental_cost(task) -> int:
     return analysis_cost.report_cost(analyzed, visits) - analysis_cost.report_cost(settled, visits)
 
 
+def settle_legacy_charge_in_transaction(db, task, *, now=None):
+    """Settle the old charge and clear its task reference while holding user and task locks."""
+    ref = task.charge_ref
+    tx = (
+        db.query(models_db.CreditTransaction)
+        .filter_by(ref_id=ref, user_id=task.user_id)
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
+    task.charge_ref = None
+    if task.billing_exempt_reason is not None:
+        if tx is not None and tx.status == "reserved":
+            billing.refund_in_transaction(db, user_id=task.user_id, ref_id=ref, now=now)
+            logger.info("运维重排的复盘 %s 全额退还预扣（%s）", task.id, task.billing_exempt_reason)
+        task.settled_moves = 0
+        return True
+    if tx is None or tx.status not in ("reserved", "committed"):
+        logger.warning("复盘 %s 的预扣状态是 %s，跳过结算", task.id, tx.status if tx else None)
+        return False
+
+    actual = _incremental_cost(task)
+    reserved = -tx.delta
+    if tx.status == "reserved" and actual <= 0:
+        billing.refund_in_transaction(db, user_id=task.user_id, ref_id=ref, now=now)
+    else:
+        if tx.status == "reserved":
+            billing.commit_in_transaction(db, user_id=task.user_id, ref_id=ref, now=now)
+        # Also recover old attempts that committed before writing the estimate refund.
+        if reserved > actual and not billing.has_transaction(db, f"{ref}:refund"):
+            billing.apply_adjustment(
+                db, task.user_id, reserved - actual, reason="report_overestimate_refund", ref_id=f"{ref}:refund"
+            )
+        elif reserved < actual:
+            logger.error("复盘 %s 增量成本 %s 超过预扣 %s", task.id, actual, reserved)
+    task.settled_moves = task.analyzed_moves or 0
+    return True
+
+
 def settle_finished_reports(db: Session, limit: int = 200, user_id: int | None = None) -> int:
     """结算终态但仍持预扣的复盘任务。返回结算条数。幂等。"""
-    from sqlalchemy import or_
     from katrain.web.core.config import settings
 
     now = datetime.now(timezone.utc)
@@ -222,103 +263,31 @@ def settle_finished_reports(db: Session, limit: int = 200, user_id: int | None =
             logger.exception("Membership report %s settlement failed", ident)
 
     grace_cutoff = now - timedelta(seconds=settings.REPORT_RETRY_GRACE_SEC)
-    # 注意这里**没有**过滤 `billing_exempt_reason`。
-    # 曾经有过 `billing_exempt_reason.is_(None)` 这个条件，那是个漏钱的写法：
-    # 运维 requeue 一个还持着 reserved 预扣的任务之后，它会被结算器永久跳过，
-    # 而 reason="report" 的预扣又被排除在通用 TTL 回收器之外
-    # （见 billing.LONG_RUNNING_REASONS）⇒ 那笔积分冻结在账本里，
-    # 没有任何管理者够得着。
-    # 现在 exempt 只决定**怎么结**（见下方全额退那一支），不决定**结不结**。
-    q = db.query(models_db.ReportTask).filter(
+    legacy = db.query(models_db.ReportTask).filter(
         models_db.ReportTask.billing_version.is_(None),
         models_db.ReportTask.operation_id.is_(None),
         models_db.ReportTask.charge_ref.isnot(None),
         or_(
             models_db.ReportTask.status.in_(TERMINAL_STATUSES),
-            # failed 过了宽限期才结算：宽限期内 /retry 可以复用原预扣。
             (models_db.ReportTask.status == "failed") & (models_db.ReportTask.updated_at < grace_cutoff),
-            # 运维重排掉的任务不论当前状态都要把挂着的预扣清掉（全额退，见下）。
+            # The maintenance script can requeue an old reservation for a full refund.
             models_db.ReportTask.billing_exempt_reason.isnot(None),
         ),
     )
     if user_id is not None:
-        q = q.filter(models_db.ReportTask.user_id == user_id)
+        legacy = legacy.filter(models_db.ReportTask.user_id == user_id)
 
-    for task in q.limit(limit).all():
-        ref = task.charge_ref
-        status = billing.transaction_status(db, ref)
-
-        if task.billing_exempt_reason is not None:
-            # 运维重排：结果被删掉重跑，用户不该为一份已经不存在的报告付钱。
-            # 全额退，而不是按 analyzed_moves 结算 —— 那份分析的产出已经没了。
-            if status == "reserved":
-                billing.refund(db, ref)
-                logger.info("运维重排的复盘 %s 全额退还预扣（%s）", task.id, task.billing_exempt_reason)
-            task.charge_ref = None
-            # 运维重排会把 analyzed_moves 归零重跑，水位也要跟着回零，
-            # 否则下一轮 analyzed - settled 会算出负数。
-            task.settled_moves = 0
-            db.commit()
-            settled += 1
-            continue
-
-        if status == "refunded":
-            # 已被别处退掉。原地摘掉引用，**不要**再动余额 ——
-            # 在一个已退款的预扣上补"估多退款"就是凭空生钱。
-            logger.warning("复盘 %s 的预扣已是 refunded，跳过结算", task.id)
-            task.charge_ref = None
-            db.commit()
-            continue
-        if status == "committed":
-            # 上一轮在 commit 与 grant 之间崩了 —— 预扣已落定，差额还没退。
-            # 退款行的 ref_id 是确定性的，据此判断该补不该补。
-            # （不加这一段，用户会被永久按完整预估收费。）
-            reserved = billing.reserved_amount(db, ref)
-            actual = _incremental_cost(task)
-            if reserved > actual and not billing.has_transaction(db, f"{ref}:refund"):
-                billing.grant(
-                    db, task.user_id, reserved - actual, reason="report_overestimate_refund", ref_id=f"{ref}:refund"
-                )
-                logger.info("补退复盘 %s 的估算差额 %s", task.id, reserved - actual)
-            task.settled_moves = task.analyzed_moves or 0
-            task.charge_ref = None
-            db.commit()
-            settled += 1
-            continue
-        if status != "reserved":
-            logger.warning("复盘 %s 的预扣状态是 %s，跳过", task.id, status)
-            task.charge_ref = None
-            db.commit()
-            continue
-
-        actual = _incremental_cost(task)
+    candidates = legacy.with_entities(models_db.ReportTask.id, models_db.ReportTask.user_id).limit(limit).all()
+    for ident, owner in candidates:
         try:
-            if actual <= 0:
-                billing.refund(db, ref)
-            else:
-                reserved = billing.reserved_amount(db, ref)
-                billing.commit(db, ref)
-                if reserved > actual:
-                    billing.grant(
-                        db, task.user_id, reserved - actual, reason="report_overestimate_refund", ref_id=f"{ref}:refund"
-                    )
-                # 手数契约（Task 4：web 解析并写死 total_moves，cron 只分析已付费前缀）
-                # 保证 analyzed_moves <= total_moves，所以这里理应到不了。
-                # 曾经**每一次 post-grace retry 都会命中它** —— 那是因为 actual 用了
-                # 累计 analyzed_moves 去对增量预扣。按增量算之后不该再出现；
-                # 真出现了说明契约破了，报警别静默吞掉。
-                elif reserved < actual:
-                    logger.error(
-                        "复盘 %s 增量成本 %s 超过预扣 %s —— 手数契约被破坏了",
-                        task.id,
-                        actual,
-                        reserved,
-                    )
-            task.settled_moves = task.analyzed_moves or 0
-            task.charge_ref = None
+            acquire_admission_lock(db)
+            db.query(models_db.User.id).filter_by(id=owner).with_for_update().scalar()
+            # A retry or requeue may have changed eligibility since the scan.
+            task = legacy.filter_by(id=ident).with_for_update().populate_existing().one_or_none()
+            changed = task is not None and settle_legacy_charge_in_transaction(db, task, now=now)
             db.commit()
-            settled += 1
+            settled += changed
         except billing.BillingError:
-            logger.exception("结算复盘任务 %s 失败，留待下一轮", task.id)
+            logger.exception("结算复盘任务 %s 失败，留待下一轮", ident)
             db.rollback()
     return settled

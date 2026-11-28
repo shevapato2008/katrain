@@ -140,7 +140,9 @@ async def test_create_report_task_is_idempotent_and_moves_are_readable(app):
 
 
 @pytest.mark.asyncio
-async def test_create_report_task_force_and_report_type_create_distinct_tasks(app):
+async def test_force_and_cross_tier_creation_wait_for_active_task(app):
+    from katrain.web.core.models_db import ReportTask
+
     headers = await _login_and_get_headers(app)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
@@ -165,13 +167,17 @@ async def test_create_report_task_force_and_report_type_create_distinct_tasks(ap
         assert normal_first.status_code == 200
         normal_first_id = normal_first.json()["id"]
 
-        normal_forced = await ac.post(
-            "/api/v1/reports/",
-            headers=headers,
-            json={"user_game_id": game_id, "report_type": "normal", "force": True},
-        )
-        assert normal_forced.status_code == 200
-        assert normal_forced.json()["id"] != normal_first_id
+        for report_type, force in [("normal", True), ("deep", False), ("deep", True)]:
+            blocked = await ac.post(
+                "/api/v1/reports/",
+                headers=headers,
+                json={"user_game_id": game_id, "report_type": report_type, "force": force},
+            )
+            assert blocked.status_code == 409, blocked.text
+            assert blocked.json() == {"detail": {"code": "report_game_busy"}}
+
+        with app.state.report_session_factory.begin() as db:
+            db.get(ReportTask, normal_first_id).status = "completed"
 
         deep_task = await ac.post(
             "/api/v1/reports/",
@@ -179,8 +185,15 @@ async def test_create_report_task_force_and_report_type_create_distinct_tasks(ap
             json={"user_game_id": game_id, "report_type": "deep"},
         )
         assert deep_task.status_code == 200
-        assert deep_task.json()["id"] not in {normal_first_id, normal_forced.json()["id"]}
+        assert deep_task.json()["id"] != normal_first_id
         assert deep_task.json()["requested_visits"] > normal_first.json()["requested_visits"]
+        normal_reused = await ac.post(
+            "/api/v1/reports/",
+            headers=headers,
+            json={"user_game_id": game_id, "report_type": "normal"},
+        )
+        assert normal_reused.status_code == 200
+        assert normal_reused.json()["id"] == normal_first_id
 
 
 async def _create_game_and_task(ac, headers, title):

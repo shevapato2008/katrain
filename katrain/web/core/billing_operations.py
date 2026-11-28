@@ -7,7 +7,9 @@ Nothing in this module commits, rolls back, or performs network I/O.
 
 import json
 from datetime import timedelta
-from sqlalchemy import text, or_
+from sqlalchemy import or_
+
+from katrain.cron.report_queue import acquire_admission_lock as acquire_admission_lock
 
 from . import billing, membership as ms, models_db as m
 from .billing_catalog import CATALOG_VERSION, get_profile, wallet_display_points
@@ -211,13 +213,13 @@ def quote_operation(
     }
 
 
-def acquire_admission_lock(db):
-    """Must precede the first user lock of any new-admission transaction."""
-    if db.get_bind().dialect.name == "postgresql":
-        db.execute(text("SELECT pg_advisory_xact_lock(19467, 1102)"))
-
-
-_admission_lock = acquire_admission_lock
+def require_report_game_available(db, game_id):
+    """Check for existing work while the caller holds the admission lock."""
+    active = db.query(m.ReportTask.id).filter(
+        m.ReportTask.user_game_id == game_id, m.ReportTask.status.in_(ms.ACTIVE_REPORT)
+    )
+    if active.first():
+        raise MembershipError("report_game_busy")
 
 
 def _check_slots(db, *, user_id, kind, report_queue_limit, position_queue_limit):
@@ -272,7 +274,7 @@ def reserve_operation_in_transaction(
     _validate(kind, fingerprint, profile, units)
     if not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 128:
         raise MembershipError("invalid_idempotency_key", 422)
-    _admission_lock(db)
+    acquire_admission_lock(db)
     user = _user(db, user_id)
     old = (
         db.query(m.BillingOperation)
@@ -309,6 +311,8 @@ def reserve_operation_in_transaction(
     if accepted.get("source") == "free_report":
         # Require fresh price acceptance before creating a paid authorization.
         raise MembershipError("invalid_or_expired_quote", 409)
+    if kind == "report" and game_id is not None:
+        require_report_game_available(db, game_id)
     # Legacy free grants remain authoritative until their old task reaches settlement.
     if (
         db.query(m.ReportTask.id)

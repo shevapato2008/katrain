@@ -9,6 +9,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from sqlalchemy import text
+from sqlalchemy.orm import aliased
 
 from katrain.cron import config
 from katrain.cron.clients.katago import KataGoClient
@@ -17,6 +18,7 @@ from katrain.cron.jobs.base import BaseJob
 from katrain.cron.models import BillingOperationDB, ReportTaskDB, ReportTaskMoveDB, UserGameDB
 from katrain.cron.sgf import ParsedGame, parse_game
 from katrain.cron.report_position import position_snapshot
+from katrain.cron.report_queue import acquire_admission_lock
 
 logger = logging.getLogger("katrain_cron.report_analyze")
 
@@ -59,6 +61,13 @@ def _lock_paid_task(db, task_id, *, generation=None, operation_id=None):
     return task, op
 
 
+def _lock_legacy_task(db, task_id, *, status, generation=None, skip_locked=False):
+    query = db.query(ReportTaskDB).filter_by(id=task_id, status=status, billing_version=None, operation_id=None)
+    if generation is not None:
+        query = query.filter_by(generation=generation)
+    return query.with_for_update(skip_locked=skip_locked).populate_existing().one_or_none()
+
+
 class ReportAnalyzerJob(BaseJob):
     """Persistent async loop that processes pending report tasks.
 
@@ -73,7 +82,7 @@ class ReportAnalyzerJob(BaseJob):
         super().__init__()
         self._running = True
         self._katago = KataGoClient()
-        self._workers: set[asyncio.Task] = set()
+        self._workers: dict[asyncio.Task, tuple[int, int]] = {}
         self.max_concurrent_tasks = max(1, config.REPORT_CONCURRENCY)
         self.poll_interval = config.REPORT_POLL_INTERVAL
         self.last_iteration_at: datetime | None = None
@@ -89,31 +98,38 @@ class ReportAnalyzerJob(BaseJob):
         # Crash recovery: reset stale running tasks
         self._reset_stale_tasks()
 
-        stale_check_counter = 0
+        try:
+            stale_check_counter = 0
 
-        while self._running:
-            self.last_iteration_at = datetime.now(timezone.utc)
-            try:
-                self._prune_finished_workers()
-                stale_check_counter += 1
-                if stale_check_counter >= 60:  # ~every 60 poll cycles
-                    self._reset_runtime_stale_tasks()
-                    stale_check_counter = 0
-                while self._running and len(self._workers) < self.max_concurrent_tasks:
-                    claim = self._claim_pending_task(with_fence=True)
-                    if not claim:
-                        break
-                    task_id, generation, operation_id = claim
-                    worker = asyncio.create_task(
-                        self._process_task(task_id, generation=generation, operation_id=operation_id)
-                    )
-                    self._workers.add(worker)
-                await asyncio.sleep(self.poll_interval)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("Unhandled report analysis loop error")
-                await asyncio.sleep(self.poll_interval)
+            while self._running:
+                self.last_iteration_at = datetime.now(timezone.utc)
+                try:
+                    self._prune_finished_workers()
+                    stale_check_counter += 1
+                    if stale_check_counter >= 60:  # ~every 60 poll cycles
+                        self._reset_runtime_stale_tasks()
+                        stale_check_counter = 0
+                    while self._running and len(self._workers) < self.max_concurrent_tasks:
+                        claim = self._claim_pending_task(with_fence=True)
+                        if not claim:
+                            break
+                        task_id, generation, operation_id = claim
+                        worker = asyncio.create_task(
+                            self._process_task(task_id, generation=generation, operation_id=operation_id)
+                        )
+                        self._workers[worker] = (task_id, generation)
+                    await asyncio.sleep(self.poll_interval)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Unhandled report analysis loop error")
+                    await asyncio.sleep(self.poll_interval)
+        finally:
+            self._running = False
+            for worker in self._workers:
+                worker.cancel()
+            await asyncio.gather(*self._workers, return_exceptions=True)
+            self._workers.clear()
 
     def stop(self):
         self._running = False
@@ -124,72 +140,50 @@ class ReportAnalyzerJob(BaseJob):
     # ── Task management ──
 
     def _reset_stale_tasks(self):
-        """Reset all running tasks back to pending on startup.
-
-        A restart kills all workers, so any task still marked "running"
-        was interrupted and must be re-queued.  The resume logic in
-        _get_resume_move_number will skip already-analyzed moves.
-        """
-        with SessionLocal() as db:
-            running_tasks = (
-                db.query(ReportTaskDB)
-                .filter(ReportTaskDB.status == "running")
-                .order_by(ReportTaskDB.user_id, ReportTaskDB.operation_id, ReportTaskDB.id)
-                .all()
-            )
-            if not running_tasks:
-                return
-            for task in running_tasks:
-                if _paid(task):
-                    task, op = _lock_paid_task(db, task.id)
-                    if task is None or task.status != "running":
-                        continue
-                    task.generation += 1
-                    op.generation, op.lease_expires_at = task.generation, None
-                    task.status, task.error_message = (
-                        "failed",
-                        "Interrupted paid report; authorization will be refunded",
-                    )
-                    task.completed_at = None
-                    continue
-                task.status = "pending"
-                task.error_message = None
-            db.commit()
-            logger.info("Reset %d interrupted report tasks to pending", len(running_tasks))
+        """Reclaim interrupted work at startup of the report analyzer."""
+        self._recover_running_tasks()
 
     def _reset_runtime_stale_tasks(self):
-        """Reset tasks stuck in running for more than 30 minutes.
+        """Recover claims with no persisted progress for more than 30 minutes."""
+        self._recover_running_tasks(cutoff=datetime.now(timezone.utc) - timedelta(minutes=30))
 
-        Catches cases where a worker died silently without updating the DB.
-        The task will be re-queued and resume from the last analyzed move.
-        """
-        cutoff = datetime.now(timezone.utc) - timedelta(minutes=30)
+    def _recover_running_tasks(self, *, cutoff=None):
+        live = {claim for worker, claim in self._workers.items() if not worker.done()}
         with SessionLocal() as db:
-            stale_tasks = (
-                db.query(ReportTaskDB)
-                .filter(
-                    ReportTaskDB.status == "running",
-                    ReportTaskDB.updated_at < cutoff,
-                )
-                .order_by(ReportTaskDB.user_id, ReportTaskDB.operation_id, ReportTaskDB.id)
-                .all()
-            )
-            if not stale_tasks:
-                return
-            for task in stale_tasks:
+            acquire_admission_lock(db)
+            running = db.query(ReportTaskDB).filter_by(status="running")
+            if cutoff is not None:
+                running = running.filter(ReportTaskDB.updated_at < cutoff)
+            recovered = 0
+            for task in running.order_by(ReportTaskDB.user_id, ReportTaskDB.operation_id, ReportTaskDB.id):
                 if _paid(task):
                     task, op = _lock_paid_task(db, task.id)
-                    if task is None or task.status != "running" or task.updated_at >= cutoff:
-                        continue
-                    task.generation += 1
-                    op.generation, op.lease_expires_at = task.generation, None
-                    task.status, task.error_message = "failed", "Stale paid report; authorization will be refunded"
-                    task.completed_at = None
+                else:
+                    task, op = _lock_legacy_task(db, task.id, status="running"), None
+                if task is None or task.status != "running" or (task.id, task.generation) in live:
                     continue
-                task.status = "pending"
-                task.error_message = "Reset: stale running task"
+                if (
+                    cutoff is not None
+                    and task.updated_at.replace(tzinfo=task.updated_at.tzinfo or timezone.utc) >= cutoff
+                ):
+                    continue
+                task.generation += 1
+                task.completed_at = None
+                if op is not None:
+                    op.generation, op.lease_expires_at = task.generation, None
+                    task.status = "failed"
+                    task.error_message = (
+                        "Stale paid report; authorization will be refunded"
+                        if cutoff is not None
+                        else "Interrupted paid report; authorization will be refunded"
+                    )
+                else:
+                    task.status = "pending"
+                    task.error_message = "Reset: stale running task" if cutoff is not None else None
+                recovered += 1
             db.commit()
-            logger.info("Reset %d stale running report tasks to pending", len(stale_tasks))
+            if recovered:
+                logger.info("Recovered %d interrupted report tasks", recovered)
 
     def _prune_finished_workers(self) -> None:
         done = {w for w in self._workers if w.done()}
@@ -200,47 +194,57 @@ class ReportAnalyzerJob(BaseJob):
                 pass
             except Exception:
                 logger.exception("Unhandled report worker error")
-        self._workers.difference_update(done)
+            del self._workers[w]
 
     def _claim_pending_task(self, *, with_fence=False):
         with SessionLocal() as db:
-            task = (
+            acquire_admission_lock(db)
+            running = aliased(ReportTaskDB)
+            pending = (
                 db.query(ReportTaskDB)
-                .filter(ReportTaskDB.status == "pending")
+                .filter(
+                    ReportTaskDB.status == "pending",
+                    ~db.query(running.id)
+                    .filter(running.user_game_id == ReportTaskDB.user_game_id, running.status == "running")
+                    .exists(),
+                )
                 .order_by(ReportTaskDB.created_at.asc(), ReportTaskDB.id.asc())
-                .first()
             )
-            if not task:
-                return None
-            if _paid(task):
-                task, op = _lock_paid_task(db, task.id)
-                if task is None or task.status != "pending":
+            skipped = []
+            while True:
+                candidate = pending.filter(ReportTaskDB.id.not_in(skipped)).first()
+                if candidate is None:
                     return None
-                task.generation += 1
+                if _paid(candidate):
+                    task, op = _lock_paid_task(db, candidate.id)
+                else:
+                    task, op = _lock_legacy_task(db, candidate.id, status="pending", skip_locked=True), None
+                if (
+                    task is not None
+                    and task.status == "pending"
+                    and not (
+                        db.query(ReportTaskDB.id).filter_by(user_game_id=task.user_game_id, status="running").first()
+                    )
+                ):
+                    break
+                skipped.append(candidate.id)
+
+            task.generation += 1
+            if op is not None:
                 op.generation, op.status, op.lease_expires_at = task.generation, "running", None
-                # A generation is one complete report, never a mixed-attempt prefix.
+                # A paid generation is one complete report, never a mixed-attempt prefix.
                 db.query(ReportTaskMoveDB).filter_by(task_id=task.id).delete(synchronize_session=False)
                 task.analyzed_moves = 0
-            else:
-                task = (
-                    db.query(ReportTaskDB)
-                    .filter_by(id=task.id, status="pending")
-                    .with_for_update(skip_locked=True)
-                    .populate_existing()
-                    .one_or_none()
-                )
-                if task is None:
-                    return None
             task.status = "running"
             task.started_at = task.started_at or datetime.now(timezone.utc)
             task.completed_at = None
             task.error_message = None
-            # Copy the fence before commit expires ORM state and another claim
-            # can run. A delayed coroutine must never adopt a later attempt.
-            claim = (task.id, task.generation, task.operation_id) if _paid(task) else (task.id, None, None)
+            # Copy the fence before commit expires ORM state.
+            claim = (task.id, task.generation, task.operation_id)
+            report_type, visits = task.report_type, task.requested_visits
             db.commit()
-            logger.info("Claimed report task %d (type=%s, visits=%d)", task.id, task.report_type, task.requested_visits)
-            return claim if with_fence else task.id
+            logger.info("Claimed report task %d (type=%s, visits=%d)", claim[0], report_type, visits)
+            return claim if with_fence else claim[0]
 
     def _get_resume_move_number(self, db, task_id: int) -> int:
         latest = (
@@ -262,17 +266,13 @@ class ReportAnalyzerJob(BaseJob):
     # ── Task processing ──
 
     async def _process_task(self, task_id: int, *, generation=None, operation_id=None):
-        with SessionLocal() as db:
-            task = db.query(ReportTaskDB).filter_by(id=task_id).one_or_none()
-            if task is not None and _paid(task):
-                paid = True
-            else:
-                paid = False
-        if paid:
+        if generation is None:
+            return
+        if operation_id is not None:
             return await self._process_paid_task(task_id, generation=generation, operation_id=operation_id)
         with SessionLocal() as db:
-            task = db.query(ReportTaskDB).filter(ReportTaskDB.id == task_id).first()
-            if not task:
+            task = _lock_legacy_task(db, task_id, status="running", generation=generation)
+            if task is None:
                 return
             game = db.query(UserGameDB).filter(UserGameDB.id == task.user_game_id).first()
             if not game or not game.sgf_content:
@@ -309,7 +309,6 @@ class ReportAnalyzerJob(BaseJob):
                 task.error_message = "已有棋谱报告使用旧版或未知模型，不能混合续跑；请联系管理员处理"
                 db.commit()
                 return
-            task.status = "running"
             # total_moves 由 web 在建任务时解析并写死（那是计价的操作数）。
             # 这里只在它缺失时兜底 —— 覆盖它会让「已付费的手数」与「实际分析的手数」
             # 脱钩，客户端就能靠少报手数白嫖算力。
@@ -318,7 +317,6 @@ class ReportAnalyzerJob(BaseJob):
             paid_moves = task.total_moves
             moves = moves[:paid_moves]
             task.analyzed_moves = min(task.analyzed_moves or 0, len(moves))
-            task.started_at = task.started_at or datetime.now(timezone.utc)
             task.completed_at = None
             task.error_message = None
             db.commit()
@@ -335,9 +333,10 @@ class ReportAnalyzerJob(BaseJob):
                 parsed=parsed,
                 move_number=move_number,
                 requested_visits=requested_visits,
+                generation=generation,
             )
             with SessionLocal() as db:
-                task = db.query(ReportTaskDB).filter(ReportTaskDB.id == task_id).first()
+                task = _lock_legacy_task(db, task_id, status="running", generation=generation)
                 if not task:
                     return
                 if result is None:
@@ -373,7 +372,7 @@ class ReportAnalyzerJob(BaseJob):
                 db.commit()
 
         with SessionLocal() as db:
-            task = db.query(ReportTaskDB).filter(ReportTaskDB.id == task_id).first()
+            task = _lock_legacy_task(db, task_id, status="running", generation=generation)
             if task:
                 task.status = "completed"
                 task.retry_count = 0

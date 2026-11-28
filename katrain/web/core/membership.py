@@ -2,13 +2,14 @@
 
 from datetime import timedelta, timezone
 
+from katrain.cron.report_queue import ACTIVE_REPORT as ACTIVE_REPORT
+
 from . import models_db as m
 from .billing_catalog import CATALOG_VERSION, PLANS, TERM_DAYS, wallet_display_points
 
 BILLING_TZ = timezone(timedelta(hours=8))
 WEEK_KIND = "membership_week"
 ACTIVE_OPERATION = ("reserved", "running")
-ACTIVE_REPORT = ("authorizing", "pending", "running")
 
 
 def utc(value):

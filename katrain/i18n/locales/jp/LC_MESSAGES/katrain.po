@@ -13728,7 +13728,13 @@ msgid "report:tier_normal"
 msgstr "通常レポート"
 
 msgid "report:tier_deep"
-msgstr "高度なレポート"
+msgstr "詳細レポート"
+
+msgid "report:card_analyzing"
+msgstr "解析中 {a}/{b}"
+
+msgid "report:game_busy"
+msgstr "この対局のレポートを処理中です。完了後にもう一度お試しください。"
 
 msgid "report:cross_platform"
 msgstr "別プラットフォーム · {platform}"

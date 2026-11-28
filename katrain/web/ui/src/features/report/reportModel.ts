@@ -59,14 +59,55 @@ export function presentReportTier(
   return { tier, task, status, analyzed, total, percent, viewable: status === 'completed' };
 }
 
+function newestTaskFirst(left: ReportTaskSummary, right: ReportTaskSummary): number {
+  // Optimistic IDs decrease, while server IDs increase.
+  if (left.id < 0 && right.id < 0) return left.id - right.id;
+  if (left.id < 0) return -1;
+  if (right.id < 0) return 1;
+  return right.id - left.id;
+}
+
+function activeTaskFirst(left: ReportTaskSummary, right: ReportTaskSummary): number {
+  const runningOrder = Number(right.status === 'running') - Number(left.status === 'running');
+  const leftStarted = Date.parse(left.started_at ?? '') || 0;
+  const rightStarted = Date.parse(right.started_at ?? '') || 0;
+  return runningOrder || rightStarted - leftStarted || newestTaskFirst(left, right);
+}
+
+export function presentActiveReport(
+  state: ReportGameStatus,
+  moveCount: number,
+): ReportTierPresentation | undefined {
+  const active = [state.activeNormal, state.activeDeep].filter(isActiveReportTask).sort(activeTaskFirst)[0];
+  return active ? presentReportTier(state, active.report_type, moveCount) : undefined;
+}
+
+type Translate = (key: string, fallback?: string) => string;
+
+export function reportCardProgressLabel(
+  report: ReportTierPresentation,
+  t: Translate,
+  surface: 'kiosk' | 'galaxy' = 'galaxy',
+): string {
+  const kiosk = surface === 'kiosk';
+  const tier = report.tier === 'deep'
+    ? t('report:tier_deep', kiosk ? '深度报告' : 'Advanced report')
+    : t('report:tier_normal', kiosk ? '普通报告' : 'Normal report');
+  const status = report.status === 'running'
+    ? t('report:card_analyzing', kiosk ? '正在分析{a}/{b}' : 'Analyzing {a}/{b}')
+      .replace('{a}', String(report.analyzed)).replace('{b}', String(report.total))
+    : t('report:queuing', 'Queued');
+  return `${tier} ${status}`;
+}
+
 export type ReportStatesByGame = Record<string, ReportGameStatus>;
 
 export interface OptimisticReportTask extends ReportTaskSummary {
   baseline_server_task_ids?: readonly number[];
 }
 
-export function isActiveReportTask(task: ReportTaskSummary): boolean {
-  return isActiveReportStatus(task.status);
+export function isActiveReportTask(task: ReportTaskSummary | undefined): task is ReportTaskSummary & { status: 'authorizing' | 'pending' | 'running' } {
+  return task !== undefined && isActiveReportStatus(task.status);
 }
 
 export function createOptimisticReportTask(
@@ -130,16 +171,7 @@ export function reconcileReportTasks(
 
 export function buildReportStatesByGame(tasks: ReportTaskSummary[]): ReportStatesByGame {
   const states: ReportStatesByGame = {};
-  const newestFirst = [...tasks].sort((left, right) => {
-    const leftIsOptimistic = left.id < 0;
-    const rightIsOptimistic = right.id < 0;
-
-    // Optimistic IDs are negative and decrease as tasks are inserted; server IDs increase.
-    if (leftIsOptimistic && rightIsOptimistic) return left.id - right.id;
-    if (leftIsOptimistic) return -1;
-    if (rightIsOptimistic) return 1;
-    return right.id - left.id;
-  });
+  const newestFirst = [...tasks].sort(newestTaskFirst);
 
   for (const task of newestFirst) {
     const state = states[task.user_game_id] ?? {};
@@ -152,8 +184,9 @@ export function buildReportStatesByGame(tasks: ReportTaskSummary[]): ReportState
       if (isDeep) state.failedDeep ??= task;
       else state.failedNormal ??= task;
     } else if (isActiveReportTask(task)) {
-      if (isDeep) state.activeDeep ??= task;
-      else state.activeNormal ??= task;
+      const key = isDeep ? 'activeDeep' : 'activeNormal';
+      const previous = state[key];
+      if (!previous || activeTaskFirst(task, previous) < 0) state[key] = task;
     }
 
     states[task.user_game_id] = state;

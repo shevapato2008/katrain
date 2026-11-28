@@ -143,7 +143,7 @@ export function useReportTasks(
 
         setServerTasks(nextTasks);
         setQueueSummary(nextSummary);
-        setFailure(null);
+        setFailure(current => current?.membershipCode === 'report_game_busy' ? current : null);
       } catch (refreshError) {
         if (
           lifecycleGeneration !== lifecycleGenerationRef.current
@@ -231,6 +231,11 @@ export function useReportTasks(
     };
   }, [enabled, hasActiveTasks, refresh, token, scope]);
 
+  const applyMutationFailure = useCallback(async (nextFailure: Failure, generation: number) => {
+    if (nextFailure.membershipCode === 'report_game_busy') await refreshAfterActiveSnapshot();
+    if (scopeRef.current === scope && lifecycleGenerationRef.current === generation) setFailure(nextFailure);
+  }, [refreshAfterActiveSnapshot, scope]);
+
   const executeCreate = useCallback(async ({
     userGameId,
     reportType = 'normal',
@@ -289,14 +294,14 @@ export function useReportTasks(
     } catch (createError) {
       if (lifecycleGeneration !== lifecycleGenerationRef.current) throw createError;
       setOptimisticTasks((current) => current.filter((task) => task.id !== optimisticId));
-      setFailure(failureOf(
+      await applyMutationFailure(failureOf(
         createError,
         translationRef.current('report:create_task_failed', 'Failed to create report task'),
         authorization ? 'report_failed' : undefined,
-      ));
+      ), lifecycleGeneration);
       throw createError;
     }
-  }, [enabled, serverTasks, token, scope]);
+  }, [applyMutationFailure, enabled, serverTasks, token, scope]);
 
   const executeRetry = useCallback(async (taskId: number, authorization?: { quote_token: string; idempotency_key: string }) => {
     if (!enabled || scopeRef.current !== scope) throw new Error('Report task token changed');
@@ -309,14 +314,14 @@ export function useReportTasks(
       return retried;
     } catch (retryError) {
       if (lifecycleGeneration !== lifecycleGenerationRef.current) throw retryError;
-      setFailure(failureOf(
+      await applyMutationFailure(failureOf(
         retryError,
         translationRef.current('report:retry_failed', 'Failed to retry report'),
         authorization ? 'report_failed' : undefined,
-      ));
+      ), lifecycleGeneration);
       throw retryError;
     }
-  }, [enabled, refreshAfterActiveSnapshot, token, scope]);
+  }, [applyMutationFailure, enabled, refreshAfterActiveSnapshot, token, scope]);
 
   const prepareQuote = useCallback(async (params: CreateReportParams, taskId?: number) => {
     if (!enabled || scopeRef.current !== scope) throw new Error('Report identity changed');
@@ -333,10 +338,10 @@ export function useReportTasks(
       updatePending({ quote, params, taskId, idempotencyKey: crypto.randomUUID(), scope });
       return null;
     } catch (error) {
-      if (scopeRef.current === scope && lifecycleGenerationRef.current === generation) setFailure(failureOf(error, '', 'quote_failed'));
+      await applyMutationFailure(failureOf(error, '', 'quote_failed'), generation);
       throw error;
     }
-  }, [enabled, executeCreate, executeRetry, scope, token, updatePending]);
+  }, [applyMutationFailure, enabled, executeCreate, executeRetry, scope, token, updatePending]);
 
   const createReport = useCallback((params: CreateReportParams) => {
     // Keep the historical immediate optimistic feedback only when the server explicitly says legacy.
@@ -370,8 +375,11 @@ export function useReportTasks(
         if (scopeRef.current === scope) { updatePending(null); notifyMembershipChanged(); }
         return result;
       } catch (error) {
-        if (scopeRef.current === scope && /quote/.test(String((error as { body?: unknown })?.body ?? error))) {
-          await prepareQuote(pending.params, pending.taskId);
+        if (scopeRef.current === scope) {
+          if (membershipErrorCode(error, 'report_failed') === 'report_game_busy') updatePending(null);
+          else if (/quote/.test(String((error as { body?: unknown })?.body ?? error))) {
+            await prepareQuote(pending.params, pending.taskId);
+          }
         }
         throw error;
       } finally {

@@ -1,9 +1,8 @@
-.personal-games-reviewed{--l1-rail-w:224px;--l1-side-w:752px;--l1-mini-board:200px;--l1-mini-frame-pad:0px}
-.personal-games-preview{position:relative;width:224px;min-width:224px;height:434px}
+.personal-games-preview{position:relative;width:296px;min-width:296px;height:434px}
 .personal-games-preview .kiosk-console{height:434px}
 .personal-games-preview .kiosk-console__title{align-items:center}
 .personal-games-preview .kiosk-console__title em{display:none}
-.personal-games-preview .kiosk-console__sync{height:auto;align-items:flex-start;flex-direction:column;gap:7px;margin-bottom:70px}
+.personal-games-preview .kiosk-console__sync{height:auto;align-items:flex-start;flex-direction:column;gap:4px;margin:0;line-height:20px}
 .personal-games-preview .kiosk-status{display:none}
 .personal-games-preview .kiosk-console__title b{font-size:22px;letter-spacing:0}
 .personal-games-preview .kiosk-console__sync{margin-top:0;min-width:0;gap:6px;font-size:18px}
@@ -28,20 +27,19 @@
 .personal-games-reviewed .kiosk-section--grow>.kiosk-seclabel h2{font-size:22px;letter-spacing:0}
 .personal-games-reviewed .kiosk-section--grow::after{display:none}
 .personal-games-reviewed .kiosk-rows{display:grid;gap:8px}
-.personal-game-row{display:grid;grid-template-columns:minmax(0,1fr);align-items:stretch;gap:0;height:74px;min-height:74px}
-.personal-game-row[data-has-running-report="true"]{grid-template-columns:minmax(0,1fr) 120px;gap:8px}
+.personal-game-row{height:78px;min-height:78px}
 .personal-game-card-frame{position:relative;min-width:0}
-.personal-game-card-frame[data-deletable="true"] .personal-game-card{padding-right:68px}
-.personal-game-card-frame>.personal-game-delete{position:absolute;right:10px;top:13px}
-.personal-games-reviewed .personal-game-card{display:block;position:relative;flex:1;min-width:0;width:100%;height:74px;min-height:74px;padding:6px 10px;border:1px solid #405b49;border-radius:11px;background:linear-gradient(#334c3c,#1c3125 70%,#17291f);box-shadow:inset 0 1px #657d69,0 3px 0 #0a1a11;text-align:left;color:var(--text);cursor:pointer}
+.personal-game-card-frame[data-deletable="true"] .personal-game-card{padding-right:62px}
+.personal-game-card-frame>.personal-game-delete{position:absolute;right:8px;top:15px;z-index:1}
+.personal-games-reviewed .personal-game-card{display:flex;flex-direction:column;justify-content:center;gap:5px;position:relative;overflow:hidden;min-width:0;width:100%;height:78px;min-height:78px;padding:6px 10px;border:1px solid #405b49;border-radius:11px;background:linear-gradient(#334c3c,#1c3125 70%,#17291f);box-shadow:inset 0 1px #657d69,0 3px 0 #0a1a11;text-align:left;color:var(--text);cursor:pointer}
 .personal-game-row[data-selected="true"] .personal-game-card{border-color:#69c78a;background:linear-gradient(#41664e,#254733 70%,#1a3425)}
 .personal-games-reviewed .personal-game-card:active{transform:translateY(2px);box-shadow:inset 0 2px 5px #0a1a11}
 .personal-game-card:focus-visible,.personal-game-delete:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.personal-game-head{display:flex;align-items:center;gap:6px;width:100%;min-width:0}
-.personal-game-head b{font-size:22px;font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
-.personal-game-head small{flex-shrink:0;font-size:18px;color:var(--dim);white-space:nowrap}
+.personal-game-head{position:relative;display:flex;align-items:center;gap:6px;width:100%;min-width:0}
+.personal-game-head b{font-size:20px;font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.personal-game-head small{flex-shrink:0;font-size:16px;color:#b5c3bd;white-space:nowrap}
 .personal-game-head .kiosk-icon{flex:none;width:22px;color:var(--accent)}
-.personal-game-state{flex:none;margin-left:auto;font-size:14px;color:#acc8b3;opacity:.85;white-space:nowrap}
+.personal-game-state{flex:0 0 auto;max-width:100%;min-width:0;margin-left:auto;font-size:16px;color:#c1dac7;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .personal-game-delete{flex:none;align-self:center;display:grid;place-items:center;width:48px;height:48px;padding:0;border:1px solid #99675d;border-radius:11px;background:linear-gradient(#392f2c,#251d1c);color:#e99486;box-shadow:inset 0 1px #8c6d67,0 3px 0 #170d0c;cursor:pointer}
 .personal-game-delete svg{width:26px;height:26px}
 .personal-game-delete:active{transform:translateY(2px);box-shadow:inset 0 2px 4px #130c0b}
@@ -65,5 +63,25 @@
 .personal-games-reviewed .kiosk-side__fixed{position:relative;padding-bottom:52px;box-sizing:border-box}
 .personal-games-reviewed .personal-games-pagination{position:absolute;right:0;bottom:0;height:44px}
 .personal-games-reviewed .kiosk-side__fixed>section:last-child{position:absolute;left:0;bottom:0}
-.personal-games-preview .kiosk-console__frame{margin-top:10px}
-.personal-games-preview .kiosk-console .kiosk-console__sync{margin-top:auto}
+.personal-games-preview .kiosk-console__frame{margin-top:0}
+
+.personal-games-reviewed .rvfind{margin-bottom:8px}
+.personal-games-reviewed .rvsearch{height:48px;min-height:48px;font-size:22px;line-height:1.25;color:var(--text)}
+.personal-games-reviewed .rvsearch::placeholder{color:#b5c3bd;opacity:1}
+.personal-games-reviewed .kiosk-section--grow.has-search::before{top:calc(var(--l1-sec-label-h) + var(--l1-sec-label-gap) + 56px)}
+.personal-games-reviewed .kiosk-section--grow .kiosk-seclabel .secval,
+.personal-games-reviewed .empty p{font-size:18px;color:#b5c3bd}
+.personal-games-reviewed .empty h4{font-size:22px}
+.personal-game-card .record-match--history{position:relative;margin:0;font-size:20px;gap:8px}
+.personal-game-card .record-match--history .record-match__result{padding:3px 8px}
+
+.personal-game-card .report-card-progress {
+  --report-card-sheen-duration: 2.8s;
+}
+.personal-game-row[data-selected="true"] .report-card-progress {
+  --report-card-fill: linear-gradient(#4b7a57, #315c41 75%, #2b5139);
+}
+.personal-game-row[data-has-running-report="true"] .personal-game-state {
+  color: #e9bf83;
+  font-variant-numeric: tabular-nums;
+}

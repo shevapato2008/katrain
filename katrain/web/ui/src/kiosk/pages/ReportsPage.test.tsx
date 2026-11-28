@@ -565,12 +565,13 @@ describe('屏 19 · 行的五种状态', () => {
     expect(mocks.navigate).toHaveBeenCalledWith('/kiosk/report/88');
   });
 
-  it('completed normal and active deep stay independent and active same-tier menu cannot view an old completion', async () => {
+  it('shows one historical running task and keeps an active tier from viewing its old completion', async () => {
     withState({ completedNormal: task(), activeNormal: task({ id: 50, status: 'running' }),
       activeDeep: task({ id: 51, report_type: 'deep', status: 'running', analyzed_moves: 94 }) });
     renderPage();
     await waitFor(() => expect(rows()[0]).toHaveAttribute('data-state', 'running'));
-    expect(within(rows()[0]).getAllByRole('progressbar').map(bar => bar.getAttribute('aria-valuenow'))).toEqual(['100', '50']);
+    expect(rows()[0].querySelectorAll('.report-card-progress')).toHaveLength(1);
+    expect(within(rows()[0]).getByText('深度报告 正在分析94/187')).toBeVisible();
     // List/task rows render before the effect selects the initial game for preview actions.
     await waitFor(() => {
       expect(rows()[0]).toHaveAttribute('data-selected', 'true');
@@ -582,13 +583,41 @@ describe('屏 19 · 行的五种状态', () => {
     expect(mocks.createReport).not.toHaveBeenCalled();
   });
 
+  it('allows viewing a completed other tier while blocking new reports and retries', async () => {
+    withState({ completedNormal: task(), activeDeep: task({ id: 42, report_type: 'deep', status: 'authorizing' }) });
+    renderPage();
+    fireEvent.click(await waitFor(() => {
+      const menu = screen.getByRole('button', { name: '分析报告' });
+      expect(menu).toBeEnabled();
+      return menu;
+    }));
+    expect(screen.getByRole('button', { name: /分析中深度报告/ })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: /查看普通报告/ }));
+    expect(mocks.navigate).toHaveBeenCalledWith('/kiosk/report/41');
+  });
+
+  it.each(['missing', 'failed'] as const)('blocks the %s other tier while a report is running', async status => {
+    withState({
+      activeDeep: task({ id: 42, report_type: 'deep', status: 'running', analyzed_moves: 72, total_moves: 241 }),
+      ...(status === 'failed' ? { failedNormal: task({ status: 'failed' }) } : {}),
+    });
+    renderPage();
+    fireEvent.click(await waitFor(() => {
+      const menu = screen.getByRole('button', { name: '分析报告' });
+      expect(menu).toBeEnabled();
+      return menu;
+    }));
+    expect(screen.getByRole('button', { name: /(?:重试|生成)普通报告/ })).toBeDisabled();
+    expect(within(rows()[0]).getByText('深度报告 正在分析72/241')).toBeVisible();
+  });
+
   it('正在分析:写到第几手了,没有按钮 —— 算完自己会变', async () => {
     withState({ activeNormal: task({ status: 'running', analyzed_moves: 31 }) });
     renderPage();
     await waitFor(() => expect(rows()[0]).toHaveAttribute('data-state', 'running'));
-    expect(within(rows()[0]).getByText('正在分析 31/187')).toBeInTheDocument();
+    expect(within(rows()[0]).getByText('普通报告 正在分析31/187')).toBeInTheDocument();
     expect(rows()[0]).toHaveAttribute('data-has-running-report', 'true');
-    expect(within(rows()[0]).getAllByRole('progressbar')).toHaveLength(1);
+    expect(rows()[0].querySelectorAll('.report-card-progress')).toHaveLength(1);
     expect(within(rows()[0]).queryByRole('button', { name: '查看报告' })).toBeNull();
     expect(within(rows()[0]).queryByRole('button', { name: '继续分析' })).toBeNull();
   });
@@ -603,7 +632,7 @@ describe('屏 19 · 行的五种状态', () => {
     renderPage();
     await waitFor(() => expect(rows()).toHaveLength(2));
     expect(rows()[0]).toHaveAttribute('data-has-running-report', 'false');
-    expect(within(rows()[0]).queryByRole('progressbar')).toBeNull();
+    expect(rows()[0].querySelector('.report-card-progress')).toBeNull();
   });
 
   it('排队任务在卡内明确写排队中，不冒充正在分析', async () => {
@@ -614,21 +643,21 @@ describe('屏 19 · 行的五种状态', () => {
     expect(within(rows()[0]).queryByText(/正在分析/)).toBeNull();
   });
 
-  it('一个档位运行、另一个排队时仍保留排队反馈', async () => {
+  it('一个档位运行、另一个排队时只展示正在分析的一档', async () => {
     withState({ activeNormal: task({ status: 'running', analyzed_moves: 31 }),
       activeDeep: task({ id: 42, report_type: 'deep', status: 'pending', analyzed_moves: 0 }) });
     renderPage();
     await waitFor(() => expect(rows()).toHaveLength(2));
-    expect(within(rows()[0]).getByText(/正在分析 31\/187 · 排队中/)).toBeVisible();
-    expect(within(rows()[0]).getAllByRole('progressbar')).toHaveLength(1);
+    expect(within(rows()[0]).getByText('普通报告 正在分析31/187')).toBeVisible();
+    expect(within(rows()[0]).queryByText(/排队中/)).toBeNull();
+    expect(rows()[0].querySelectorAll('.report-card-progress')).toHaveLength(1);
   });
 
-  it('手数在棋手之间的结果区域，表头不再重复', async () => {
+  it('手数显示在卡片表头，棋手之间只保留对局结果', async () => {
     renderPage();
     await waitFor(() => expect(rows()).toHaveLength(2));
-    const center = rows()[0].querySelector('.record-match__result')!;
-    expect(center).toHaveTextContent('187 手');
-    expect(rows()[0].querySelector('.personal-game-head')).not.toHaveTextContent('187 手');
+    expect(rows()[0].querySelector('.personal-game-head')).toHaveTextContent('187 手');
+    expect(rows()[0].querySelector('.record-match__result')).not.toHaveTextContent('187 手');
   });
 
   it('选中未分析行后从左侧菜单开始标准分析', async () => {

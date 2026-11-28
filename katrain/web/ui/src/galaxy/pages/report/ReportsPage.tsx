@@ -38,6 +38,7 @@ import {
 } from '../../../api/userGamesApi';
 import { useReportTasks } from '../../../features/report/useReportTasks';
 import {
+  presentActiveReport,
   presentReportTier,
   toLibraryUserGameParams,
   toLocalUserGameParams,
@@ -357,6 +358,7 @@ export default function ReportsPage() {
   /* 状态位：选中那一局的报告状态。spec §2.4「状态放最右」，只留**一个**状态件不堆
      —— 队列汇总（几个生成中/排队中/失败）仍在右栏中段顶部，那是整页的状态，不是这一局的。 */
   const selectedReportState = selectedGameId ? reportStatesByGame[selectedGameId] : undefined;
+  const selectedActiveReport = presentActiveReport(selectedReportState ?? {}, selectedSummary?.move_count ?? 0);
   useEffect(() => { setReportMenuAnchor(null); }, [selectedGameId, identityKey]);
 
   const plateStatus = (() => {
@@ -364,7 +366,7 @@ export default function ReportsPage() {
     if (!state) return undefined;
     /* 优先级与卡片上一致（`ReportGameCard.tsx:83`）：进行中 > 失败 > 已完成 ——
        一局同时有「深度已完成」和「普通生成中」时，说「生成中」才是当下在发生的事。 */
-    if (state.activeNormal || state.activeDeep) {
+    if (selectedActiveReport) {
       return <Chip size="small" color="warning" variant="outlined" label={t('report:summary_running', 'running')} />;
     }
     if (state.failedNormal || state.failedDeep) {
@@ -609,8 +611,9 @@ export default function ReportsPage() {
             : value.viewable ? t('review:tier_view', 'View')
               : value.status === 'failed' ? t('kifu:retry', 'Retry') : t('review:tier_generate', 'Generate');
           const label = tier === 'normal' ? t('report:tier_normal', 'Normal report') : t('report:tier_deep', 'Advanced report');
-          return <MenuItem key={tier} disabled={active || !selectedSummary} sx={{ minHeight: '48px', '@media (min-width:600px)': { minHeight: '48px' } }} onClick={() => {
-            if (active || !selectedSummary) return;
+          const disabled = !selectedSummary || (!value.viewable && Boolean(selectedActiveReport));
+          return <MenuItem key={tier} disabled={disabled} sx={{ minHeight: '48px', '@media (min-width:600px)': { minHeight: '48px' } }} onClick={() => {
+            if (disabled || !selectedSummary) return;
             setReportMenuAnchor(null);
             if (value.viewable) navigate(`/report/${value.task!.id}`);
             else if (value.status === 'failed') void handleRetry(value.task!.id);

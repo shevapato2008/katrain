@@ -6,6 +6,7 @@ import { backToState } from '../hooks/useBackTo';
 import { useTranslation } from '../../hooks/useTranslation';
 import { ApiError } from '../../api';
 import { GoBoardSvg } from '../shell/GoBoardSvg';
+import { GoHomeBoardPreview } from '../shell/GoHomeBoardPreview';
 import { buildReplayPosition } from '../../utils/goReplay';
 import { sgfToMoves } from '../../utils/sgfSerializer';
 import { KifuAPI } from '../../api/kifuApi';
@@ -169,9 +170,9 @@ const KifuPage = () => {
     <div className="kiosk-layout-l1 archive-reviewed">
       <aside className="archive-preview">
         <h2>{t('kifu:selected_game', '选中这一局')}</h2>
-        <div className="archive-preview__board"><GoBoardSvg size={preview?.size ?? 19}
+        <GoHomeBoardPreview className="archive-preview__board"><GoBoardSvg size={preview?.size ?? 19}
           black={preview?.board.black ?? []} white={preview?.board.white ?? []}
-          last={preview?.board.last} muted={!preview} label={t('kifu:final_board', '选中棋谱的终局盘')} /></div>
+          last={preview?.board.last} muted={!preview} label={t('kifu:final_board', '选中棋谱的终局盘')} /></GoHomeBoardPreview>
         <p role="status">{(previewError ? renderUiMessage(previewError, t) : null) ?? (selectedId == null ? t('kifu:select_game', '请选择棋谱') : !preview ? t('kifu:preview_loading', '正在加载棋谱') : t('kifu:final_position', '终局棋谱'))}</p>
         <div className="archive-preview__actions">
           <button type="button" className="kiosk-btn" disabled={!preview || preview.id !== selectedId} onClick={() => navigate(`/kiosk/kifu/${selectedId}/replay`)}>{t('kifu:open_replay', '查看棋谱')}</button>
@@ -261,9 +262,9 @@ const KifuPage = () => {
                             {done ? t('kifu:placed_all', '摆完')
                               : interpolate(t("{value1} {value2} {value3}", "{value1} {value2} {value3}"), { value1: t('kifu:placed_at', '摆到第'), value2: e.progress?.k ?? 0, value3: t('kifu:moves_unit', '手') })}
                             {' · '}{whenLabel(e.savedAt, t)}
-                            {e.record?.sync_state === 'pending' && <> · {t('kifu:history_pending', '已保存到本机，等待同步')}</>}
-                            {e.record?.sync_state === 'conflict' && <> · {t('kifu:history_conflict', '进度冲突，请选择保留哪份')}</>}
-                            {e.record?.sync_state === 'refused' && <> · {t('kifu:history_refused', '本机已保存，同步被拒绝')}</>}
+                            {e.record?.sync_state === 'pending' && <span className="kifu-library__sync-note">{t('kifu:history_pending', '已保存到本机，等待同步')}</span>}
+                            {e.record?.sync_state === 'conflict' && <span className="kifu-library__sync-note">{t('kifu:history_conflict', '进度冲突，请选择保留哪份')}</span>}
+                            {e.record?.sync_state === 'refused' && <span className="kifu-library__sync-note">{t('kifu:history_refused', '本机已保存，同步被拒绝')}</span>}
                           </em>
                         </span>
                         <span className="kiosk-row__end">

@@ -1,0 +1,24 @@
+.report-card-progress {
+  position: absolute;
+  inset: 0 auto 0 0;
+  overflow: hidden;
+  pointer-events: none;
+  background: var(--report-card-fill, linear-gradient(#416d4c, #2a553a 75%, #254b33));
+}
+
+.report-card-progress::after {
+  position: absolute;
+  inset: 0;
+  content: "";
+  background: linear-gradient(105deg, transparent 25%, #c6f8d626 50%, transparent 75%);
+  animation: report-card-sheen var(--report-card-sheen-duration, 3.4s) linear infinite;
+}
+
+@keyframes report-card-sheen {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .report-card-progress::after { display: none; }
+}

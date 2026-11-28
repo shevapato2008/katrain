@@ -2,9 +2,10 @@ import { displayGamePlayerName } from '../../features/auth/accountDisplay';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 
-import { ReportsAPI, type ReportTaskSummary } from '../../api/reportApi';
+import { isActiveReportStatus, ReportsAPI, type ReportTaskSummary } from '../../api/reportApi';
 import LiveBoard, { type AiMoveMarker } from '../../components/live/LiveBoard';
 import { useAuth } from '../../context/AuthContext';
+import { membershipErrorCode, membershipErrorText } from '../../features/membership/presentation';
 import { winrateSeries } from '../../features/report/reportStats';
 import { useReportDetail } from '../../features/report/useReportDetail';
 import { useReplayStoneSound } from '../../hooks/useReplayStoneSound';
@@ -76,7 +77,7 @@ const coordAt = (x: number, y: number): string => `${GO_COLS[x] ?? '?'}${y + 1}`
 type Translate = (key: string, fallback?: string) => string;
 
 function taskStatusLabel(status: string | undefined, t: Translate): string {
-  if (status === 'pending') return t('report:queuing', '排队中');
+  if (status === 'authorizing' || status === 'pending') return t('report:queuing', '排队中');
   if (status === 'running') return t('report:generating', '生成中');
   if (status === 'completed') return t('report:completed', '已完成');
   if (status === 'failed') return t('report:failed', '失败');
@@ -98,7 +99,7 @@ function taskStatusLabel(status: string | undefined, t: Translate): string {
  */
 function headMetaLine(task: ReportTaskSummary | null, fallbackTotalMoves: number, t: Translate): string {
   if (!task) return t('review:no_task', '这一局还没有报告任务');
-  if (task.status === 'pending' || task.status === 'running') {
+  if (isActiveReportStatus(task.status)) {
     return interpolate(t('review:analyzed_progress', '已分析 {a} / {b} 手'), {
       a: task.analyzed_moves, b: task.total_moves || fallbackTotalMoves,
     });
@@ -286,13 +287,16 @@ export default function ReportDetailPage() {
       if (identityRef.current === requestIdentity) setRetryFailure(null);
     } catch (failure) {
       console.warn('[report-detail] recompute', failure);
+      const busy = membershipErrorCode(failure, 'report_failed') === 'report_game_busy';
+      if (busy && identityRef.current === requestIdentity) await refresh();
       if (identityRef.current === requestIdentity) {
         // 不印原文:盒上断网时 failure.message 是 `Request failed 503: {…}`。
         // 「没发出去」这四个字只对连不上网成立 —— 402/400 是服务端收到了、判断之后拒收的,
         // 说「没发出去」是在替一个已经处理过的请求撒谎。
         setRetryFailure({
           identity: requestIdentity,
-          message: failureLine(t('review:recompute_failed', '重算没成'), requestFailureKind(failure), t),
+          message: busy ? membershipErrorText('report_game_busy', t)
+            : failureLine(t('review:recompute_failed', '重算没成'), requestFailureKind(failure), t),
         });
       }
     } finally {

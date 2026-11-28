@@ -1,11 +1,11 @@
 import type { TopMove } from '../types/live';
 
 export type ReportType = 'normal' | 'deep';
-export type KnownReportStatus = 'pending' | 'running' | 'completed' | 'failed';
+export type KnownReportStatus = 'authorizing' | 'pending' | 'running' | 'completed' | 'failed';
 export type ReportStatus = KnownReportStatus | (string & Record<never, never>);
 
-export const isActiveReportStatus = (status: string): status is 'pending' | 'running' =>
-  status === 'pending' || status === 'running';
+export const isActiveReportStatus = (status: string): status is 'authorizing' | 'pending' | 'running' =>
+  status === 'authorizing' || status === 'pending' || status === 'running';
 
 export const isTerminalReportStatus = (status: string): status is 'completed' | 'failed' =>
   status === 'completed' || status === 'failed';

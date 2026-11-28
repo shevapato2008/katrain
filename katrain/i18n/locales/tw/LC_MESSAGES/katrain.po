@@ -13692,7 +13692,13 @@ msgid "report:tier_normal"
 msgstr "普通報告"
 
 msgid "report:tier_deep"
-msgstr "進階報告"
+msgstr "深度報告"
+
+msgid "report:card_analyzing"
+msgstr "正在分析{a}/{b}"
+
+msgid "report:game_busy"
+msgstr "這局已有報告在處理，請等它完成後再試"
 
 msgid "report:cross_platform"
 msgstr "跨平台 · {platform}"

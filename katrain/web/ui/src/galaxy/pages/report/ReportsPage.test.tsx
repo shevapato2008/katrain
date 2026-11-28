@@ -380,15 +380,15 @@ describe('ReportsPage', () => {
         <ReportsPage />
       </GameNavigationProvider></MemoryRouter>,
     );
-    await waitFor(() => expect(document.querySelector('[data-tier=normal]')).toHaveAttribute('aria-valuenow', '0'));
+    await waitFor(() => expect(document.querySelector('.report-card-progress')).toHaveStyle({ width: '0%' }));
 
     setReportTasks([{ ...runningTask, analyzed_moves: 1 }]);
     rerender(<MemoryRouter><GameNavigationProvider><ReportsPage /></GameNavigationProvider></MemoryRouter>);
-    expect(document.querySelector('[data-tier=normal]')).toHaveAttribute('aria-valuenow', '50');
+    expect(document.querySelector('.report-card-progress')).toHaveStyle({ width: '50%' });
 
     setReportTasks([{ ...runningTask, analyzed_moves: 2 }]);
     rerender(<MemoryRouter><GameNavigationProvider><ReportsPage /></GameNavigationProvider></MemoryRouter>);
-    expect(document.querySelector('[data-tier=normal]')).toHaveAttribute('aria-valuenow', '100');
+    expect(document.querySelector('.report-card-progress')).toHaveStyle({ width: '100%' });
   });
 
   it('does not show a completed badge when the same report type is still running', async () => {
@@ -420,11 +420,12 @@ describe('ReportsPage', () => {
     );
 
     await waitFor(() => {
-      expect(document.querySelector('[data-tier=normal]')).toHaveAttribute('data-status', 'running');
+      expect(screen.getByText('Normal report Analyzing 1/2')).toBeVisible();
     });
 
     fireEvent.click(screen.getByRole('button', { name: 'Analysis report' }));
     expect(screen.getByRole('menuitem', { name: 'Generating Normal report' })).toHaveAttribute('aria-disabled', 'true');
+    expect(screen.getByRole('menuitem', { name: 'Generate Advanced report' })).toHaveAttribute('aria-disabled', 'true');
     expect(screen.queryByRole('menuitem', { name: 'View Normal report' })).not.toBeInTheDocument();
   });
 
@@ -468,7 +469,7 @@ describe('ReportsPage', () => {
     });
 
     expect(screen.queryByText('Deep Generating')).not.toBeInTheDocument();
-    expect(screen.queryByRole('progressbar')).toBeNull();
+    expect(document.querySelector('.report-card-progress')).toBeNull();
   });
 
   it('deletes a game after confirmation and refreshes the list', async () => {
@@ -612,8 +613,8 @@ describe('ReportsPage', () => {
     expect(screen.getByText('1 failed')).toBeInTheDocument();
 
     // Game 1: running progress
-    expect(screen.getByRole('progressbar', { name: 'Normal report · Generating' })).toBeInTheDocument();
-    expect(screen.getByRole('progressbar', { name: 'Normal report · Generating' })).toHaveAttribute('aria-valuetext', 'Generating · 5/10');
+    expect(screen.getByText('Normal report Analyzing 5/10')).toBeVisible();
+    expect(document.querySelector('.report-card-progress')).toHaveStyle({ width: '50%' });
 
     // Game 2: pending
     expect(screen.getByText('Advanced report Queued')).toBeInTheDocument();
@@ -697,14 +698,14 @@ describe('ReportsPage', () => {
     }]);
     rerender(<MemoryRouter><GameNavigationProvider><ReportsPage /></GameNavigationProvider></MemoryRouter>);
     expect(screen.getByText('Normal report Queued')).toBeInTheDocument();
-    expect(screen.queryByRole('progressbar')).toBeNull();
+    expect(document.querySelector('.report-card-progress')).toBeNull();
 
     setReportTasks([{
       id: 41, user_game_id: 'game-1', status: 'running', report_type: 'normal',
       total_moves: 2, analyzed_moves: 1, requested_visits: 500,
     }]);
     rerender(<MemoryRouter><GameNavigationProvider><ReportsPage /></GameNavigationProvider></MemoryRouter>);
-    expect(document.querySelector('[data-tier=normal]')).toHaveAttribute('data-status', 'running');
+    expect(screen.getByText('Normal report Analyzing 1/2')).toBeVisible();
   });
 
   it('surfaces a delete rejection and keeps the game visible', async () => {

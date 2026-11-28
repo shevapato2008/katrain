@@ -1,7 +1,7 @@
 import { displayGamePlayerName } from '../../features/auth/accountDisplay';
 import { uiMessage, renderUiMessage, type UiMessage } from '../utils/uiMessage';
 import { ConsumptionQuoteDialog } from '../../features/membership/ConsumptionQuoteDialog';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 
 import CompactPagination from '../../components/CompactPagination';
@@ -13,8 +13,8 @@ import {
   UserGamesAPI, type DataAuthority, type UserGameDetail, type UserGameSummary,
 } from '../../api/userGamesApi';
 import { useAuth } from '../../context/AuthContext';
-import { presentReportTier, toLibraryUserGameParams, type ReportGameStatus } from '../../features/report/reportModel';
-import { ReportProgressColumn } from '../../features/report/ReportProgressColumn';
+import { presentActiveReport, presentReportTier, reportCardProgressLabel, toLibraryUserGameParams, type ReportGameStatus } from '../../features/report/reportModel';
+import { ReportCardProgress } from '../../features/report/ReportCardProgress';
 import { summarizeReportMoves } from '../../features/report/reportStats';
 import { useReportTasks } from '../../features/report/useReportTasks';
 import { reportAccessIssueFor, type ReportAccessIssue } from '../../features/report/reportAccessIssue';
@@ -31,6 +31,7 @@ import {
   failureLine, failureReason, historyCardTitle, historyResult, isPlaySource, outcomeLine, rowState, rowTitle, yourColor, type RowState,
 } from '../components/report/reviewPresentation';
 import { GoBoardSvg } from '../shell/GoBoardSvg';
+import { GoHomeBoardPreview } from '../shell/GoHomeBoardPreview';
 import { Icon } from '../shell/icons';
 import { KioskConsoleRail } from '../shell/KioskConsoleRail';
 import { KioskScrollZone } from '../shell/KioskScrollZone';
@@ -41,7 +42,7 @@ import { whenLabel } from '../utils/whenLabel';
 import { getListRank, listResult } from '../utils/listRecordPresentation';
 
 /**
- * 屏 19 · 复盘 `/kiosk/report` —— approved report layout: 224 + 16 + 752,**形态 2**:
+ * 屏 19 · 复盘 `/kiosk/report` —— report layout: 296 + 16 + 680,**形态 2**:
  * 头尾固定,只有中间那条会长的「历史对局」自己滚。
  *
  * 这一屏是本轮改动最大的一屏:现状是**左盘 54% + 右列表 46%**,和稿子左右对调。
@@ -404,6 +405,8 @@ export default function ReportsPage() {
    * 没写结果不算没下完,没有「回去接着下」这回事,照样能分析(P14)。这里不另写一份判定。
    */
   const canAnalyzeSelected = Boolean(selectedSummary) && selectedState?.kind !== 'unfinished';
+  const selectedReportState = selectedGameId ? reportStatesByGame[selectedGameId] ?? {} : {};
+  const selectedActiveReport = presentActiveReport(selectedReportState, selectedSummary?.move_count ?? 0);
   /**
    * ⚠️ **「本机 N 局」以前是句假话。** 盒子在线时 `user_games_list` 走的是云端
    * (`RepositoryDispatcher.user_games_list`),这个 `total` 是**跨设备**的总数,
@@ -427,15 +430,18 @@ export default function ReportsPage() {
         <KioskConsoleRail
           title={t('review:rail_title', '选中这一局')}
           sub="Selected"
+          homeBoardFrame
           board={(
-            <GoBoardSvg
-              size={selectedGame?.board_size || 19}
-              black={selectedBoard?.black ?? []}
-              white={selectedBoard?.white ?? []}
-              last={selectedBoard?.last}
-              muted={selectedBoard == null}
-              label={t('review:rail_board', '选中那一局的终局盘')}
-            />
+            <GoHomeBoardPreview>
+              <GoBoardSvg
+                size={selectedGame?.board_size || 19}
+                black={selectedBoard?.black ?? []}
+                white={selectedBoard?.white ?? []}
+                last={selectedBoard?.last}
+                muted={selectedBoard == null}
+                label={t('review:rail_board', '选中那一局的终局盘')}
+              />
+            </GoHomeBoardPreview>
           )}
           syncLeft={detailError ? displayFailure(detailError) : railSync.left}
           syncRight={railSync.right}
@@ -448,12 +454,12 @@ export default function ReportsPage() {
             onClick={() => setReportMenuOpen(value => !value)}>{t('review:analysis_report', '分析报告')} <Icon name="caret-down" /></button>
           {reportMenuOpen && <div className="personal-games-tier-menu" role="group" aria-label={t("report:tier_menu", "Report tier")}>
             {(['normal', 'deep'] as const).map(tier => {
-              const status = selectedGameId ? reportStatesByGame[selectedGameId] ?? {} : {};
-              const value = presentReportTier(status, tier, selectedSummary?.move_count ?? 0);
+              const value = presentReportTier(selectedReportState, tier, selectedSummary?.move_count ?? 0);
               const active = value.status === 'pending' || value.status === 'running';
-              return <button key={tier} type="button" className="kiosk-btn" disabled={active || !canAnalyzeSelected}
+              const disabled = !value.viewable && (!canAnalyzeSelected || Boolean(selectedActiveReport));
+              return <button key={tier} type="button" className="kiosk-btn" disabled={disabled}
                 onClick={() => {
-                  if (active) return;
+                  if (disabled) return;
                   if (value.viewable) navigate(`/kiosk/report/${value.task!.id}`);
                   else if (value.status === 'failed') handleReportRequest(retryReport(value.task!.id));
                   else if (selectedSummary) handleReportRequest(createForGame(selectedSummary, tier));
@@ -650,9 +656,13 @@ function ReviewRow({ game, state, reportState, selected, username, t, lang, onSe
   reportState: ReportGameStatus;
 }) {
   const mine = yourColor(game, username);
-  const tiers = (['deep', 'normal'] as const).map(tier => presentReportTier(reportState, tier, game.move_count));
-  const running = tiers.find(tier => tier.status === 'running');
-  const queued = tiers.some(tier => tier.status === 'pending');
+  const statusId = useId();
+  const activeReport = presentActiveReport(reportState, game.move_count);
+  const running = activeReport?.status === 'running';
+  const moveCountLabel = `${game.move_count} ${t('report:moves_unit', '手')}`;
+  const activeLabel = activeReport
+    ? running ? reportCardProgressLabel(activeReport, t, 'kiosk') : t('report:queuing', '排队中')
+    : null;
   const ts = savedAt(game);
   const rawResult = game.result?.trim();
   const result = (lang !== 'cn' && lang !== 'tw') || !rawResult || /^void$/i.test(rawResult)
@@ -669,27 +679,27 @@ function ReviewRow({ game, state, reportState, selected, username, t, lang, onSe
   return (
     <div className="personal-game-row" data-testid="review-row" data-selected={selected ? 'true' : 'false'} data-state={state.kind} data-has-running-report={running ? 'true' : 'false'}>
       <div className="personal-game-card-frame" data-deletable={game.source !== 'kifu_library' ? 'true' : 'false'}>
-        <button type="button" className="kiosk-row rvpick personal-game-card" onClick={onSelect} aria-pressed={selected} aria-label={rowTitle(game, mine, t)} title={sub}>
+        <button type="button" className="kiosk-row rvpick personal-game-card" onClick={onSelect} aria-pressed={selected} aria-label={rowTitle(game, mine, t)} aria-describedby={statusId} title={sub}>
+          {activeReport && <ReportCardProgress report={activeReport} />}
           <span className="personal-game-description">{sub}</span>
           <span className="personal-game-head">
             <Icon name="books" /><b title={historyCardTitle(game, mine, t)}>{historyCardTitle(game, mine, t)}</b>
-            <span className="personal-game-state">{state.kind === 'analyzed' ? t('review:tag_analyzed', '已分析')
-              : running ? interpolate(t('review:tag_running', '正在分析 {a}/{b}'), { a: running.analyzed, b: running.total })
-              : queued ? t('report:queuing', '排队中')
-              : state.kind === 'partial' ? interpolate(t('review:tag_partial', '只算到 {a}/{b}'), { a: state.analyzed, b: state.total })
-              : state.kind === 'failed' ? t('review:tag_failed', '分析失败')
-              : state.kind === 'unfinished' ? t('review:tag_unfinished', '未终局') : t('review:tag_unanalyzed', '未分析')}{running && queued && <> · {t('report:queuing', '排队中')}</>}</span>
+            <span id={statusId} className="personal-game-state">{activeLabel
+              ?? (state.kind === 'analyzed' ? t('review:tag_analyzed', '已分析')
+                : state.kind === 'partial' ? interpolate(t('review:tag_partial', '只算到 {a}/{b}'), { a: state.analyzed, b: state.total })
+                : state.kind === 'failed' ? t('review:tag_failed', '分析失败')
+                : state.kind === 'unfinished' ? t('review:tag_unfinished', '未终局') : t('review:tag_unanalyzed', '未分析'))}</span>
+            {!running && <small>{moveCountLabel}</small>}
             <small>{game.game_date || (ts == null ? '—' : whenLabel(ts, t))}</small>
           </span>
           <RecordMatchLine variant="history"
             black={{ name: displayGamePlayerName(game, 'B', t('game:black_side', '黑方')), rank: getListRank(null, game.black_rank, t, lang) }}
             white={{ name: displayGamePlayerName(game, 'W', t('game:white_side', '白方')), rank: getListRank(null, game.white_rank, t, lang) }}
-            result={result} detail={`${game.move_count} ${t('report:moves_unit', '手')}`} />
+            result={result} />
         </button>
         {game.source !== 'kifu_library' && <button type="button" className="personal-game-delete"
           aria-label={t('review:delete_game', '删除对局')} onClick={onDelete}><DeleteOutlineIcon aria-hidden="true" /></button>}
       </div>
-      <ReportProgressColumn state={reportState} moveCount={game.move_count} surface="kiosk" t={t} />
     </div>
   );
 }

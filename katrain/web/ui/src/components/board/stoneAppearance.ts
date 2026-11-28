@@ -826,6 +826,8 @@ export interface BoardStylePalette {
   readonly starColor: string;
   readonly coordColor: string;
   readonly borderColor: string;
+  readonly previewFrameLight: string;
+  readonly previewFrameDark: string;
   readonly textureUrl: string;
 }
 
@@ -841,6 +843,8 @@ export const BOARD_STYLE_PALETTES: Readonly<Record<BoardStyleId, BoardStylePalet
     starColor: '#1a120b',
     coordColor: '#261a0f',
     borderColor: '#8c6228',
+    previewFrameLight: '#805d37',
+    previewFrameDark: '#533a23',
     textureUrl: '/assets/textures/kaya-veneer-2k.jpg',
   },
   'shin-kaya': {
@@ -852,6 +856,8 @@ export const BOARD_STYLE_PALETTES: Readonly<Record<BoardStyleId, BoardStylePalet
     starColor: '#1a120b',
     coordColor: '#261a0f',
     borderColor: '#a88952',
+    previewFrameLight: '#846e4c',
+    previewFrameDark: '#614c31',
     textureUrl: '/assets/textures/shinkaya-veneer-2k.jpg',
   },
   bamboo: {
@@ -863,6 +869,8 @@ export const BOARD_STYLE_PALETTES: Readonly<Record<BoardStyleId, BoardStylePalet
     starColor: '#1a120b',
     coordColor: '#261a0f',
     borderColor: '#7a4b19',
+    previewFrameLight: '#6d4728',
+    previewFrameDark: '#442b19',
     textureUrl: '/assets/textures/bamboo-veneer-2k.jpg',
   },
   walnut: {
@@ -874,6 +882,8 @@ export const BOARD_STYLE_PALETTES: Readonly<Record<BoardStyleId, BoardStylePalet
     starColor: '#e6c896',
     coordColor: '#eedcb0',
     borderColor: '#4a3221',
+    previewFrameLight: '#54392d',
+    previewFrameDark: '#382720',
     textureUrl: '/assets/textures/walnut-veneer-2k.jpg',
   },
 };

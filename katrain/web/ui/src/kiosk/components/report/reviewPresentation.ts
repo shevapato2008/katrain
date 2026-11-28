@@ -1,5 +1,5 @@
 import { displayGamePlayerName } from '../../../features/auth/accountDisplay';
-import { presentReportTier, type ReportGameStatus } from '../../../features/report/reportModel';
+import { presentActiveReport, presentReportTier, type ReportGameStatus } from '../../../features/report/reportModel';
 import { reportPlatformLabel } from '../../../features/report/reportOrigin';
 import type { UserGameSummary } from '../../../api/userGamesApi';
 import { isRankedGameType } from '../../../features/aiLadder/gameType';
@@ -205,7 +205,7 @@ export function rowState(game: UserGameSummary, state: ReportGameStatus): RowSta
   const normal = presentReportTier(state, 'normal', game.move_count);
   const deep = presentReportTier(state, 'deep', game.move_count);
   const tiers = [deep, normal];
-  const active = tiers.find(tier => tier.status === 'running' || tier.status === 'pending');
+  const active = presentActiveReport(state, game.move_count);
   if (active) {
     return { kind: 'running', taskId: active.task!.id, analyzed: active.analyzed, total: active.total };
   }

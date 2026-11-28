@@ -17,13 +17,14 @@ import { Icon } from './icons';
  * 这串**曾经算错过 2px**(横向算了描边、纵向漏了),而标题行和状态格当时都没写 `flex:none`,
  * 被 flex 各压了 1px —— 肉眼看不出来。现在每块都 `flex:none`,再算错会顶破外框、当场看得见。
  */
-export function KioskConsoleRail({ title, sub, board, syncLeft, syncRight, statuses, help, helpLabel = '实体棋盘说明', closeLabel = '知道了' }: {
+export function KioskConsoleRail({ title, sub, board, syncLeft, syncRight, statuses, homeBoardFrame = false, help, helpLabel = '实体棋盘说明', closeLabel = '知道了' }: {
   title: string;
   sub: string;
   board: ReactNode;
   syncLeft: string;
   syncRight: string;
   statuses: readonly StatusCell[];
+  homeBoardFrame?: boolean;
   help?: string;
   helpLabel?: string;
   closeLabel?: string;
@@ -38,7 +39,7 @@ export function KioskConsoleRail({ title, sub, board, syncLeft, syncRight, statu
             onClick={() => setHelpOpen(true)}><Icon name="info" /></button>
         ) : <em>{sub}</em>}
       </div>
-      <div className="kiosk-console__frame">
+      <div className={homeBoardFrame ? "kiosk-console__frame kiosk-console__frame--home" : "kiosk-console__frame"}>
         <div className="kiosk-mini-board">{board}</div>
       </div>
       <div className="kiosk-console__sync"><span>{syncLeft}</span><b>{syncRight}</b></div>

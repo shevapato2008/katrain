@@ -88,7 +88,7 @@ const KioskShell = ({ username, accessBlocked = false }: KioskLayoutProps) => {
           本 Task 只动有左栏的那一支,一次只改一层。 */}
       {showRail ? (
         <div className="kiosk-layout-l1">
-          <GoConsoleRail help={location.pathname === '/kiosk/play'} />
+          <GoConsoleRail help={location.pathname === '/kiosk/play'} homePreview={location.pathname === '/kiosk/play'} />
           <Outlet />
         </div>
       ) : level === 1 && SELF_LAYOUT_ROUTES.includes(location.pathname) ? (

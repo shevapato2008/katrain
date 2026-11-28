@@ -13,7 +13,7 @@ const task = (over: Partial<ReportTaskSummary> = {}): ReportTaskSummary => ({
 });
 
 describe('Galaxy compact report card', () => {
-  it('keeps platform primary and report progress outside the information card', () => {
+  it('keeps platform primary and displays running progress inside the full-width card', () => {
     const onSelect = vi.fn();
     render(<ReportGameCard game={game} reportState={{ completedNormal: task(), activeDeep: task({ id: 2, report_type: 'deep', status: 'running', analyzed_moves: 53 }) }} onSelect={onSelect} onDelete={vi.fn()} />);
     expect(screen.getByText('Cross-platform · Golaxy')).toBeInTheDocument();
@@ -22,9 +22,8 @@ describe('Galaxy compact report card', () => {
     expect(screen.getByTestId('report-game-row')).toHaveAttribute('data-has-running-report', 'true');
     expect(within(card).getByRole('button', { name: 'Delete game' })).toBeVisible();
     expect(within(card).queryByRole('progressbar')).toBeNull();
-    expect(within(card).getByText('Advanced report 53/120')).toBeVisible();
-    expect(within(card).queryByText(/Generating/)).toBeNull();
-    expect(screen.getAllByRole('progressbar').map(bar => bar.getAttribute('aria-valuenow'))).toEqual(['44']);
+    expect(within(card).getByText('Advanced report Analyzing 53/120')).toBeVisible();
+    expect(card.querySelector('.report-card-progress')).toHaveStyle({ width: `${53 / 120 * 100}%` });
     fireEvent.click(within(card).getByRole('button', { pressed: false }));
     expect(onSelect).toHaveBeenCalledOnce();
   });
@@ -48,24 +47,24 @@ describe('Galaxy compact report card', () => {
     expect(screen.queryByRole('button', { name: 'Delete game' })).toBeNull();
   });
 
-  it('shows each active tier hand frontier as visible, noninteractive metadata', () => {
+  it('shows only the newest running tier when both historical tasks are active', () => {
     render(<ReportGameCard game={game} reportState={{
       activeNormal: task({ status: 'running', analyzed_moves: 31 }),
       activeDeep: task({ id: 2, report_type: 'deep', status: 'running', analyzed_moves: 53 }),
     }} onSelect={vi.fn()} onDelete={vi.fn()} />);
     const card = screen.getByTestId('report-game-card');
-    expect(within(card).getByText('Normal report 31/120')).toBeVisible();
-    expect(within(card).getByText('Advanced report 53/120')).toBeVisible();
+    expect(within(card).queryByText(/31\/120/)).toBeNull();
+    expect(within(card).getByText('Advanced report Analyzing 53/120')).toBeVisible();
     expect(within(card).queryByRole('progressbar')).toBeNull();
     expect(within(card).getAllByRole('button')).toHaveLength(2);
-    expect(screen.getAllByRole('progressbar').map(bar => bar.getAttribute('aria-valuenow'))).toEqual(['26', '44']);
+    expect(card.querySelectorAll('.report-card-progress')).toHaveLength(1);
   });
 
   it('keeps running 100% readonly with no embedded old completed action', () => {
     render(<ReportGameCard game={game} reportState={{ completedNormal: task(), activeNormal: task({ id: 3, status: 'running' }) }} onSelect={vi.fn()} onDelete={vi.fn()} />);
     expect(within(screen.getByTestId('report-game-card')).getByRole('button', { name: 'Delete game' })).toBeVisible();
-    expect(document.querySelector('[data-tier="normal"]')).toHaveAttribute('data-status', 'running');
-    expect(document.querySelector('[data-tier="normal"]')).toHaveAttribute('aria-valuenow', '100');
+    expect(screen.getByText('Normal report Analyzing 120/120')).toBeVisible();
+    expect(document.querySelector('.report-card-progress')).toHaveStyle({ width: '100%' });
   });
 
   it('places players on either side of the result and moves, preserving full names and keyboard selection', () => {

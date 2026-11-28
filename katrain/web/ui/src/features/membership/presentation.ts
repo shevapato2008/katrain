@@ -11,7 +11,7 @@ export const planReportCopy = (weeklyReports: number, t?: MembershipTranslate, n
 export type MembershipErrorCode = 'insufficient' | 'quote_expired' | 'service_paused' | 'service_unavailable'
   | 'verification_required' | 'operation_running' | 'busy' | 'result_expired' | 'quote_failed'
   | 'position_failed' | 'position_refunded' | 'position_unavailable' | 'position_changed' | 'analysis_login_required'
-  | 'report_login_required' | 'report_failed' | 'report_missing';
+  | 'report_login_required' | 'report_failed' | 'report_missing' | 'report_game_busy';
 
 /** Read only known billing codes; arbitrary server exception messages are never UI copy. */
 export function membershipErrorCode(error: unknown, fallback: MembershipErrorCode): MembershipErrorCode {
@@ -23,6 +23,7 @@ export function membershipErrorCode(error: unknown, fallback: MembershipErrorCod
   const code = typeof detail === 'string' ? detail : detail && typeof detail === 'object' && 'code' in detail ? detail.code : carrier.message;
   switch (code) {
     case 'position_changed': return 'position_changed';
+    case 'report_game_busy': return 'report_game_busy';
     case 'insufficient_credits': case 'wallet_cap_exceeded': return 'insufficient';
     case 'invalid_or_expired_quote': case 'quote_mismatch': case 'quote_and_idempotency_required': return 'quote_expired';
     case 'membership_paused': return 'service_paused';
@@ -58,6 +59,7 @@ export function membershipErrorText(code: MembershipErrorCode, t: MembershipTran
     case 'analysis_login_required': return t('membership:error_analysis_login_required', '请先登录后使用分析');
     case 'report_login_required': return t('membership:error_report_login_required', '请先登录后创建报告');
     case 'report_failed': return t('membership:error_report_failed', '创建报告失败，请重试');
+    case 'report_game_busy': return t('report:game_busy', '这局已有报告在处理，请等它完成后再试');
     case 'report_missing': return t('membership:error_report_missing', '报告不存在，请刷新后重试');
   }
 }

@@ -166,6 +166,33 @@ describe('useReportTasks', () => {
     expect(mockList).toHaveBeenCalledTimes(3);
   });
 
+  it('polls while a task is authorizing', async () => {
+    mockList.mockResolvedValueOnce([task({ status: 'authorizing' })]);
+    const { result } = renderHook(() => useReportTasks(null, true, 'person-a'));
+    await settle();
+    expect(result.current.reportStatesByGame['game-1'].activeNormal?.status).toBe('authorizing');
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(mockList).toHaveBeenCalledTimes(2);
+  });
+
+  it('refreshes after a create conflict and removes its optimistic task', async () => {
+    const conflict = Object.assign(new Error('HTTP 409'), {
+      status: 409, body: JSON.stringify({ detail: { code: 'report_game_busy' } }),
+    });
+    mockCreate.mockRejectedValueOnce(conflict);
+    const { result } = renderHook(() => useReportTasks(null, true, 'person-a'));
+    await settle();
+
+    mockList.mockResolvedValueOnce([task({ id: 8, status: 'running', report_type: 'deep' })]);
+    await act(async () => {
+      await expect(result.current.createReport({ userGameId: 'game-1', totalMoves: 120 })).rejects.toBe(conflict);
+    });
+    expect(mockList).toHaveBeenCalledTimes(2);
+    expect(result.current.tasks.map(task => task.id)).toEqual([8]);
+    expect(result.current.error).toBe('这局已有报告在处理，请等它完成后再试');
+  });
+
   it('does not poll when all tasks are terminal', async () => {
     mockList.mockResolvedValue([task({ status: 'failed' })]);
     renderHook(() => useReportTasks('token-a', true));
@@ -549,6 +576,37 @@ describe('quoted report authorization', () => {
     await act(async () => { await Promise.all([first, duplicate]); });
     expect(result.current.pendingQuote).toBeNull();
   });
+  it('refreshes the report list when quote preparation finds a busy game', async () => {
+    const conflict = Object.assign(new Error('HTTP 409'), {
+      status: 409, detail: { code: 'report_game_busy' },
+    });
+    const { result } = renderHook(() => useReportTasks(null, true, 'person-a'));
+    await settle();
+    mockQuote.mockRejectedValueOnce(conflict);
+    mockList.mockResolvedValueOnce([task({ id: 8, status: 'authorizing', report_type: 'deep' })]);
+    await act(async () => {
+      await expect(result.current.createReport({ userGameId: 'game-1', totalMoves: 120 })).rejects.toBe(conflict);
+    });
+    expect(result.current.pendingQuote).toBeNull();
+    expect(result.current.reportStatesByGame['game-1'].activeDeep?.id).toBe(8);
+    expect(mockCreate).not.toHaveBeenCalled();
+  });
+
+  it('closes a confirmed quote on a busy conflict and refreshes the visible state', async () => {
+    const conflict = Object.assign(new Error('HTTP 409'), {
+      status: 409, detail: { code: 'report_game_busy' },
+    });
+    const { result } = renderHook(() => useReportTasks(null, true, 'person-a'));
+    await settle();
+    await act(async () => { await result.current.createReport({ userGameId: 'game-1', totalMoves: 120 }); });
+    mockCreate.mockRejectedValueOnce(conflict);
+    mockList.mockResolvedValueOnce([task({ id: 8, status: 'running', report_type: 'deep' })]);
+    await act(async () => { await expect(result.current.confirmQuote()).rejects.toBe(conflict); });
+    expect(result.current.pendingQuote).toBeNull();
+    expect(result.current.reportStatesByGame['game-1'].activeDeep?.id).toBe(8);
+    expect(mockQuote).toHaveBeenCalledOnce();
+  });
+
   it('cancels without creating a task', async () => {
     const { result } = renderHook(() => useReportTasks(null, true, 'person-a'));
     await settle();

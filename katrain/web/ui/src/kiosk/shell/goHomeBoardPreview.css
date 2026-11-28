@@ -1,0 +1,22 @@
+.go-home-board {
+  box-sizing: border-box;
+  flex: none;
+  width: 272px;
+  height: 272px;
+  padding: 12px;
+  overflow: hidden;
+  border-radius: 10px;
+  background: linear-gradient(145deg, var(--go-preview-frame-light), var(--go-preview-frame-dark) 82%);
+  box-shadow: inset 0 1px 2px #0007, inset 0 -1px #fff1;
+}
+
+.go-home-board .gob {
+  width: 248px;
+  height: 248px;
+  border-radius: 5px;
+}
+
+.go-home-board .gob .star { fill: var(--go-preview-star); }
+
+.kiosk-console__frame.kiosk-console__frame--home { padding: 0; }
+.kiosk-console__frame--home .kiosk-mini-board { width: 272px; height: 272px; background: none; }

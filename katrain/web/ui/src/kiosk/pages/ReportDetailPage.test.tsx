@@ -751,6 +751,21 @@ describe('屏 20 · 翻手、出口与出错', () => {
     expect(retry).not.toHaveBeenCalled();
   });
 
+  it.each(['completed', 'failed'] as const)('refreshes and explains a busy conflict when recomputing a %s report', async status => {
+    detail = { ...baseDetail(), task: { ...task, status } };
+    const request = status === 'completed' ? create : retry;
+    request.mockRejectedValueOnce(Object.assign(new Error('HTTP 409'), {
+      status: 409, body: JSON.stringify({ detail: { code: 'report_game_busy' } }),
+    }));
+    renderPage();
+    openDetails();
+    fireEvent.click(screen.getByRole('button', { name: '重算' }));
+    expect(await screen.findByText('这局已有报告在处理，请等它完成后再试')).toBeVisible();
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId('live-board')).toBeVisible();
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
   it('新任务创建期间禁用重算，积分不足保留当前报告和错误', async () => {
     detail = { ...baseDetail(), task: { ...task, status: 'completed' } };
     const pending = deferred<ReportTaskSummary>();

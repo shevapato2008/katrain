@@ -14401,6 +14401,12 @@ msgstr "Normal report"
 msgid "report:tier_deep"
 msgstr "Advanced report"
 
+msgid "report:card_analyzing"
+msgstr "Analyzing {a}/{b}"
+
+msgid "report:game_busy"
+msgstr "A report for this game is already being processed. Try again after it finishes."
+
 msgid "report:cross_platform"
 msgstr "Cross-platform · {platform}"
 

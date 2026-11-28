@@ -157,14 +157,13 @@ describe('report task state', () => {
     });
   });
 
-  it('uses the more-negative optimistic id as newer and ranks optimistic active tasks above server tasks', () => {
+  it('uses the more-negative optimistic id as newer and prefers running over pending', () => {
     const olderOptimistic = task({ id: -100 });
     const newerOptimistic = task({ id: -200 });
     const serverTask = task({ id: 99, status: 'running' });
 
-    expect(buildReportStatesByGame([olderOptimistic, serverTask, newerOptimistic])).toEqual({
-      'game-1': { activeNormal: newerOptimistic },
-    });
+    expect(buildReportStatesByGame([olderOptimistic, newerOptimistic])['game-1'].activeNormal).toEqual(newerOptimistic);
+    expect(buildReportStatesByGame([olderOptimistic, serverTask, newerOptimistic])['game-1'].activeNormal).toEqual(serverTask);
   });
 });
 

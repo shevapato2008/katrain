@@ -5,6 +5,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { isActiveReportStatus, ReportsAPI, type ReportTaskSummary } from '../../api/reportApi';
 import LiveBoard from '../../components/live/LiveBoard';
 import { kioskReportCandidates } from '../../features/analysis/kioskCandidates';
+import { usePhysicalReportHint } from '../hooks/usePhysicalHint';
 import { useAuth } from '../../context/AuthContext';
 import { membershipErrorCode, membershipErrorText } from '../../features/membership/presentation';
 import { winrateSeries } from '../../features/report/reportStats';
@@ -131,6 +132,7 @@ export default function ReportDetailPage() {
 
   const [showCoordinates, setShowCoordinates] = useState(true);
   const [showAiMarkers, setShowAiMarkers] = useState(false);
+  const [explicitHintTask, setExplicitHintTask] = useState<string | null>(null);
   const [showMoveNumbers, setShowMoveNumbers] = useState(true);
   const [showTerritory, setShowTerritory] = useState(true);
   const reportIdentity = `${taskId || ''}:${task?.id || ''}:${game?.id || ''}`;
@@ -193,6 +195,9 @@ export default function ReportDetailPage() {
     setRetryFailure((previous) => (previous?.identity === reportIdentity ? previous : null));
   }, [currentMove, recommendationSignature, reportIdentity]);
 
+  usePhysicalReportHint('personal', task?.id ?? null, currentMove,
+    isAuthenticated && explicitHintTask === taskId && showAiMarkers && task?.status === 'completed'
+      && !!previewData && !!currentAnalysis?.top_moves?.length && !tryMoveMode && !activeMove, token);
   const boardSize = previewData?.metadata.boardSize || game?.board_size || 19;
   /**
    * 让子局里这两套下标不是一回事:`previewData.moves` 开头那几个是摆上去的让子石,
@@ -468,7 +473,7 @@ export default function ReportDetailPage() {
             <Icon name="hand-pointing" />{t('report:try', '试下')}
           </button>
           <button type="button" aria-pressed={showTerritory} disabled={!ownership} onClick={() => setShowTerritory((v) => !v)}><Icon name="map-trifold" />{t('report:territory', '领地')}</button>
-          <button type="button" aria-pressed={showAiMarkers} onClick={() => setShowAiMarkers((v) => !v)}>
+          <button type="button" aria-pressed={showAiMarkers} onClick={() => { setExplicitHintTask(!showAiMarkers ? taskId ?? null : null); setShowAiMarkers(!showAiMarkers); }}>
             <Icon name="lightbulb" />{t('Advice', '支招')}
           </button>
           <PhysicalBoardButton source={`user_game_${game.id}`} name={title} sgf={game.sgf_content} boardSize={boardSize} />

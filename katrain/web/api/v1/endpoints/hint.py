@@ -1,31 +1,62 @@
-"""POST /api/v1/hint — AI 支招: top-N candidate points, white blinking LEDs on the
-physical board, detection suspended while shown (PRD R4)."""
+"""Screen analysis and authorized physical hint display for Kiosk."""
 
+import hashlib
+import logging
 import math
-import re
-from typing import Optional
+from types import SimpleNamespace
+from typing import Annotated, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
 
-from katrain.web.core.candidate_recommendation import recommendation_shares
-from katrain.web.core.hint_gate import DefaultHintGate
-from katrain.web.core.paid_analysis import require_legacy_analysis, session_position_sgf
-from katrain.web.core.physical_play import PhysicalPlayConfig
+from katrain.web.api.v1.endpoints import kifu, paid_analysis, reports, user_games
 from katrain.web.api.v1.endpoints.auth import get_current_user
+from katrain.web.api.v1.endpoints.ranked_hints import (
+    HintLease,
+    LiveHintLease,
+    begin_hint,
+    capture_live_position,
+    deliver_hint,
+    matching_hint_geometry,
+    release_hint,
+)
+from katrain.web.core.candidate_recommendation import recommendation_shares
+from katrain.web.core.db import get_db
+from katrain.web.core.hint_gate import DefaultHintGate
+from katrain.web.core.paid_analysis import locked_session_position_sgf, require_legacy_analysis
+from katrain.web.core.physical_play import PhysicalPlayConfig
+from katrain.web.core.ranked_hint_ingress import parse_candidate, ranked_points
 from katrain.web.core.ranked_session_guard import guard_user_has_no_pending_ranked_game, temporary_analysis_lease
 from katrain.web.models import User
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 class HintRequest(BaseModel):
     session_id: str
     top_n: Optional[int] = Field(default=None, ge=1, le=10)
+    lamps: LiveHintLease | None = None
 
 
-class HintShowRequest(BaseModel):
-    points: list[tuple[int, int]] = Field(default_factory=list, max_length=10)
+class PaidHintSource(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["paid"]
+    session_id: str = Field(min_length=1, max_length=128)
+    position_key: str = Field(pattern=r"^[a-f0-9]{64}$")
+    operation_id: str = Field(pattern=r"^[0-9]{1,18}$")
+    lease: LiveHintLease
+
+
+class ReportHintSource(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["personal", "professional"]
+    report_id: int = Field(strict=True, gt=0)
+    move_number: int = Field(strict=True, ge=0)
+    lease: HintLease
+
+
+HintShowRequest = Annotated[PaidHintSource | ReportHintSource, Field(discriminator="kind")]
 
 
 def _build_payload_from_game(game, max_visits: int) -> dict:
@@ -71,7 +102,6 @@ async def request_hint(request: Request, body: HintRequest, current_user: User =
     except KeyError:
         raise HTTPException(status_code=404, detail="Session not found")
 
-    session_position_sgf(session, current_user)
     katrain = session.katrain
     game_type = getattr(katrain, "game_type", "free")
     # D3 double gate: analysis_allowed (anti-cheat chokepoint semantics) AND free-only scene.
@@ -80,26 +110,31 @@ async def request_hint(request: Request, body: HintRequest, current_user: User =
 
     config: PhysicalPlayConfig = getattr(request.app.state, "physical_play_config", None) or PhysicalPlayConfig()
     gate = getattr(request.app.state, "hint_gate", None) or DefaultHintGate(config.hint_engine)
-    decision = gate.check(game_type=game_type, user_id=getattr(session, "user_id", None))
-    if not decision.allowed:
-        raise HTTPException(status_code=403, detail=decision.reason)
-
+    try:
+        with session.lock, katrain.ai_ladder_commit_lock:
+            locked_session_position_sgf(session, current_user)
+            position = (
+                capture_live_position(request.app.state, body.session_id, session, body.lamps) if body.lamps else None
+            )
+            payload = _build_payload_from_game(katrain.game, config.hint_max_visits)
+            occupied = {stone.coords for stone in getattr(katrain.game, "stones", ())}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     router_instance = getattr(request.app.state, "router", None)
     if router_instance is None:
         raise HTTPException(status_code=503, detail="engine not available")
 
-    try:
-        payload = _build_payload_from_game(katrain.game, config.hint_max_visits)
-        occupied = {stone.coords for stone in getattr(katrain.game, "stones", ())}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    intent = None
+    if position is not None and position.binding is not None:
+        intent = begin_hint(request, current_user, body.lamps, ("live", body.session_id, body.lamps.game_id))
+    decision = gate.check(game_type=game_type, user_id=getattr(session, "user_id", None))
+    if not decision.allowed:
+        raise HTTPException(status_code=403, detail=decision.reason)
     payload["is_analysis"] = decision.engine == "cloud"  # RequestRouter: cloud-preferred routing
     try:
         with temporary_analysis_lease(request.app, current_user, body.session_id, "hint", "hint"):
             result = await router_instance.route(payload)
-            from katrain.core.game import Move
-
-            top_n = body.top_n or config.hint_top_n
+            top_n = min(body.top_n or 7, 7) if body.lamps else (body.top_n or config.hint_top_n)
             width, height = payload["boardXSize"], payload["boardYSize"]
             ranked = sorted(
                 result.get("moveInfos", []),
@@ -110,12 +145,10 @@ async def request_hint(request: Request, body: HintRequest, current_user: User =
                 if len(moves) >= top_n:
                     break
                 gtp = info.get("move")
-                match = re.fullmatch(r"([A-Z]+)([1-9][0-9]*)", gtp.upper()) if isinstance(gtp, str) else None
-                if not match or match[1] not in Move.GTP_COORD:
+                coords = parse_candidate(gtp, width, height)
+                if coords is None or coords in occupied:
                     continue
-                x, y = Move.GTP_COORD.index(match[1]), int(match[2]) - 1
-                if not (x < width and y < height) or (x, y) in occupied:
-                    continue
+                x, y = coords
                 occupied.add((x, y))
                 moves.append(
                     {
@@ -129,30 +162,140 @@ async def request_hint(request: Request, body: HintRequest, current_user: User =
                     }
                 )
 
-            orchestrator = getattr(request.app.state, "physical_play", None)
-            if orchestrator is not None and moves:
-                orchestrator.show_hint([tuple(m["vision_rc"]) for m in moves[:config.hint_top_n]])
-            gate.settle(decision.charge_ref, success=True)
-            return {"moves": moves, "engine": result.get("engine", decision.engine), "timeout_s": config.hint_timeout_s}
+            shown = await deliver_hint(
+                request,
+                intent,
+                [tuple(move["vision_rc"]) for move in moves],
+                lambda: position.is_current(request.app.state),
+            )
     except HTTPException:
         gate.settle(decision.charge_ref, success=False)
         raise
     except Exception as e:
         gate.settle(decision.charge_ref, success=False)
         raise HTTPException(status_code=502, detail=str(e))
+    gate.settle(decision.charge_ref, success=True)
+    return {
+        "moves": moves,
+        "engine": result.get("engine", decision.engine),
+        "timeout_s": config.hint_timeout_s,
+        "physical_lamps": shown,
+    }
+
+
+def _saved_position(sgf, move_number):
+    from katrain.core.game import BaseGame, KaTrainSGF
+
+    try:
+        game = BaseGame(SimpleNamespace(config=lambda _: "chinese"), move_tree=KaTrainSGF.parse_sgf(sgf))
+        node = game.root
+        moves_seen = len(node.moves)
+        # Keep contiguous setup nodes in the same analyzed position.
+        while node.children and moves_seen + len(node.children[0].moves) <= move_number:
+            node = node.children[0]
+            moves_seen += len(node.moves)
+        if moves_seen == move_number:
+            game.set_current_node(node)
+            return game.board_size, {stone.coords for stone in game.stones}
+    except Exception:
+        logger.warning("Could not reconstruct the saved position for physical hints", exc_info=True)
+    raise HTTPException(status_code=409, detail="Saved report position unavailable")
+
+
+async def _paid_hint(request, source, user, db):
+    state = request.app.state
+    try:
+        session = state.session_manager.get_session(source.session_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Session not found") from None
+    with session.lock, session.katrain.ai_ladder_commit_lock:
+        if getattr(session, "mode", "play") != "play":
+            raise HTTPException(status_code=403, detail="Physical paid hints require a play session")
+        locked_session_position_sgf(session, user, profile="normal", expected_position_key=source.position_key)
+        position = capture_live_position(state, source.session_id, session, source.lease)
+    if position.binding is None:
+        return False
+    intent = begin_hint(request, user, source.lease, ("live", source.session_id, source.lease.game_id))
+    if intent is None:
+        return False
+    receipt = await paid_analysis.get_position(source.operation_id, request, Response(), user, db)
+    if (
+        receipt.get("state") != "succeeded"
+        or receipt.get("profile") != "normal"
+        or receipt.get("fingerprint") != source.position_key
+    ):
+        raise HTTPException(status_code=409, detail="Paid result unavailable for this position")
+    moves = (receipt.get("result") or {}).get("moves", [])
+    points = ranked_points(
+        (parse_candidate(move.get("move"), *position.size) for move in moves),
+        size=position.size,
+        occupied=position.occupied,
+    )
+    guard_user_has_no_pending_ranked_game(request.app, user, "physical hint")
+    return await deliver_hint(request, intent, points, lambda: position.is_current(state))
+
+
+async def _report_hint(request, source, user, db, report_db):
+    state = request.app.state
+    geometry = getattr(state, "geometry", None)
+    if geometry is None:
+        return False
+    intent = begin_hint(request, user, source.lease, (source.kind, source.report_id))
+    if intent is None:
+        return False
+    if source.kind == "personal":
+        result = await reports.get_report_status(source.report_id, request, user, report_db)
+        if result["status"] != "completed":
+            return False
+        game = await user_games.get_user_game(request, result["user_game_id"], user)
+        moves = await reports.get_report_moves(source.report_id, request, user, report_db)
+    else:
+        result = await kifu.get_kifu_analysis(request, source.report_id, db)
+        if result["status"] != "completed" or not result["parameters_valid"]:
+            return False
+        game = await kifu.get_kifu_album(request, source.report_id, db=db)
+        moves = result["moves"]
+        if hashlib.sha256(game["sgf_content"].encode("utf-8")).hexdigest() != result["sgf_sha256"]:
+            return False
+    move = next((row for row in moves if row["move_number"] == source.move_number), None)
+    if not move or not move["top_moves"]:
+        return False
+    size, occupied = _saved_position(game["sgf_content"], source.move_number)
+    if not matching_hint_geometry(geometry, size):
+        return False
+    points = ranked_points(
+        (parse_candidate(candidate.get("move"), *size) for candidate in move["top_moves"]), size=size, occupied=occupied
+    )
+    guard_user_has_no_pending_ranked_game(request.app, user, "report analysis")
+    return await deliver_hint(request, intent, points, lambda: state.geometry is geometry, report=True)
 
 
 @router.post("/show")
-async def show_hint_lamps(request: Request, body: HintShowRequest):
-    orchestrator = getattr(request.app.state, "physical_play", None)
-    if orchestrator is not None and body.points:
-        orchestrator.show_hint([(int(r), int(c)) for r, c in body.points])
-    return {"ok": True}
+async def show_hint_lamps(
+    request: Request,
+    body: HintShowRequest,
+    current_user: User = Depends(get_current_user),
+    db=Depends(get_db),
+    report_db=Depends(reports.get_report_db),
+):
+    guard_user_has_no_pending_ranked_game(request.app, current_user, "physical hint")
+    if isinstance(body, PaidHintSource):
+        shown = await _paid_hint(request, body, current_user, db)
+    else:
+        shown = await _report_hint(request, body, current_user, db, report_db)
+    return {"ok": True, "physical_lamps": shown}
+
+
+class EmptyHintDismiss(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
 
 @router.post("/dismiss")
-async def dismiss_hint(request: Request):
-    orchestrator = getattr(request.app.state, "physical_play", None)
-    if orchestrator is not None:
-        orchestrator.dismiss_hint()
-    return {"ok": True}
+async def dismiss_hint(
+    request: Request,
+    body: HintLease | EmptyHintDismiss | None = None,
+    current_user: User = Depends(get_current_user),
+):
+    # A pre-upgrade client may still send an empty body.
+    released = await release_hint(request, current_user, body) if isinstance(body, HintLease) else False
+    return {"ok": True, "physical_lamps": released}

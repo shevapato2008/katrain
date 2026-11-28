@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -49,13 +50,20 @@ class FakeRouter:
 class FakeOrch:
     def __init__(self):
         self.shown = None
-        self.dismissed = False
+        self.owner = None
 
-    def show_hint(self, points):
+    async def show_ranked_hint(self, points, *, owner, position_is_current, report=False, replace_owner=None):
+        assert position_is_current()
         self.shown = points
+        self.owner = owner
+        return True
 
-    def dismiss_hint(self):
-        self.dismissed = True
+    async def dismiss_ranked_hint(self, *, owner):
+        if self.owner != owner:
+            return False
+        self.shown = None
+        self.owner = None
+        return True
 
 
 class FakeMove:
@@ -83,6 +91,9 @@ class FakeNode:
 
 class FakeGame:
     board_size = (19, 19)
+    game_id = "g1"
+    stones = ()
+    end_result = None
     komi = 7.5
 
     def __init__(self):
@@ -112,17 +123,30 @@ class FakeManager:
         return self._s
 
 
+class FakeVision:
+    bound_session_id = "s1"
+    expected_revision = 1
+
+    def capture_binding_source(self, session_id, session):
+        return session_id
+
+    def source_is_current(self, source):
+        return self.bound_session_id == source
+
+
 def _client(session, engine="local", authenticated=True):
     app = FastAPI()
     app.include_router(hint.router, prefix="/hint")
     app.state.session_manager = FakeManager(session)
     app.state.router = FakeRouter()
     app.state.physical_play = FakeOrch()
+    app.state.geometry = SimpleNamespace(points=SimpleNamespace(shape=(19, 19, 2)))
+    app.state.vision = FakeVision()
     app.state.physical_play_config = PhysicalPlayConfig(hint_engine=engine, hint_top_n=3)
     app.state.hint_gate = DefaultHintGate(engine)
     if authenticated:
         app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=1)
-    return TestClient(app)
+    return TestClient(app, base_url="http://127.0.0.1:8081", client=("127.0.0.1", 4451))
 
 
 class TestHintEndpoint:
@@ -130,15 +154,31 @@ class TestHintEndpoint:
         c = _client(FakeSession("free"), authenticated=False)
         assert c.post("/hint", json={"session_id": "s1"}).status_code == 401
 
-    def test_free_game_returns_topn_skipping_pass_and_blinks(self):
-        c = _client(FakeSession("free"))
-        r = c.post("/hint", json={"session_id": "s1"})
+    def test_free_game_returns_topn_and_lights_same_source_once(self):
+        session = FakeSession("free")
+        c = _client(session)
+        lamps = {
+            "channel": str(uuid4()),
+            "revision": 1,
+            "game_id": "g1",
+            "current_node_id": id(session.katrain.game.current_node),
+        }
+        r = c.post("/hint", json={"session_id": "s1", "lamps": lamps}, headers={"Origin": str(c.base_url).rstrip("/")})
         assert r.status_code == 200
         body = r.json()
         assert [m["gtp"] for m in body["moves"]] == ["Q16", "D4", "C3"]  # pass 被跳过，补足 top3
         assert body["moves"][0]["vision_rc"] == [3, 15]  # Q16: x=15,y=15 -> row 3, col 15
         assert c.app.state.physical_play.shown == [(3, 15), (15, 3), (16, 2)]
         assert body["timeout_s"] == 30.0
+        assert body["physical_lamps"] is True
+        assert len(c.app.state.router.payloads) == 1
+        assert c.post("/hint/dismiss", json={}).json()["physical_lamps"] is False
+        assert c.app.state.physical_play.owner is not None
+        release = {key: lamps[key] for key in ("channel", "revision")}
+        assert c.post("/hint/dismiss", json=release, headers={"Origin": str(c.base_url).rstrip("/")}).json()[
+            "physical_lamps"
+        ]
+        assert c.app.state.physical_play.shown is None
 
     def test_cloud_engine_marks_payload_is_analysis(self):
         # hint_engine='cloud' => is_analysis=True => RequestRouter prefers the cloud GPU
@@ -161,15 +201,12 @@ class TestHintEndpoint:
         c = _client(FakeSession("free"), engine="off")
         assert c.post("/hint", json={"session_id": "s1"}).status_code == 403
 
-    def test_dismiss(self):
+    def test_unscoped_requests_do_not_write_physical_lamps(self):
         c = _client(FakeSession("free"))
-        assert c.post("/hint/dismiss").status_code == 200
-        assert c.app.state.physical_play.dismissed is True
-
-    def test_show_lamps(self):
-        c = _client(FakeSession("free"))
-        assert c.post("/hint/show", json={"points": [[3, 15], [15, 3], [16, 2]]}).status_code == 200
-        assert c.app.state.physical_play.shown == [(3, 15), (15, 3), (16, 2)]
+        assert c.post("/hint", json={"session_id": "s1"}).json()["physical_lamps"] is False
+        assert c.post("/hint/dismiss").json()["physical_lamps"] is False
+        assert c.post("/hint/show", json={"points": [[3, 15], [15, 3], [16, 2]]}).status_code == 422
+        assert c.app.state.physical_play.shown is None
 
     def test_handicap_payload_includes_initial_stones_and_player(self):
         # 评审 Codex I2：payload 须镜像 engine.py 语义（placements + initialPlayer）
@@ -196,10 +233,12 @@ def test_requested_seven_use_complete_candidate_denominator(metric, recommendati
     moves = ["Q16", "pass", "Q16", "Z99", "D10", "C3", "A1", "B2", "E5", "F6", "G7"]
 
     async def analyze(_payload):
-        return {"moveInfos": [
-            {"move": move, "order": order, **({metric: 1} if metric else {})}
-            for order, move in reversed(list(enumerate(moves)))
-        ]}
+        return {
+            "moveInfos": [
+                {"move": move, "order": order, **({metric: 1} if metric else {})}
+                for order, move in reversed(list(enumerate(moves)))
+            ]
+        }
 
     client.app.state.router.route = analyze
     result = client.post("/hint", json={"session_id": "s1", "top_n": 7})
@@ -208,3 +247,117 @@ def test_requested_seven_use_complete_candidate_denominator(metric, recommendati
     assert [move["gtp"] for move in candidates] == ["Q16", "D10", "C3", "A1", "B2", "E5", "F6"]
     assert candidates[0]["recommendation"] == recommendation
     assert candidates[1]["vision_rc"] == [9, 3]
+
+
+@pytest.mark.parametrize("kind", ("personal", "professional"))
+def test_saved_position_uses_source_candidates_and_follow_up_dismiss(kind):
+    import hashlib
+    from unittest.mock import AsyncMock
+
+    c = _client(FakeSession("free"))
+    sgf = "(;SZ[19]AB[pd];W[dd];B[cc])"
+    moves = [
+        {"move_number": 0, "top_moves": [{"move": "T19"}]},
+        {"move_number": 1, "top_moves": [{"move": move} for move in ("Q16", "D16", "pass", "D10", "d10", "Q4")]},
+    ]
+    game = {"sgf_content": sgf}
+    dispatcher = c.app.state.repository_dispatcher = SimpleNamespace(
+        reports_get=AsyncMock(return_value={"status": "completed", "user_game_id": "recorded"}),
+        reports_moves=AsyncMock(return_value=moves),
+        user_games_get=AsyncMock(return_value=game),
+        kifu_get_analysis=AsyncMock(
+            return_value={
+                "status": "completed",
+                "parameters_valid": True,
+                "moves": moves,
+                "sgf_sha256": hashlib.sha256(sgf.encode()).hexdigest(),
+            },
+        ),
+        kifu_get_album=AsyncMock(return_value=game),
+    )
+    headers = {"Origin": str(c.base_url).rstrip("/")}
+    lease = {"channel": str(uuid4()), "revision": 1}
+    response = c.post(
+        "/hint/show", json={"kind": kind, "report_id": 17, "move_number": 1, "lease": lease}, headers=headers
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["physical_lamps"]
+    assert c.app.state.physical_play.shown == [(9, 3), (15, 15)]
+    assert not c.app.state.router.payloads
+    if kind == "personal":
+        dispatcher.reports_moves.assert_awaited_once_with(17, expected_user_id=1)
+    else:
+        dispatcher.kifu_get_analysis.assert_awaited_once_with(17)
+    assert c.post("/hint/dismiss", json=lease, headers=headers).json()["physical_lamps"]
+    assert c.app.state.physical_play.shown is None
+
+
+def test_paid_show_reuses_owned_result_matching_current_fingerprint(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from katrain.web.core.billing_input import canonical_analysis_input
+
+    session = FakeSession("free")
+    c = _client(session)
+    sgf = "(;GM[1]FF[4]SZ[19])"
+    fingerprint = canonical_analysis_input(sgf, "position", "normal")["fingerprint"]
+    receipt = {
+        "state": "succeeded",
+        "profile": "normal",
+        "fingerprint": fingerprint,
+        "result": {"moves": [{"move": "D10"}, {"move": "Q4"}]},
+    }
+    getter = AsyncMock(return_value=receipt)
+    monkeypatch.setattr(hint.paid_analysis, "get_position", getter)
+    lease = {
+        "channel": str(uuid4()),
+        "revision": 1,
+        "game_id": "g1",
+        "current_node_id": id(session.katrain.game.current_node),
+    }
+    source = {"kind": "paid", "session_id": "s1", "position_key": fingerprint, "operation_id": "123", "lease": lease}
+    headers = {"Origin": str(c.base_url).rstrip("/")}
+    response = c.post("/hint/show", json=source, headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["physical_lamps"]
+    assert c.app.state.physical_play.shown == [(9, 3), (15, 15)]
+    assert getter.await_args.args[0] == "123"
+    assert getter.await_args.args[3].id == 1
+    assert not c.app.state.router.payloads
+
+    # Once the receipt no longer identifies the authorized cursor, it cannot write the lamps.
+    receipt["fingerprint"] = "0" * 64
+    lease["revision"] += 1
+    response = c.post("/hint/show", json=source, headers=headers)
+    assert response.status_code == 409
+
+
+def test_strict_box_requires_current_signed_identity_and_local_origin(monkeypatch):
+    from katrain.web.core.auth import create_access_token
+    from katrain.web.core.box_sso import BoxSSOState, GO_COOKIE_NAME
+    from katrain.web.core.config import settings
+
+    monkeypatch.setattr(settings, "KATRAIN_MODE", "board")
+    monkeypatch.setattr(settings, "KATRAIN_BOX_SSO", True)
+    session = FakeSession("free")
+    c = _client(session, authenticated=False)
+    box = c.app.state.box_sso = BoxSSOState("/unused")
+    box.active_generation = 2
+    box.active_user_id = 1
+    c.app.state.user_repo = SimpleNamespace(get_user_by_username=lambda username: {"id": 1, "username": username})
+    lamps = {
+        "channel": str(uuid4()),
+        "revision": 1,
+        "game_id": "g1",
+        "current_node_id": id(session.katrain.game.current_node),
+    }
+    payload = {"session_id": "s1", "lamps": lamps}
+    origin = {"Origin": str(c.base_url).rstrip("/")}
+    previous = create_access_token({"sub": "player"}, box_generation=1)
+    active = create_access_token({"sub": "player"}, box_generation=2)
+    assert c.post("/hint", json=payload, headers={**origin, "Authorization": f"Bearer {active}"}).status_code == 401
+    c.cookies.set(GO_COOKIE_NAME, previous)
+    assert c.post("/hint", json=payload, headers=origin).status_code == 401
+    c.cookies.set(GO_COOKIE_NAME, active)
+    assert not c.post("/hint", json=payload, headers={"Origin": "https://other.example"}).json()["physical_lamps"]
+    assert c.post("/hint", json=payload, headers=origin).json()["physical_lamps"]

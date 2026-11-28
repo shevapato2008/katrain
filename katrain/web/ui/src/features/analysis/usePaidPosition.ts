@@ -19,6 +19,7 @@ interface Options {
 interface Snapshot {
   scope: string;
   result: PositionAnalysis['result'] | null;
+  operationId: string | null;
   hints: boolean;
   ownership: boolean;
   score: boolean;
@@ -27,7 +28,7 @@ interface Snapshot {
   error: MembershipErrorCode | null;
 }
 const hiddenViews = { hints: false, ownership: false, score: false };
-const blank = (scope: string): Snapshot => ({ scope, result: null, ...hiddenViews, pending: null, busy: false, error: null });
+const blank = (scope: string): Snapshot => ({ scope, result: null, operationId: null, ...hiddenViews, pending: null, busy: false, error: null });
 
 /** A result belongs to one authenticated full position, never to the shared WS state. */
 export function usePaidPosition({ identityKey, status, token, snapshotKey, input, profile = 'normal', enabled = true }: Options) {
@@ -120,7 +121,7 @@ export function usePaidPosition({ identityKey, status, token, snapshotKey, input
           receipt = await membershipApi.getPosition(String(receipt.operation_id), token);
         }
         if (!current()) return;
-        if (receipt.state === 'succeeded' && receipt.result) update({ result: receipt.result, pending: null });
+        if (receipt.state === 'succeeded' && receipt.result) update({ result: receipt.result, operationId: String(receipt.operation_id), pending: null });
         else if (receipt.state === 'reserved' || receipt.state === 'running') update({ error: 'operation_running' });
         else update({ result: null, pending: null, ...hiddenViews, error: receipt.state === 'result_expired'
           ? 'result_expired' : receipt.state === 'refunded' ? 'position_refunded' : 'position_failed' });
@@ -148,6 +149,6 @@ export function usePaidPosition({ identityKey, status, token, snapshotKey, input
   const cancel = useCallback(() => { if (!execution.current) update({ pending: null, ...hiddenViews }); }, [update]);
   const hideHints = useCallback(() => update({ hints: false }), [update]);
   const current = authenticated && snapshot.scope === scope ? snapshot : blank(scope);
-  return { result: current.result, pendingQuote: current.pending?.quote ?? null, busy: current.busy, error: current.error ? membershipErrorText(current.error, t) : null,
+  return { result: current.result, operationId: current.operationId, pendingQuote: current.pending?.quote ?? null, busy: current.busy, error: current.error ? membershipErrorText(current.error, t) : null,
     showHints: current.hints, showOwnership: current.ownership, showScore: current.score, toggle, confirm, cancel, hideHints };
 }

@@ -28,6 +28,7 @@ import { useVoice } from '../hooks/useVoice';
 import { useOptionalGeometry } from '../context/GeometryContext';
 import { useVision } from '../context/VisionContext';
 import { readSessionPlayOnBoard } from '../utils/playInput';
+import { usePhysicalHint } from '../hooks/usePhysicalHint';
 import { useVisionSync } from '../hooks/useVisionSync';
 import { useTranslation } from '../../hooks/useTranslation';
 import PhysicalPlayStatusChip from '../components/physical/PhysicalPlayStatusChip';
@@ -661,12 +662,6 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
     else setReminderOpen(true);
   }, [session.physicalReminder]);
 
-  // Dedicated hint-dismiss unmount cleanup. NOTE: this does NOT own vision bind/unbind —
-  // useVisionSync is the sole owner of that (Task 9 M1 fix removed GamePage's old
-  // visionBind/unbind effect to avoid a double-bind bug). Keep this effect scoped to
-  // the hint lifecycle only.
-  useEffect(() => () => { API.hintDismiss().catch(() => undefined); }, []);
-
   useEffect(() => {
     if (sessionId) session.setSessionId(sessionId);
   }, [sessionId]);
@@ -751,25 +746,6 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
     stopJudgeVoice();
   }, [enginePositionKey, stopJudgeVoice]);
 
-  // Task 11: the physical white hint LEDs (Task 10, PhysicalPlayOrchestrator.show_hint)
-  // mirror the 支招 (options) overlay above. Whenever activeEngineKind moves AWAY from
-  // 'options' — however that happens (the position-change effect above clearing it, the
-  // user toggling 支招 off, or the user switching to a different kind) — the LEDs must
-  // turn off in sync. A single ref-compared effect catches all three causes uniformly,
-  // rather than duplicating the dismiss call at each call site. Gated to engine games with
-  // vision enabled: screen-only sessions and non-engine free-play don't drive the LEDs, so
-  // dismissing there would be a pointless network call (the endpoint is idempotent, but
-  // there's nothing to gain). Does NOT replace the unmount cleanup above — that already
-  // covers "leaving the page" unconditionally.
-  const prevEngineOptionsKindRef = useRef<EngineAnalysisKind | null>(null);
-  useEffect(() => {
-    const prevKind = prevEngineOptionsKindRef.current;
-    prevEngineOptionsKindRef.current = activeEngineKind;
-    if (engineMode && physicalPlay && prevKind === 'options' && activeEngineKind !== 'options') {
-      API.hintDismiss().catch(() => undefined);
-    }
-  }, [activeEngineKind, engineMode, physicalPlay]);
-
   // Analysis is authorized by a tool click. Position changes never purchase an analysis.
   const gs = session.gameState;
   const lobbyTerritory = useLobbyTerritory({
@@ -788,11 +764,22 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
     onState: session.setGameState,
   });
 
+  const physicalHintScope = physicalPlay && !hintConfirming && !sessionIsGameOver
+    && !session.connectionLost && session.connected !== false && !!visionStatus.cameraConnected
+    ? hintPositionKey : null;
+  const { claim: claimPhysicalHint, release: releasePhysicalHint } = usePhysicalHint(physicalHintScope, token);
+  const claimLiveHint = useCallback(() => {
+    const gameId = gs?.game_id, nodeId = gs?.current_node_id;
+    if (!gameId || !nodeId) return undefined;
+    const lease = claimPhysicalHint();
+    return lease && { ...lease, game_id: gameId, current_node_id: nodeId };
+  }, [claimPhysicalHint, gs?.game_id, gs?.current_node_id]);
+
   const closeHint = useCallback(() => {
     setHintState(null);
     if (paid.active) paid.hideHints();
-    if (physicalPlay && !paid.active) API.hintDismiss().catch(() => undefined);
-  }, [paid.active, paid.hideHints, physicalPlay]);
+    releasePhysicalHint();
+  }, [paid.active, paid.hideHints, releasePhysicalHint]);
 
   // Drop screen candidates as soon as the physical move starts confirming.
   useEffect(() => {
@@ -806,27 +793,19 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
   }, [hintConfirming, hint, paid.showHints, closeHint, activeEngineKind]);
 
   useEffect(() => {
-    if (hintState && hintState.key !== hintPositionKey) {
-      setHintState(null);
-      if (physicalPlay) API.hintDismiss().catch(() => undefined);
-    }
-  }, [hintState, hintPositionKey, physicalPlay]);
+    if (hintState && hintState.key !== hintPositionKey) setHintState(null);
+  }, [hintState, hintPositionKey]);
 
-  // Use the same ranked points as the screen, keeping the existing lamp count
-  // until physical hint ownership is migrated.
-  const paidHintPoints = physicalPlay && !hintConfirming && paid.hintCandidates?.length
-    ? JSON.stringify(paid.hintCandidates.slice(0, 3).map(candidate => candidate.vision_rc))
-    : null;
-  const paidHintLedActiveRef = useRef(false);
+  const paidHintOperation = paid.showHints && !!paid.hintCandidates?.length ? paid.operationId : null;
+  const paidHintPositionKey = gs?.expected_position_key;
   useEffect(() => {
-    if (paidHintPoints) {
-      paidHintLedActiveRef.current = true;
-      API.hintShow(JSON.parse(paidHintPoints)).catch(() => undefined);
-    } else if (paidHintLedActiveRef.current) {
-      paidHintLedActiveRef.current = false;
-      API.hintDismiss().catch(() => undefined);
-    }
-  }, [paidHintPoints]);
+    if (!paidHintOperation || !sessionId || !paidHintPositionKey) return;
+    const lease = claimLiveHint();
+    if (!lease) return;
+    void API.hintShow({ kind: 'paid', session_id: sessionId, position_key: paidHintPositionKey,
+      operation_id: paidHintOperation, lease }, token).catch(() => undefined);
+    return releasePhysicalHint;
+  }, [paidHintOperation, paidHintPositionKey, sessionId, claimLiveHint, releasePhysicalHint, token]);
 
   // Remaining-道具 counts for the button badges. Account-level (not per-game),
   // so it's safe to fetch once on mount and re-fetch after each analysis settles
@@ -1302,13 +1281,18 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
       if (paid.eligible) void paid.toggle('hints');
       return;
     }
-    if (hintRequestRef.current?.position === hintPositionKey) return;
+    if (hintRequestRef.current?.position === hintPositionKey) {
+      hintRequestRef.current = null;
+      closeHint();
+      return;
+    }
     const request = { position: hintPositionKey };
     hintRequestRef.current = request;
     const stillCurrent = () => engineMountedRef.current && currentHintPosition.current === request.position
       && hintRequestRef.current === request;
     try {
-      const response = await API.hint(sessionId, KIOSK_HINT_LIMIT);
+      const lease = claimLiveHint();
+      const response = await (lease ? API.hint(sessionId, KIOSK_HINT_LIMIT, lease) : API.hint(sessionId, KIOSK_HINT_LIMIT));
       if (stillCurrent()) setHintState({ key: request.position, data: response });
     } catch (e) {
       if (!stillCurrent()) return;
@@ -1336,6 +1320,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
   // existing request/overlay behavior and share the same single-flight guard.
   const handleEngineAnalysis = async (kind: EngineAnalysisKind, retry = false) => {
     const area = engineTerritoryRef.current;
+    if (activeEngineKind === 'options') releasePhysicalHint();
     if (kind === 'area' && area.visible && !retry) { dismissEngineTerritory(); return; }
     if (engineAnalysisPendingRef.current) {
       if (kind === 'area' && engineAnalysisPendingRef.current.kind === 'area'
@@ -1369,7 +1354,9 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
     engineAnalysisPendingRef.current = pending;
     if (kind === 'area') updateEngineTerritory({ generation: requestedGeneration, phase: 'loading', visible: true });
     try {
-      const res = await API.platformEngineAnalysis(platform, sessionId, kind, token);
+      const lease = kind === 'options' ? claimLiveHint() : undefined;
+      const res = await (lease ? API.platformEngineAnalysis(platform, sessionId, kind, token, lease)
+        : API.platformEngineAnalysis(platform, sessionId, kind, token));
       // Always ask the platform for its actual balance after a call, including a
       // discarded old-position answer. Old accounts cannot overwrite new badges.
       void refreshItemCounts();

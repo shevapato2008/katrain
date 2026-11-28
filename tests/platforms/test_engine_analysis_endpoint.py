@@ -7,17 +7,15 @@ the endpoint-boundary cases, and additionally exercises the REAL PlatformManager
 session_id -> game_id resolution (the mapping logic this task adds) with a stub
 adapter, so that logic isn't mocked away.
 
-Task 10 (G5/M7/M8) additionally covers the 支招 (options) -> physical board white-LED
-hint tie-in: a successful `kind=="options"` result blinks `show_hint` on the
-PhysicalPlayOrchestrator IFF the vision session is bound to this session_id AND the
-game's current_node hasn't changed across the (slow) analysis await -- see
-`_build_app_with_board` / `FakeOrchestrator` / `FakeSession` below.
+The physical options tests verify device revision, session binding, and the
+core-to-sensor coordinate conversion of authorized ranked hints.
 """
 
 import dataclasses
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -86,6 +84,9 @@ class FakeManager:
     def get_adapter(self, name):
         return self._adapter
 
+    def get_game_context(self, session_id):
+        return getattr(self, "_hint_context", None)
+
 
 def _build_app(manager):
     app = create_app(enable_engine=False)
@@ -95,7 +96,9 @@ def _build_app(manager):
 
 
 def _client(app):
-    return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+    return AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://127.0.0.1:8081", headers={"Origin": "http://127.0.0.1:8081"}
+    )
 
 
 # --- success per kind -------------------------------------------------------- #
@@ -344,15 +347,25 @@ class FakeOrchestrator:
     def raise_on_show_hint(self, exc):
         self._raise = exc
 
-    def show_hint(self, points):
+    async def show_ranked_hint(self, points, *, position_is_current, **kwargs):
         if self._raise is not None:
             raise self._raise
+        assert position_is_current()
         self.shown = points
+        return True
 
 
 class FakeVision:
+    expected_revision = 1
+
     def __init__(self, bound_session_id=None):
         self.bound_session_id = bound_session_id
+
+    def capture_binding_source(self, session_id, session):
+        return session_id
+
+    def source_is_current(self, source):
+        return self.bound_session_id == source
 
 
 class _FakeNode:
@@ -361,6 +374,9 @@ class _FakeNode:
 
 class FakeGame:
     board_size = (19, 19)
+    game_id = "platform-game"
+    stones = ()
+    end_result = None
 
     def __init__(self):
         self.current_node = _FakeNode()
@@ -371,11 +387,16 @@ class FakeGame:
 
 
 class FakeKatrainForBoard:
+    analysis_allowed = True
+
     def __init__(self):
         self.game = FakeGame()
+        self.ai_ladder_commit_lock = threading.RLock()
 
 
 class FakeSessionForBoard:
+    user_id = 1
+
     def __init__(self):
         self.katrain = FakeKatrainForBoard()
         self.lock = threading.Lock()
@@ -393,6 +414,9 @@ class FakeBoardSessionManager:
 
 def _build_app_with_board(manager, vision=None, orchestrator=None, session=None, session_manager=None):
     app = _build_app(manager)
+    if isinstance(manager, FakeManager):
+        manager._hint_context = PlatformGameContext("sess-1", "golaxy", "engine-1", is_engine=True)
+    app.state.geometry = SimpleNamespace(points=SimpleNamespace(shape=(19, 19, 2)))
     app.state.vision = vision
     app.state.physical_play = orchestrator
     app.state.session_manager = session_manager if session_manager is not None else FakeBoardSessionManager(session)
@@ -415,6 +439,20 @@ def _options_result_two_candidates():
     )
 
 
+def _options_request(session):
+    game = session.katrain.game
+    return {
+        "session_id": "sess-1",
+        "kind": "options",
+        "lamps": {
+            "channel": str(uuid4()),
+            "revision": 1,
+            "game_id": game.game_id,
+            "current_node_id": id(game.current_node),
+        },
+    }
+
+
 @pytest.mark.asyncio
 async def test_options_bound_and_unchanged_shows_hint_gold_standard():
     session = FakeSessionForBoard()
@@ -426,7 +464,7 @@ async def test_options_bound_and_unchanged_shows_hint_gold_standard():
     async with _client(app) as ac:
         r = await ac.post(
             "/api/v1/platforms/golaxy/engine/analysis",
-            json={"session_id": "sess-1", "kind": "options"},
+            json=_options_request(session),
         )
     assert r.status_code == 200, r.text
     assert r.json()["ok"] is True
@@ -451,7 +489,7 @@ async def test_options_position_changed_during_await_drops_hint():
     async with _client(app) as ac:
         r = await ac.post(
             "/api/v1/platforms/golaxy/engine/analysis",
-            json={"session_id": "sess-1", "kind": "options"},
+            json=_options_request(session),
         )
     assert r.status_code == 200, r.text
     assert r.json()["ok"] is True  # analysis result unaffected by the dropped hint
@@ -474,7 +512,7 @@ async def test_options_rebound_to_other_session_during_await_drops_hint():
     async with _client(app) as ac:
         r = await ac.post(
             "/api/v1/platforms/golaxy/engine/analysis",
-            json={"session_id": "sess-1", "kind": "options"},
+            json=_options_request(session),
         )
     assert r.status_code == 200, r.text
     assert orchestrator.shown is None
@@ -491,7 +529,7 @@ async def test_options_unbound_session_no_hint():
     async with _client(app) as ac:
         r = await ac.post(
             "/api/v1/platforms/golaxy/engine/analysis",
-            json={"session_id": "sess-1", "kind": "options"},
+            json=_options_request(session),
         )
     assert r.status_code == 200, r.text
     assert orchestrator.shown is None
@@ -524,7 +562,7 @@ async def test_options_no_orchestrator_present_no_crash():
     async with _client(app) as ac:
         r = await ac.post(
             "/api/v1/platforms/golaxy/engine/analysis",
-            json={"session_id": "sess-1", "kind": "options"},
+            json=_options_request(session),
         )
     assert r.status_code == 200, r.text
     assert r.json()["ok"] is True
@@ -541,7 +579,7 @@ async def test_options_quota_exhausted_7003_no_hint_and_no_crash():
     async with _client(app) as ac:
         r = await ac.post(
             "/api/v1/platforms/golaxy/engine/analysis",
-            json={"session_id": "sess-1", "kind": "options"},
+            json=_options_request(session),
         )
     assert r.status_code == 200, r.text
     assert r.json() == {"ok": False, "reason": "insufficient", "kind": "options"}
@@ -560,7 +598,7 @@ async def test_options_show_hint_raises_does_not_break_response():
     async with _client(app) as ac:
         r = await ac.post(
             "/api/v1/platforms/golaxy/engine/analysis",
-            json={"session_id": "sess-1", "kind": "options"},
+            json=_options_request(session),
         )
     assert r.status_code == 200, r.text
     body = r.json()
@@ -606,9 +644,7 @@ def _judge_app(winner="B", delta=6):
 
 async def _post_judge(app):
     async with _client(app) as ac:
-        return await ac.post(
-            "/api/v1/platforms/golaxy/engine/analysis", json={"session_id": "sess-1", "kind": "judge"}
-        )
+        return await ac.post("/api/v1/platforms/golaxy/engine/analysis", json={"session_id": "sess-1", "kind": "judge"})
 
 
 @pytest.mark.asyncio
@@ -711,7 +747,8 @@ async def test_judge_undecided_points_blink_in_vision_frame(monkeypatch):
     app, mgr, _session = _judge_app(winner="U", delta=0)
     mgr.engine_analysis.return_value = JudgeAnalysis(
         ownership=[JudgePoint(col=3, row=15, owner="U"), JudgePoint(col=4, row=4, owner="B")],
-        winner="U", delta=0,
+        winner="U",
+        delta=0,
     )
     attention = SimpleNamespace(show_attention=MagicMock(), clear_attention=MagicMock())
     app.state.physical_play = attention
@@ -731,7 +768,9 @@ async def test_judge_with_no_undecided_points_clears_attention(monkeypatch):
     monkeypatch.setattr(server, "_record_platform_engine_game", AsyncMock())
     app, mgr, _session = _judge_app(winner="U", delta=0)
     mgr.engine_analysis.return_value = JudgeAnalysis(
-        ownership=[JudgePoint(col=3, row=15, owner="B")], winner="U", delta=0,
+        ownership=[JudgePoint(col=3, row=15, owner="B")],
+        winner="U",
+        delta=0,
     )
     attention = SimpleNamespace(show_attention=MagicMock(), clear_attention=MagicMock())
     app.state.physical_play = attention

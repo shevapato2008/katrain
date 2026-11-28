@@ -280,7 +280,7 @@ export type EngineAnalysisData =
   | { sequence: AnalysisPoint[]; winrate: number; delta: number } // variation
   | { ownership: JudgePoint[]; winner: string; delta: number }; // judge
 export type EngineAnalysisResponse =
-  | { ok: true; kind: "area" | "options" | "judge" | "variation"; data: EngineAnalysisData; ended?: boolean; state?: GameState }
+  | { ok: true; kind: "area" | "options" | "judge" | "variation"; data: EngineAnalysisData; ended?: boolean; state?: GameState; physical_lamps?: boolean }
   | { ok: false; reason: "insufficient"; kind: string };
 // Remaining metered-道具 counts for the analysis-button badges. Each is a
 // number, or null when the platform didn't report it (render as "unknown",
@@ -446,7 +446,12 @@ export interface HintMove {
   visits: number | null;
   recommendation?: number | null;
 }
-export interface HintResponse { moves: HintMove[]; engine: string; timeout_s: number; }
+export interface HintLease { channel: string; revision: number; }
+export interface LiveHintLease extends HintLease { game_id: string; current_node_id: number; }
+export type HintSource =
+  | { kind: 'paid'; session_id: string; position_key: string; operation_id: string; lease: LiveHintLease }
+  | { kind: 'personal' | 'professional'; report_id: number; move_number: number; lease: HintLease };
+export interface HintResponse { moves: HintMove[]; engine: string; timeout_s: number; physical_lamps?: boolean; }
 
 // Thrown by apiPost on a non-2xx HTTP response. Carries the numeric `status` so callers
 // can distinguish a genuine server-side rejection (e.g. a 409 on a stale/consumed token)
@@ -895,12 +900,12 @@ export const API = {
     apiPost("/api/v1/vision/engine-move/cancel", { session_id: sessionId, recovery_token: recoveryToken }, token),
 
   // AI Hint API (free games only)
-  hint: (sessionId: string, topN?: number): Promise<HintResponse> =>
-    apiPost("/api/v1/hint", { session_id: sessionId, top_n: topN ?? null }) as Promise<HintResponse>,
-  hintShow: (points: [number, number][]): Promise<{ ok: boolean }> =>
-    apiPost("/api/v1/hint/show", { points }) as Promise<{ ok: boolean }>,
-  hintDismiss: (): Promise<{ ok: boolean }> =>
-    apiPost("/api/v1/hint/dismiss", {}) as Promise<{ ok: boolean }>,
+  hint: (sessionId: string, topN?: number, lamps?: LiveHintLease): Promise<HintResponse> =>
+    apiPost("/api/v1/hint", { session_id: sessionId, top_n: topN ?? null, lamps }),
+  hintShow: (source: HintSource, token?: string | null): Promise<{ ok: boolean; physical_lamps?: boolean }> =>
+    apiPost("/api/v1/hint/show", source, token),
+  hintDismiss: (lease: HintLease, token?: string | null): Promise<{ ok: boolean; physical_lamps?: boolean }> =>
+    apiPost("/api/v1/hint/dismiss", lease, token),
 
   logout: async (token?: string): Promise<any> => {
     const request: RequestInit = { method: "POST" };
@@ -941,8 +946,9 @@ export const API = {
     sessionId: string,
     kind: "area" | "options" | "judge" | "variation",
     token: string | null | undefined,
+    lamps?: LiveHintLease,
   ): Promise<EngineAnalysisResponse> =>
-    apiPost(`/api/v1/platforms/${platform}/engine/analysis`, { session_id: sessionId, kind }, token),
+    apiPost(`/api/v1/platforms/${platform}/engine/analysis`, { session_id: sessionId, kind, lamps }, token),
   platformEngineItems: async (platform: string, token: string | null | undefined): Promise<EngineItemCounts> => {
     const response = await fetch(`/api/v1/platforms/${platform}/engine/items`, {
       headers: authHeaders(token),

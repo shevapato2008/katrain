@@ -1,3 +1,4 @@
+import { usePhysicalReportHint } from '../hooks/usePhysicalHint';
 import { interpolate } from '../utils/interpolate';
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
@@ -38,6 +39,7 @@ export default function KifuReportDetailPage() {
   const [reload, setReload] = useState(0);
   const [variation, setVariation] = useState<{ id: number | null; position: number; move: string } | null>(null);
   const [showAiMarkers, setShowAiMarkers] = useState(true);
+  const [explicitHintAlbum, setExplicitHintAlbum] = useState<number | null>(null);
   const [showMoveNumbers, setShowMoveNumbers] = useState(true);
   const [showTerritory, setShowTerritory] = useState(false);
   const [tryMoveMode, setTryMoveMode] = useState(false);
@@ -97,6 +99,9 @@ export default function KifuReportDetailPage() {
   })), [detail, analysisByMove]);
   const activeMove = variation?.id === id && variation.position === at
     && currentAnalysis?.top_moves.some((move) => move.move === variation.move) ? variation.move : null;
+  usePhysicalReportHint('professional', id, at,
+    id != null && explicitHintAlbum === id && showAiMarkers && detail?.status === 'completed'
+      && !!parsed && candidates.ranked.length > 0 && !tryMoveMode && !activeMove);
   const pvMoves = currentAnalysis?.top_moves.find((move) => move.move === activeMove)?.pv ?? null;
   useEffect(() => { setTryMoveMode(false); setTryMoves([]); setVariation(null); }, [id]);
   useEffect(() => { setTryMoves([]); setVariation(null); }, [at]);
@@ -193,7 +198,7 @@ export default function KifuReportDetailPage() {
           actions={(<>
             <button type="button" aria-pressed={tryMoveMode} onClick={() => { setTryMoveMode((value) => !value); setTryMoves([]); setVariation(null); }}><Icon name="hand-pointing" />{t('report:try', '试下')}</button>
             <button type="button" aria-pressed={showTerritory} disabled={!currentAnalysis?.ownership} onClick={() => setShowTerritory((value) => !value)}><Icon name="map-trifold" />{t('report:territory', '领地')}</button>
-            <button type="button" aria-pressed={showAiMarkers} onClick={() => setShowAiMarkers((value) => !value)}><Icon name="lightbulb" />{t('Advice', '支招')}</button>
+            <button type="button" aria-pressed={showAiMarkers} onClick={() => { setExplicitHintAlbum(!showAiMarkers ? id : null); setShowAiMarkers(!showAiMarkers); }}><Icon name="lightbulb" />{t('Advice', '支招')}</button>
             <PhysicalBoardButton source={`kifu_${album.id}`} name={title} sgf={album.sgf_content} boardSize={boardSize} />
           </>)}
           toggles={(<>

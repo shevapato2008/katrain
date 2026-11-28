@@ -71,46 +71,50 @@ def current_position_sgf(runtime):
 
 
 def session_position_sgf(session, user, *, profile=None, expected_position_key=None):
+    # Preserve the session -> runtime lock order when taking a cursor snapshot.
+    with session.lock, session.katrain.ai_ladder_commit_lock:
+        return locked_session_position_sgf(session, user, profile=profile, expected_position_key=expected_position_key)
+
+
+def locked_session_position_sgf(session, user, *, profile=None, expected_position_key=None):
+    """Check live analysis authorization and serialize under the caller's session/runtime locks."""
     from katrain.web.core.billing_input import canonical_analysis_input
     from katrain.web.core.ranked_session_guard import guard_ai_ladder_ranked_session
 
-    # Preserve the request-side session -> runtime lock order. AI commits and
-    # navigation use the latter; session.lock alone cannot freeze the cursor.
-    with session.lock, session.katrain.ai_ladder_commit_lock:
-        owners = {getattr(session, key, None) for key in ("owner_user_id", "user_id", "player_b_id", "player_w_id")}
-        if user is None or user.id not in owners:
-            raise HTTPException(403, detail="Position analysis is restricted to a session participant")
-        guard_ai_ladder_ranked_session(session, "paid-position")
-        runtime = session.katrain
-        if (
-            not runtime.analysis_allowed
-            or getattr(runtime, "game_type", "free") != "free"
-            or getattr(session, "bot_game", False) is True
-            or getattr(runtime, "pvp_bot_session", False) is True
-        ):
-            raise HTTPException(403, detail="Position analysis is unavailable in this game")
-        play_request = profile is not None and getattr(session, "mode", "play") == "play"
-        if play_request and profile != "normal":
+    owners = {getattr(session, key, None) for key in ("owner_user_id", "user_id", "player_b_id", "player_w_id")}
+    if user is None or user.id not in owners:
+        raise HTTPException(403, detail="Position analysis is restricted to a session participant")
+    guard_ai_ladder_ranked_session(session, "paid-position")
+    runtime = session.katrain
+    if (
+        not runtime.analysis_allowed
+        or getattr(runtime, "game_type", "free") != "free"
+        or getattr(session, "bot_game", False) is True
+        or getattr(runtime, "pvp_bot_session", False) is True
+    ):
+        raise HTTPException(403, detail="Position analysis is unavailable in this game")
+    play_request = profile is not None and getattr(session, "mode", "play") == "play"
+    if play_request and profile != "normal":
+        raise HTTPException(
+            403,
+            detail={"code": "position_profile_unavailable", "message": "Play analysis requires the normal profile"},
+        )
+    if play_request and not expected_position_key:
+        raise HTTPException(409, detail={"code": "position_changed", "message": "Session position changed"})
+    # Capture immutable input in the same snapshot as eligibility and key.
+    try:
+        sgf = current_position_sgf(runtime)
+        if play_request:
+            position_key = canonical_analysis_input(sgf, "position", "normal")["fingerprint"]
+    except ValueError:
+        if play_request:
             raise HTTPException(
-                403,
-                detail={"code": "position_profile_unavailable", "message": "Play analysis requires the normal profile"},
-            )
-        if play_request and not expected_position_key:
-            raise HTTPException(409, detail={"code": "position_changed", "message": "Session position changed"})
-        # Capture immutable input in the same snapshot as eligibility and key.
-        try:
-            sgf = current_position_sgf(runtime)
-            if play_request:
-                position_key = canonical_analysis_input(sgf, "position", "normal")["fingerprint"]
-        except ValueError:
-            if play_request:
-                raise HTTPException(
-                    409, detail={"code": "position_changed", "message": "Session position changed"}
-                ) from None
-            raise
-        if play_request and position_key != expected_position_key:
-            raise HTTPException(409, detail={"code": "position_changed", "message": "Session position changed"})
-        return sgf
+                409, detail={"code": "position_changed", "message": "Session position changed"}
+            ) from None
+        raise
+    if play_request and position_key != expected_position_key:
+        raise HTTPException(409, detail={"code": "position_changed", "message": "Session position changed"})
+    return sgf
 
 
 def paid_engine_client():
@@ -142,6 +146,7 @@ def operation_receipt(db, op, *, now=None):
         "state": state,
         "source": op.source,
         "profile": op.profile,
+        "fingerprint": op.fingerprint,
         "units": op.units,
         "wallet_credits": op.units if op.source == "wallet" else 0,
         "catalog_version": op.catalog_version,

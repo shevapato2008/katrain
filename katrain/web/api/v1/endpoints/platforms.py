@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import math
 import random
@@ -13,6 +14,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, field_validator
 
 from katrain.web.api.v1.endpoints.auth import get_current_user, require_writable_user
+from katrain.web.api.v1.endpoints.ranked_hints import LiveHintLease, begin_hint, capture_live_position, deliver_hint
+from katrain.web.core.ranked_hint_ingress import ranked_points
 from katrain.web.models import User
 
 logger = logging.getLogger("katrain_web")
@@ -216,68 +219,55 @@ class EngineAnalysisRequest(BaseModel):
 
     session_id: str
     kind: Literal["area", "options", "judge", "variation"]
+    lamps: LiveHintLease | None = None
 
 
-def _hint_position_token(app_state, session_id: str) -> Optional[int]:
-    """Task 10 (G5/M7/M8): if `session_id` is currently bound to the vision-driven
-    physical board AND an orchestrator is present, return the game's current_node
-    identity as a position token — the caller re-checks this after the (slow)
-    analysis await so a stale 支招 result can never blink LEDs on a position the
-    board has since moved past. Returns None when there is no physical board
-    tie-in to gate against (no orchestrator, no vision, or a different/no session
-    bound), which the caller treats as "never show a hint"."""
-    orchestrator = getattr(app_state, "physical_play", None)
-    vision = getattr(app_state, "vision", None)
-    if orchestrator is None or vision is None or vision.bound_session_id != session_id:
-        return None
-    manager = app_state.session_manager
+def _hint_position_token(request, platform, req, user):
+    state = request.app.state
+    pm = state.platform_manager
     try:
-        session = manager.get_session(session_id)
+        session = state.session_manager.get_session(req.session_id)
     except KeyError:
+        raise HTTPException(status_code=404, detail="Session not found") from None
+    context = pm.get_game_context(req.session_id)
+    if context is None or not context.is_engine or context.platform != platform or session.user_id != user.id:
+        raise HTTPException(status_code=404, detail="No engine game for session")
+    with session.lock, session.katrain.ai_ladder_commit_lock:
+        position = capture_live_position(state, req.session_id, session, req.lamps)
+
+    if position.binding is None:
         return None
-    with session.lock:
-        return id(session.katrain.game.current_node)
+    intent = begin_hint(request, user, req.lamps, ("live", req.session_id, req.lamps.game_id))
+    return intent, position, context
 
 
-def _maybe_show_hint(app_state, session_id: str, position_token: Optional[int], result) -> None:
-    """Blink the physical board's white 支招 hint LEDs on a successful `options`
-    result, gated on the position token captured before the analysis await.
-    Re-resolves orchestrator/vision/session fresh (rather than reusing captured
-    references) so a rebind during the await is caught too. LED/IPC failures are
-    swallowed — the paid analysis result must still reach the tablet."""
-    if position_token is None:
-        return
-    orchestrator = getattr(app_state, "physical_play", None)
-    vision = getattr(app_state, "vision", None)
-    if orchestrator is None or vision is None or vision.bound_session_id != session_id:
-        logger.debug("支招 hint dropped: session %s no longer bound", session_id)
-        return
-    manager = app_state.session_manager
-    try:
-        session = manager.get_session(session_id)
-    except KeyError:
-        return
-    try:
-        with session.lock:
-            if id(session.katrain.game.current_node) != position_token:
-                logger.debug("支招 hint dropped: position changed for session %s", session_id)
-                return
-            board_size = session.katrain.game.board_size[0]
-        # `Candidate.row`/`.col` are decoded from Golaxy into the SAME (col, row)
-        # space as gameState.stones/last_move -- i.e. core/GTP frame, row 0 = BOTTOM
-        # (Board.tsx renders candidates via gridToCanvas(c.col, c.row) whose
-        # invertedY = boardSize-1-y puts core row 0 at the canvas bottom, with the
-        # explicit "NO flip: same (col,row) space as gameState.stones" comment).
-        # show_hint/the LED chain expect vision frame, row 0 = TOP (see
-        # physical_play_orchestrator.py's game_state_stones_to_board /
-        # _setup_cells_from_state, both `vision_row = board_size - 1 - core_row`) --
-        # so flip here, matching every other core->LED path. Without the flip these
-        # hint LEDs light the vertical mirror of what the screen circles.
-        points = [(board_size - 1 - c.row, c.col) for c in result.candidates]
-        if points:
-            orchestrator.show_hint(points)
-    except Exception:
-        logger.exception("show_hint failed for session %s (LED/IPC error ignored)", session_id)
+async def _maybe_show_hint(request, platform, user, token, result) -> bool:
+    if token is None:
+        return False
+    intent, position, context = token
+    state = request.app.state
+    pm = state.platform_manager
+
+    def is_current():
+        try:
+            require_platform_owner(platform, request, user)
+        except HTTPException:
+            return False
+        adapter = pm.get_adapter(platform)
+        return (
+            adapter is not None
+            and adapter.is_connected
+            and pm.get_game_context(position.session_id) is context
+            and not context.is_pending
+            and position.is_current(state)
+        )
+
+    points = ranked_points(
+        ((candidate.col, candidate.row) for candidate in result.candidates),
+        size=position.size,
+        occupied=position.occupied,
+    )
+    return await deliver_hint(request, intent, points, is_current)
 
 
 def _judge_result(winner: str, delta) -> Optional[str]:
@@ -720,11 +710,10 @@ async def engine_analysis(
         raise HTTPException(status_code=400, detail=f"{platform} does not support engine play")
     from katrain.web.platforms.golaxy.engine_client import QuotaExhausted
 
-    # Task 10 (G5/M7/M8): capture the position token BEFORE the (slow) analysis
-    # tunnel call so a concurrent move/undo/rebind during the await can be
-    # detected afterward. Only "options" ever shows a hint, so skip the lock
-    # acquisition for the other kinds.
-    position_token = _hint_position_token(request.app.state, req.session_id) if req.kind == "options" else None
+    # Capture the physical position before quota is used by the analysis tunnel.
+    position_token = (
+        _hint_position_token(request, platform, req, user) if req.kind == "options" and req.lamps is not None else None
+    )
     judge_session = judge_game = judge_node = judge_context = None
     if req.kind == "judge":
         try:
@@ -747,8 +736,9 @@ async def engine_analysis(
             return {"ok": False, "reason": "insufficient", "kind": req.kind}
         except KeyError:
             raise HTTPException(status_code=404, detail=f"No engine game for session {req.session_id}")
-        if req.kind == "options":
-            _maybe_show_hint(request.app.state, req.session_id, position_token, result)
+        if req.kind == "options" and req.lamps is not None:
+            shown = await _maybe_show_hint(request, platform, user, position_token, result)
+            return {"ok": True, "kind": req.kind, "data": dataclasses.asdict(result), "physical_lamps": shown}
 
         if req.kind == "judge":
             terminal_result = _judge_result(result.winner, result.delta)
@@ -777,8 +767,6 @@ async def engine_analysis(
                 await _record_platform_engine_game(judge_session, request.app, user)
                 await pm.end_platform_game(judge_context.remote_game_id, terminal_result)
             _maybe_show_judge_attention(request.app.state, req.session_id, result, board_size)
-            import dataclasses
-
             return {
                 "ok": True,
                 "kind": req.kind,
@@ -786,8 +774,6 @@ async def engine_analysis(
                 "ended": terminal_result is not None,
                 "state": state,
             }
-
-        import dataclasses
 
         return {"ok": True, "kind": req.kind, "data": dataclasses.asdict(result)}
 

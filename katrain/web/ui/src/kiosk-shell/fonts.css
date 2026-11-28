@@ -6,7 +6,8 @@
  * 分工(规范 §9,Fan 2026-07-26 拍板):
  *   「智星盒」三字 → 龙藏行楷
  *   中文默认      → 霞鹜文楷;设置可选 CNS 楷体、阿里妈妈刀隶体、Noto 黑体
- *   拉丁与数字    → Geist Sans / Newsreader
+ *   ASCII 数字    → American Typewriter Condensed（本机字库）
+ *   拉丁及数字回退 → Geist Sans / Newsreader
  *   等宽          → JetBrains Mono(与 Anthropic 官网同款)
  *
  * 中西文怎么分开的:**靠字体栈回退,不靠同族内的声明顺序**。
@@ -22,6 +23,25 @@
  * 为什么必须自托管:板子(RK3562 / Debian 11)上 PingFang SC、Songti SC、**Kaiti SC
  * 一个都没有**(macOS-only)。楷体尤其:系统里根本没有可回退的楷,不自托管就是没有。
  */
+
+/* Local-only until the matching face is licensed and provisioned for the RK device. */
+@font-face {
+  font-family: "SmartBox Digits";
+  src: local("AmericanTypewriter-Condensed"), local("American Typewriter Condensed");
+  font-style: normal;
+  font-weight: 100 500;
+  font-display: swap;
+  unicode-range: U+0030-0039;
+}
+
+@font-face {
+  font-family: "SmartBox Digits";
+  src: local("AmericanTypewriter-CondensedBold"), local("American Typewriter Condensed Bold");
+  font-style: normal;
+  font-weight: 600 900;
+  font-display: swap;
+  unicode-range: U+0030-0039;
+}
 
 /* ================= SmartBox Kai —— 所有中文 ================= *
  * 霞鹜文楷 LXGW WenKai(SIL OFL 1.1),为屏幕正文设计的楷(基于 Klee One),

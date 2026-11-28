@@ -72,7 +72,7 @@ export function AccessPrompt({ open, surface, status, feature, onPrimary, onBack
     slotProps={{
       backdrop: { sx: { backgroundColor: 'rgba(7,14,10,.42)' } },
       paper: { className: 'access-dialog', style: { fontFamily: surface === 'kiosk'
-        ? '"SmartBox Serif", var(--kiosk-cjk-font, "SmartBox Kai"), "SmartBox Kai", serif'
+        ? 'var(--kiosk-digit-font, "SmartBox Digits"), "SmartBox Serif", var(--kiosk-cjk-font, "SmartBox Kai"), "SmartBox Kai", serif'
         : theme.typography.fontFamily } },
     }}
   >

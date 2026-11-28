@@ -393,11 +393,12 @@ export function drawCoordinates(
   boardSize: number,
   coordColor?: string,
   boardStyle: BoardStyleId | string = getActiveBoardStyle(),
+  digitFont = '',
 ): void {
   const letters = "ABCDEFGHJKLMNOPQRSTUVWXYZ".split(""); // Skip I
   const palette = getBoardStylePalette(boardStyle);
   ctx.fillStyle = coordColor || palette.coordColor;
-  ctx.font = `600 ${Math.max(12, layout.gridSize * 0.45)}px 'IBM Plex Mono', monospace`;
+  ctx.font = `600 ${Math.max(12, layout.gridSize * 0.45)}px ${digitFont}'IBM Plex Mono', monospace`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
 

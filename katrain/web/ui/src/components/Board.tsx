@@ -1,4 +1,5 @@
 import { drawStoneSprite, loadBoardImages, stoneImage } from './board/boardUtils';
+import { useKioskCanvasDigits } from '../kiosk/typography/useKioskCanvasDigits';
 import { getBoardStylePalette, useBoardAppearance } from './board/stoneAppearance';
 import React, { useEffect, useRef, useState } from 'react';
 import { type GameState, type HintMove } from '../api';
@@ -110,6 +111,7 @@ const Board: React.FC<BoardProps> = ({
   previewMove = null, interactionDisabled = false,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const digitFont = useKioskCanvasDigits(canvasRef);
   const containerRef = useRef<HTMLDivElement>(null);
   const imagesRef = useRef<Record<string, HTMLImageElement>>({});
   const [canvasSize, setCanvasSize] = useState(800);
@@ -195,7 +197,7 @@ const Board: React.FC<BoardProps> = ({
       const interval = setInterval(renderBoard, 100);
       return () => clearInterval(interval);
     }
-  }, [gameState, analysisToggles, canvasSize, engineOverlay, hintMoves, rankedCandidates, externalRulers, suppressEndResultOverlay, imagesReady, assetsVersion, boardStyle, stoneStyle, previewMove, interactionDisabled]);
+  }, [gameState, analysisToggles, canvasSize, engineOverlay, hintMoves, rankedCandidates, externalRulers, suppressEndResultOverlay, imagesReady, assetsVersion, boardStyle, stoneStyle, previewMove, interactionDisabled, digitFont]);
 
   const boardLayout = (canvas: HTMLCanvasElement, boardSize: number) => {
     const m = externalRulers ? 0.5 : 1.5;
@@ -311,7 +313,7 @@ const Board: React.FC<BoardProps> = ({
             
             if (prob > 0.01) {
               ctx.fillStyle = polOrder >= 3 ? "black" : "white";
-              ctx.font = `${Math.max(6, layout.gridSize * 0.2)}px sans-serif`;
+              ctx.font = `${Math.max(6, layout.gridSize * 0.2)}px ${digitFont}sans-serif`;
               ctx.fillText(`${(prob * 100).toFixed(0)}%`, pos.x, pos.y);
             }
           }
@@ -390,13 +392,13 @@ const Board: React.FC<BoardProps> = ({
         const fontSize = Math.max(7, layout.gridSize * 0.28);
 
         // Top line: Winrate (Monospace for precision)
-        ctx.font = `bold ${fontSize}px 'IBM Plex Mono', monospace`;
+        ctx.font = `bold ${fontSize}px ${digitFont}'IBM Plex Mono', monospace`;
         ctx.fillStyle = mainTextColor;
         const winrateText = typeof move.winrate === 'number' ? (move.winrate * 100).toFixed(1) : `${index + 1}`;
         ctx.fillText(winrateText, pos.x, pos.y - layout.gridSize * 0.12);
 
         // Bottom line: Visits or Score Lead (Sans-serif for reference)
-        ctx.font = `600 ${fontSize}px 'Manrope', sans-serif`;
+        ctx.font = `600 ${fontSize}px ${digitFont}'Manrope', sans-serif`;
         ctx.fillStyle = secondaryTextColor;
         const rawScoreLead = move.score_lead ?? move.scoreLead;
         const subText = typeof move.visits === 'number'
@@ -429,7 +431,7 @@ const Board: React.FC<BoardProps> = ({
       if (analysisToggles.numbers) {
         ctx.fillStyle = player === "B" ? "white" : "black";
         // Larger font size for better readability
-        ctx.font = `bold ${Math.max(11, layout.gridSize * 0.38)}px sans-serif`;
+        ctx.font = `bold ${Math.max(11, layout.gridSize * 0.38)}px ${digitFont}sans-serif`;
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         // Use the actual move number from backend if available, fallback to index+1
@@ -456,7 +458,7 @@ const Board: React.FC<BoardProps> = ({
     if (rankedCandidates) {
       for (const { coords, rank } of rankedCandidates) {
         const pos = gridToCanvas(layout, coords[0], coords[1], boardSize);
-        drawRankedCandidate(ctx, pos.x, pos.y, layout.gridSize, rank);
+        drawRankedCandidate(ctx, pos.x, pos.y, layout.gridSize, rank, digitFont);
       }
     }
 
@@ -477,7 +479,7 @@ const Board: React.FC<BoardProps> = ({
         ctx.stroke();
 
         ctx.fillStyle = rankPalette ? rankPalette.textMain : "rgba(238,243,241,0.92)";
-        ctx.font = `bold ${Math.max(9, layout.gridSize * 0.32)}px sans-serif`;
+        ctx.font = `bold ${Math.max(9, layout.gridSize * 0.32)}px ${digitFont}sans-serif`;
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.fillText(`${(c.prob * 100).toFixed(0)}`, pos.x, pos.y);
@@ -517,7 +519,7 @@ const Board: React.FC<BoardProps> = ({
         ctx.stroke();
 
         ctx.fillStyle = stoneColor === 'B' ? "#fff" : "#111";
-        ctx.font = `bold ${Math.max(9, layout.gridSize * 0.34)}px sans-serif`;
+        ctx.font = `bold ${Math.max(9, layout.gridSize * 0.34)}px ${digitFont}sans-serif`;
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.fillText(`${index + 1}`, pos.x, pos.y);
@@ -614,7 +616,7 @@ const Board: React.FC<BoardProps> = ({
       // Text
       ctx.fillStyle = "white";
       const fontSize = layout.gridSize * 1.2;
-      ctx.font = `bold ${fontSize}px sans-serif`;
+      ctx.font = `bold ${fontSize}px ${digitFont}sans-serif`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
 
@@ -677,7 +679,7 @@ const Board: React.FC<BoardProps> = ({
     const letters = "ABCDEFGHJKLMNOPQRSTUVWXYZ".split("");
     const palette = getBoardStylePalette(boardStyle);
     ctx.fillStyle = palette.coordColor;
-    ctx.font = `600 ${Math.max(12, layout.gridSize * 0.45)}px 'IBM Plex Mono', monospace`;
+    ctx.font = `600 ${Math.max(12, layout.gridSize * 0.45)}px ${digitFont}'IBM Plex Mono', monospace`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
 

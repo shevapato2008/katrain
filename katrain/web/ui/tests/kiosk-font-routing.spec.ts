@@ -4,7 +4,7 @@ import { expect, test, type Page } from '@playwright/test';
  * 字体路由闸 —— 问浏览器「这段字你最后用哪个字体画的」,不看 CSS 写得对不对。
  *
  * 规范 §9(`kiosk-shell-spec.md:609/634/1141`)把字族定死:「智星盒」三字 = 龙藏行楷、
- * **其余所有中文 = 霞鹜文楷**、拉丁与数字 = Geist / Newsreader、等宽 = JetBrains Mono。
+ * **其余所有中文 = 霞鹜文楷**、拉丁 = Geist / Newsreader、等宽 = JetBrains Mono。Kiosk 的 ASCII 数字优先走本机 Condensed 面。
  * 中西文靠**栈的回退**分开:拉丁面带显式 latin `unicode-range`,中文码点在那儿匹配不到面,
  * 自然落到下一族 "SmartBox Kai"。
  *
@@ -29,6 +29,8 @@ const stubAuth = async (page: Page) => {
     localStorage.setItem('token', 'kiosk-font-gate-token');
     localStorage.setItem('katrain_language', 'cn');
   });
+  await page.route('**/api/v1/kiosk-preferences/typography', route =>
+    route.fulfill({ json: { font: 'wenkai', size: 'large' } }));
   await page.route('**/api/v1/auth/me', (route) => route.fulfill({
     json: { id: 1, username: 'tester', rank: '5段', credits: 0 },
   }));
@@ -63,7 +65,7 @@ const platformFonts = async (page: Page): Promise<{ fonts: PlatformFont[]; probe
         .trim();
       if (!own) continue;
       const box = el.getBoundingClientRect();
-      if (box.width === 0 || box.height === 0) continue; // 画不出来的不算
+      if (box.width === 0 || box.height === 0 || box.top >= innerHeight || box.bottom <= 0) continue; // 画不出来的不算
       el.setAttribute('data-fontprobe', String(index));
       index += 1;
     }
@@ -110,6 +112,7 @@ const RETIRED_CJK = ['Noto Sans SC', 'Noto Serif SC', 'Hanken Grotesk', 'Instrum
 const SYSTEM_CJK = ['PingFang', 'Heiti', 'Songti', 'STSong', 'STHeiti', 'Hiragino', 'Kaiti', 'STKaiti'];
 
 const assertFontRouting = async (page: Page, screen: string) => {
+  await expect(page.getByTestId('clock')).toBeVisible();
   const { fonts, probed } = await platformFonts(page);
   const shown = `${describeFonts(fonts)}(探了 ${probed} 个带字元素)`;
   // 一个都没探到 = 这一屏根本没渲染出来。没有这条,下面每一条都会以「没有违规」的姿态变绿。
@@ -127,9 +130,9 @@ const assertFontRouting = async (page: Page, screen: string) => {
     expect(has(fonts, family), `${screen}:掉到系统字 ${family} —— 板子上没有这个字,实际命中 ${shown}`).toBe(false);
   }
 
-  // ③ 拉丁与数字走拉丁族。缺了它,「中文全对」可能是因为 Kai 被提到了栈首、连 ASCII 一起抢走。
+  // ③ 拉丁字母走拉丁族。缺了它,「中文全对」可能是因为 Kai 被提到了栈首、连 ASCII 一起抢走。
   const latin = has(fonts, 'Geist') || has(fonts, 'Newsreader') || has(fonts, 'JetBrains');
-  expect(latin, `${screen}:拉丁与数字没走 Geist / Newsreader / JetBrains —— 实际命中 ${shown}`).toBe(true);
+  expect(latin, `${screen}:拉丁字母没走 Geist / Newsreader / JetBrains —— 实际命中 ${shown}`).toBe(true);
 
   // ④ 龙藏只许盖「智星盒」三个字 —— **上界**。它只有三个字形,漏出去整段会崩,
   //    而 `unicode-range` 一旦被人改宽就静默生效,所以钉的是**覆盖字符数**不是「在不在」。
@@ -202,12 +205,27 @@ test('kiosk 单元列表:页控条副标(斜体 Serif)也走拉丁族,中文照�
 // 谁都没给它写 font-family,靠的是从 `.kiosk` 继承下来,那正是最容易断的一环。
 test('kiosk 对局屏:七个动作键 / 两个开关 / 折叠标题行都没掉到 UA 字体', async ({ page }) => {
   await stubAuth(page);
+  await page.addInitScript(() => {
+    const waitForDigits = new Promise<void>(resolve => {
+      window.addEventListener('test:load-kiosk-canvas-digits', () => resolve(), { once: true });
+    });
+    const load = document.fonts.load.bind(document.fonts);
+    document.fonts.load = async (font, text) => {
+      if (font.includes('SmartBox Digits')) await waitForDigits;
+      return load(font, text);
+    };
+    const fillText = CanvasRenderingContext2D.prototype.fillText;
+    CanvasRenderingContext2D.prototype.fillText = function(text, x, y, maxWidth) {
+      if (text === '73') this.canvas.dataset.moveNumberFont = this.font;
+      fillText.call(this, text, x, y, maxWidth);
+    };
+  });
   await page.route('**/api/state**', (route) => route.fulfill({ json: { state: {
     game_id: 'g-font', board_size: [19, 19], komi: 6.5, handicap: 0, ruleset: 'chinese',
     game_type: 'free', count_min_moves: 100, current_node_id: 2, current_node_index: 2,
     history: [{ node_id: 0, score: 0, winrate: 0.5 }, { node_id: 1, score: 0.4, winrate: 0.52 },
       { node_id: 2, score: -1.1, winrate: 0.47 }],
-    player_to_move: 'B', stones: [], last_move: null, prisoner_count: { B: 0, W: 0 },
+    player_to_move: 'B', stones: [['B', [3, 3], null, 73]], last_move: null, prisoner_count: { B: 0, W: 0 },
     analysis: null, commentary: '', is_root: false, is_pass: false, end_result: null,
     children: [], ghost_stones: [],
     players_info: {
@@ -222,12 +240,23 @@ test('kiosk 对局屏:七个动作键 / 两个开关 / 折叠标题行都没掉�
   await page.waitForSelector('[data-testid="game-actions"]');
   await page.waitForLoadState('networkidle');
   console.log(`[字体] 对局屏实际命中:${await assertFontRouting(page, '对局屏')}`);
+
+  await page.getByRole('switch', { name: '手数' }).click();
+  const canvas = page.getByTestId('game-board').locator('canvas');
+  await expect(canvas).toHaveAttribute('data-move-number-font', /^bold [^,]+ sans-serif$/);
+  await page.evaluate(() => window.dispatchEvent(new Event('test:load-kiosk-canvas-digits')));
+  const boldAvailable = await page.evaluate(() =>
+    new FontFace('System font probe', 'local("AmericanTypewriter-CondensedBold")')
+      .load().then(() => true, () => false));
+  if (boldAvailable) {
+    await expect(canvas).toHaveAttribute('data-move-number-font', /"SmartBox Digits", sans-serif/);
+  }
 });
 
 test('600 字重的中文命中真 Bold 面,不是浏览器合成的伪粗', async ({ page }) => {
   await stubAuth(page);
   await page.goto('/kiosk/play/ai/setup/ranked');
-  await page.waitForLoadState('networkidle');
+  await expect(page.getByTestId('clock')).toBeVisible();
   await page.evaluate(() => document.fonts.ready);
 
   // `familyName` 分不出字重(粗细两个面同名),所以这一条只能问 `document.fonts`。
@@ -249,7 +278,7 @@ test('600 字重的中文命中真 Bold 面,不是浏览器合成的伪粗', asy
 test('品牌字:「智星盒」三个字实际命中龙藏行楷(下界)', async ({ page }) => {
   await stubAuth(page);
   await page.goto('/kiosk/play');
-  await page.waitForLoadState('networkidle');
+  await expect(page.getByTestId('clock')).toBeVisible();
   await page.evaluate(() => document.fonts.ready);
 
   const cdp = await page.context().newCDPSession(page);
@@ -271,4 +300,92 @@ test('品牌字:「智星盒」三个字实际命中龙藏行楷(下界)', async
   expect(used[0]?.familyName, `「智星盒」跑的是 ${shown},不是龙藏行楷`).toContain('Long Cang');
   // 三个字全部由它画 —— 只钉「首位是龙藏」的话,两个字掉出去也还是首位。
   expect(used[0]?.glyphCount, `龙藏只盖了 ${used[0]?.glyphCount} 个字,「智星盒」是 3 个`).toBe(3);
+});
+
+test('kiosk digits use the local Condensed faces when available and retain their CJK-independent fallback', async ({ page }) => {
+  await stubAuth(page);
+  await page.goto('/kiosk/settings');
+  const clock = page.getByTestId('clock');
+  await expect(clock).toHaveText(/^\d{2}:\d{2}$/);
+
+  const availableFaces = await page.evaluate(async () => {
+    const names = ['AmericanTypewriter-Condensed', 'AmericanTypewriter-CondensedBold'];
+    return Promise.all(names.map(name => new FontFace('System font probe', `local("${name}")`)
+      .load().then(() => name, () => null)));
+  });
+  if (process.platform === 'darwin' && process.env.KATRAIN_PW_VISUAL_CHROME === '1') {
+    expect(availableFaces.every(Boolean)).toBe(true);
+  }
+
+  // A body child inherits the same fonts as a portal, outside the kiosk frame.
+  await page.evaluate(() => {
+    const control = document.createElement('button');
+    control.id = 'digit-font-test-control';
+    control.style.fontWeight = '700';
+    for (const [id, label] of [['digits', '0123456789'], ['latin', 'AZ'], ['cjk', '棋盘']]) {
+      const span = document.createElement('span');
+      span.id = `digit-font-test-${id}`;
+      span.textContent = label;
+      control.append(span);
+    }
+    document.body.append(control);
+  });
+
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('DOM.enable');
+  await cdp.send('CSS.enable');
+  const { root } = await cdp.send('DOM.getDocument');
+  const fontsFor = async (selector: string) => {
+    await page.evaluate(() => document.fonts.ready);
+    const { nodeId } = await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector });
+    return (await cdp.send('CSS.getPlatformFontsForNode', { nodeId })).fonts;
+  };
+
+  const [regular, bold] = availableFaces;
+  const clockFonts = await fontsFor('[data-testid="clock"]');
+  const actualDigits = await fontsFor('#digit-font-test-digits');
+  expect(await clock.evaluate(el => getComputedStyle(el).fontFamily)).toMatch(/^"SmartBox Digits"/);
+  expect(clockFonts).toEqual(expect.arrayContaining([
+    regular ? expect.objectContaining({ postScriptName: regular, glyphCount: 4 })
+      : expect.objectContaining({ familyName: expect.stringContaining('IBM Plex Mono') }),
+  ]));
+  expect(actualDigits).toEqual([
+    bold ? expect.objectContaining({ postScriptName: bold, glyphCount: 10 })
+      : expect.objectContaining({ familyName: expect.stringContaining('Geist'), glyphCount: 10 }),
+  ]);
+  const latin = await fontsFor('#digit-font-test-latin');
+  expect(latin[0].familyName).toContain('Geist');
+  expect((await fontsFor('#digit-font-test-cjk'))[0].familyName).toContain('LXGW WenKai');
+
+  await page.getByRole('button', { name: '字体与字号' }).click();
+  const heiti = page.getByRole('button', { name: '黑体', exact: true });
+  await heiti.click();
+  await expect(heiti).toHaveAttribute('aria-pressed', 'true');
+  expect((await fontsFor('#digit-font-test-cjk'))[0].familyName).toContain('Noto Sans');
+  expect(await fontsFor('#digit-font-test-latin')).toEqual(latin);
+  expect(await fontsFor('#digit-font-test-digits')).toEqual(actualDigits);
+
+  const digitAdvances = await clock.evaluate(el => {
+    const probe = el.cloneNode(false) as HTMLElement;
+    probe.removeAttribute('data-testid');
+    el.after(probe);
+    const range = document.createRange();
+    const widths = Array.from('0123456789', digit => {
+      probe.textContent = digit;
+      range.selectNodeContents(probe);
+      return range.getBoundingClientRect().width;
+    });
+    probe.remove();
+    return widths;
+  });
+  expect(Math.max(...digitAdvances) - Math.min(...digitAdvances)).toBeLessThanOrEqual(0.1);
+
+  await cdp.send('CSS.setLocalFontsEnabled', { enabled: false });
+  await page.reload();
+  await expect(clock).toBeVisible();
+  const reloaded = (await cdp.send('DOM.getDocument')).root;
+  const clockNode = await cdp.send('DOM.querySelector', { nodeId: reloaded.nodeId, selector: '[data-testid="clock"]' });
+  await page.evaluate(() => document.fonts.ready);
+  const fallback = (await cdp.send('CSS.getPlatformFontsForNode', { nodeId: clockNode.nodeId })).fonts;
+  expect(fallback).toEqual([expect.objectContaining({ familyName: 'IBM Plex Mono', glyphCount: 5 })]);
 });

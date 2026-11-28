@@ -11,7 +11,7 @@
   background: #d1d4da;
   padding: 5px 6px calc(5px + env(safe-area-inset-bottom, 0px));
   box-shadow: 0 -2px 12px rgba(0,0,0,.18);
-  font-family: "SmartBox Readable Number", "SmartBox Sans", var(--skbd-cjk, "SmartBox Kai"), "SmartBox CJK Scripts", "PingFang SC", sans-serif;
+  font-family: var(--kiosk-digit-font, "SmartBox Readable Number"), "SmartBox Sans", var(--skbd-cjk, "SmartBox Kai"), "SmartBox CJK Scripts", "PingFang SC", sans-serif;
   -webkit-user-select: none; user-select: none;
   touch-action: manipulation;
   transform: translateY(100%);
@@ -42,7 +42,7 @@
   display: flex;
   align-items: baseline;
   gap: 4px;
-  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-family: var(--kiosk-digit-font, "SmartBox Readable Number"), ui-monospace, "SF Mono", Menlo, monospace;
   font-weight: 600;
   font-size: clamp(14px, 2.2vh, 17px);
   letter-spacing: .02em;

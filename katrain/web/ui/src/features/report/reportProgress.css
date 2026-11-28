@@ -6,6 +6,7 @@
 .report-tier-name{min-width:0;overflow-wrap:anywhere}
 .report-tier-percent{flex:none;white-space:nowrap}
 .report-tier-percent{font:12px/18px Arial,sans-serif;font-variant-numeric:tabular-nums;color:#e8f4ec}
+.report-progress-column--kiosk .report-tier-percent{font-family:var(--kiosk-digit-font, "SmartBox Digits"), Arial,sans-serif}
 .report-tier-status{padding:0 7px;overflow:hidden;border:1px solid #50735a;border-radius:7px;background:linear-gradient(#2d4034,#1a2f22);box-shadow:inset 0 1px #ffffff14,0 1px 0 #0c1c12}
 .report-tier-name{font-size:14px;line-height:16px;color:#d9e8de;text-shadow:0 1px 2px #0008}
 .report-tier-fill{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(#3f8255,#2d613e);overflow:hidden}

@@ -1,4 +1,5 @@
 import type { RankedCandidatePoint } from '../../features/analysis/kioskCandidates';
+import { useKioskCanvasDigits } from '../../kiosk/typography/useKioskCanvasDigits';
 import { drawRankedCandidate } from '../board/drawRankedCandidate';
 import { drawStoneSprite, loadBoardImages, stoneImage } from '../board/boardUtils';
 import { type StoneStyleId, useBoardAppearance } from '../board/stoneAppearance';
@@ -79,6 +80,7 @@ function drawAiMoveMarker(
   winrate: number,
   visits: number,
   time: number,
+  digitFont: string,
 ) {
   const { x: cx, y: cy } = gridToCanvas(layout, x, y, boardSize);
   const radius = layout.gridSize * 0.42; // Match stone size
@@ -130,13 +132,13 @@ function drawAiMoveMarker(
   const fontSize = Math.max(7, layout.gridSize * 0.28);
 
   // Top line: Winrate
-  ctx.font = `bold ${fontSize}px 'IBM Plex Mono', monospace`;
+  ctx.font = `bold ${fontSize}px ${digitFont}'IBM Plex Mono', monospace`;
   ctx.fillStyle = mainTextColor;
   const winrateText = (winrate * 100).toFixed(1);
   ctx.fillText(winrateText, cx, cy - layout.gridSize * 0.12);
 
   // Bottom line: Visits
-  ctx.font = `600 ${fontSize}px 'Manrope', sans-serif`;
+  ctx.font = `600 ${fontSize}px ${digitFont}'Manrope', sans-serif`;
   ctx.fillStyle = secondaryTextColor;
   const visitsText = visits >= 1000 ? `${(visits / 1000).toFixed(1)}k` : visits.toString();
   ctx.fillText(visitsText, cx, cy + layout.gridSize * 0.18);
@@ -156,6 +158,7 @@ function drawPvStone(
   blackImg: HTMLImageElement | null,
   whiteImg: HTMLImageElement | null,
   stoneStyle: StoneStyleId,
+  digitFont: string,
 ) {
   // Use gridToCanvas to get center coordinates (handles Y inversion)
   const { x: cx, y: cy } = gridToCanvas(layout, x, y, boardSize);
@@ -184,7 +187,7 @@ function drawPvStone(
   // Draw move number on the stone
   const textColor = color === 'B' ? '#fff' : '#000';
   const fontSize = Math.max(10, Math.min(14, layout.gridSize * 0.4));
-  ctx.font = `bold ${fontSize}px sans-serif`;
+  ctx.font = `bold ${fontSize}px ${digitFont}sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = textColor;
@@ -219,6 +222,7 @@ export default function LiveBoard({
   minimumCanvasSize = 400,
 }: LiveBoardProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const digitFont = useKioskCanvasDigits(canvasRef);
   const containerRef = useRef<HTMLDivElement>(null);
   const imagesRef = useRef<Record<string, HTMLImageElement>>({});
   const [canvasSize, setCanvasSize] = useState(600);
@@ -299,7 +303,7 @@ export default function LiveBoard({
 
     // Draw coordinates
     if (showCoordinates) {
-      drawCoordinates(ctx, layout, boardSize, undefined, boardStyle);
+      drawCoordinates(ctx, layout, boardSize, undefined, boardStyle, digitFont);
     }
 
     // Draw ownership/territory overlay
@@ -345,7 +349,7 @@ export default function LiveBoard({
             ctx.textBaseline = 'middle';
             ctx.fillStyle = stone === 'B' ? '#fff' : '#000';
             // Larger font size for better readability
-            ctx.font = `bold ${Math.max(11, layout.gridSize * 0.38)}px sans-serif`;
+            ctx.font = `bold ${Math.max(11, layout.gridSize * 0.38)}px ${digitFont}sans-serif`;
             // Center the text on the stone consistently for all moves
             ctx.fillText(String(moveNumbers[y][x]), pos.x, pos.y);
             ctx.restore();
@@ -368,7 +372,7 @@ export default function LiveBoard({
         if (coords) {
           const [x, y] = coords;
           if (x >= 0 && x < boardSize && y >= 0 && y < boardSize && !board[y][x] && !tryOccupied.has(`${x},${y}`)) {
-            drawPvStone(ctx, layout, x, y, boardSize, tryPlayer, i + 1, blackImg, whiteImg, stoneStyle);
+            drawPvStone(ctx, layout, x, y, boardSize, tryPlayer, i + 1, blackImg, whiteImg, stoneStyle, digitFont);
             tryOccupied.add(`${x},${y}`);
             markerMove = coords;
             markerPlayer = tryPlayer;
@@ -443,7 +447,7 @@ export default function LiveBoard({
       for (const { coords: [x, y], rank } of rankedCandidates) {
         if (board[y][x]) continue;
         const pos = gridToCanvas(layout, x, y, boardSize);
-        drawRankedCandidate(ctx, pos.x, pos.y, layout.gridSize, rank);
+        drawRankedCandidate(ctx, pos.x, pos.y, layout.gridSize, rank, digitFont);
       }
     } else if (showAiMarkers && aiMarkers && aiMarkers.length > 0 && !pvMoves) {
       // Only show AI markers when not hovering on PV (PV takes precedence)
@@ -454,7 +458,7 @@ export default function LiveBoard({
           const [x, y] = coords;
           // Only draw on empty intersections
           if (x >= 0 && x < boardSize && y >= 0 && y < boardSize && !board[y][x]) {
-            drawAiMoveMarker(ctx, layout, x, y, boardSize, marker.rank, marker.winrate, marker.visits, time);
+            drawAiMoveMarker(ctx, layout, x, y, boardSize, marker.rank, marker.winrate, marker.visits, time, digitFont);
           }
         }
       }
@@ -476,7 +480,7 @@ export default function LiveBoard({
           const posKey = `${x},${y}`;
           // Only draw if position is empty (not occupied by real stones or previous PV stones)
           if (x >= 0 && x < boardSize && y >= 0 && y < boardSize && !board[y][x] && !pvOccupied.has(posKey)) {
-            drawPvStone(ctx, layout, x, y, boardSize, pvPlayer, displayNumber, blackImg, whiteImg, stoneStyle);
+            drawPvStone(ctx, layout, x, y, boardSize, pvPlayer, displayNumber, blackImg, whiteImg, stoneStyle, digitFont);
             pvOccupied.add(posKey);
             displayNumber++;
           }
@@ -527,7 +531,7 @@ export default function LiveBoard({
       const interval = setInterval(renderBoard, 100); // ~10fps for pulse
       return () => clearInterval(interval);
     }
-  }, [moves, stoneColors, currentMove, boardSize, canvasSize, imagesLoaded, assetsVersion, boardStyle, stoneStyle, showCoordinates, pvMoves, aiMarkers, rankedCandidates, aiMarkerLimit, showAiMarkers, showMoveNumbers, showTerritory, ownership, tryMoves, nextColor, nextMovePoint, capturedPositions]);
+  }, [moves, stoneColors, currentMove, boardSize, canvasSize, imagesLoaded, assetsVersion, boardStyle, stoneStyle, showCoordinates, pvMoves, aiMarkers, rankedCandidates, aiMarkerLimit, showAiMarkers, showMoveNumbers, showTerritory, ownership, tryMoves, nextColor, nextMovePoint, capturedPositions, digitFont]);
 
   // Convert grid coordinates to move notation (e.g., Q16)
   const coordsToMove = (x: number, y: number): string => {

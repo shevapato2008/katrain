@@ -21,9 +21,9 @@ import { createTheme } from '@mui/material';
 // 棋钟、SGF 文本…)。它们**不受 `typography` 管**,所以只改上面的主题它们一个都不会变 ——
 // 字体闸第一次跑出来的就是这个:「智星盒」「晚上好」还落在 Songti SC 上。
 // 让它们 import 同一个常量,而不是各写各的字符串。
-export const KIOSK_SANS = '"SmartBox Sans", var(--kiosk-cjk-font, "SmartBox Kai"), "SmartBox Kai", system-ui, sans-serif';
-export const KIOSK_SERIF = '"SmartBox Serif", var(--kiosk-cjk-font, "SmartBox Kai"), "SmartBox Kai", Georgia, serif';
-export const KIOSK_MONO = '"SmartBox Mono", var(--kiosk-cjk-font, "SmartBox Kai"), "SmartBox Kai", ui-monospace, monospace';
+export const KIOSK_SANS = 'var(--kiosk-digit-font, "SmartBox Digits"), "SmartBox Sans", var(--kiosk-cjk-font, "SmartBox Kai"), "SmartBox Kai", system-ui, sans-serif';
+export const KIOSK_SERIF = 'var(--kiosk-digit-font, "SmartBox Digits"), "SmartBox Serif", var(--kiosk-cjk-font, "SmartBox Kai"), "SmartBox Kai", Georgia, serif';
+export const KIOSK_MONO = 'var(--kiosk-digit-font, "SmartBox Digits"), "SmartBox Mono", var(--kiosk-cjk-font, "SmartBox Kai"), "SmartBox Kai", ui-monospace, monospace';
 
 /* 品牌字常量(KIOSK_BRAND)在 Task 3 随 `Header.tsx` 一起删了。
  *

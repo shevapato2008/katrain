@@ -1,4 +1,5 @@
 import { drawStoneSprite, loadBoardImages, stoneImage } from '../board/boardUtils';
+import { useKioskCanvasDigits } from '../../kiosk/typography/useKioskCanvasDigits';
 import { getBoardStylePalette, useBoardAppearance } from '../board/stoneAppearance';
 /**
  * TsumegoBoard - Interactive board component for solving tsumego problems
@@ -59,6 +60,7 @@ const TsumegoBoard: React.FC<TsumegoBoardProps> = ({
   onPlaceStone
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const digitFont = useKioskCanvasDigits(canvasRef);
   const containerRef = useRef<HTMLDivElement>(null);
   const imagesRef = useRef<Record<string, HTMLImageElement>>({});
   const [canvasSize, setCanvasSize] = useState(800);
@@ -208,7 +210,7 @@ const TsumegoBoard: React.FC<TsumegoBoardProps> = ({
     if (showCoordinates) {
       const letters = "ABCDEFGHJKLMNOPQRSTUVWXYZ".split("");
       ctx.fillStyle = palette.coordColor;
-      ctx.font = `600 ${Math.max(10, layout.gridSize * 0.4)}px 'IBM Plex Mono', monospace`;
+      ctx.font = `600 ${Math.max(10, layout.gridSize * 0.4)}px ${digitFont}'IBM Plex Mono', monospace`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
 
@@ -274,7 +276,7 @@ const TsumegoBoard: React.FC<TsumegoBoardProps> = ({
 
     // Draw move numbers if enabled and we have move history
     if (showMoveNumbers && moveHistory.length > 0) {
-      ctx.font = `bold ${Math.max(12, layout.gridSize * 0.45)}px 'IBM Plex Mono', monospace`;
+      ctx.font = `bold ${Math.max(12, layout.gridSize * 0.45)}px ${digitFont}'IBM Plex Mono', monospace`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
 
@@ -340,7 +342,7 @@ const TsumegoBoard: React.FC<TsumegoBoardProps> = ({
         ctx.stroke();
       });
     }
-  }, [boardSize, stones, lastMove, hintCoords, showHint, disabled, imagesLoaded, assetsVersion, boardStyle, stoneStyle, boardLayout, gridToCanvas, moveHistory, showMoveNumbers, showCoordinates, extraMarkers]);
+  }, [boardSize, stones, lastMove, hintCoords, showHint, disabled, imagesLoaded, assetsVersion, boardStyle, stoneStyle, boardLayout, gridToCanvas, moveHistory, showMoveNumbers, showCoordinates, extraMarkers, digitFont]);
 
   // Re-render on state changes
   useEffect(() => {

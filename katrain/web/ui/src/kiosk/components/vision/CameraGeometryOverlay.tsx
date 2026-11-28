@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useKioskCanvasDigits } from '../../typography/useKioskCanvasDigits';
 import type { GeometryOverlayModel, OverlayViewport } from './geometryOverlay';
 
 /**
@@ -36,6 +37,7 @@ const CameraGeometryOverlay = ({
   label: string;
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const digitFont = useKioskCanvasDigits(canvasRef);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const model = useMemo(
     () => size.width > 0 && size.height > 0 ? modelForViewport(size) : null,
@@ -106,7 +108,7 @@ const CameraGeometryOverlay = ({
       context.lineWidth = 2;
       context.stroke();
     }
-    context.font = '600 13px "Noto Sans SC", sans-serif';
+    context.font = `600 13px ${digitFont}"Noto Sans SC", sans-serif`;
     context.textBaseline = 'bottom';
     for (const corner of model.corners) {
       context.fillStyle = model.tone === 'stale' ? pal.stale : pal.corner;
@@ -121,7 +123,7 @@ const CameraGeometryOverlay = ({
       context.fillText(corner.label, textX, textY);
     }
     context.globalAlpha = 1;
-  }, [model, size]);
+  }, [model, size, digitFont]);
 
   return (
     <canvas

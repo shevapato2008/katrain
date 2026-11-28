@@ -20,6 +20,7 @@ export interface ReportQueueSummary {
 export interface ReportTaskSummary {
   operation_id?: number | null;
   authorization_operation_id?: number | null;
+  operation_status?: string | null;
   source?: string | null;
   wallet_credits?: number;
   wallet_display_points?: string;

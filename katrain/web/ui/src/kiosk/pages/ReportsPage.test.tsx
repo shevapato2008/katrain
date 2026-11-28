@@ -565,8 +565,8 @@ describe('屏 19 · 行的五种状态', () => {
     expect(mocks.navigate).toHaveBeenCalledWith('/kiosk/report/88');
   });
 
-  it('shows one historical running task and keeps an active tier from viewing its old completion', async () => {
-    withState({ completedNormal: task(), activeNormal: task({ id: 50, status: 'running' }),
+  it('opens a previous completion while one historical task runs and another queues', async () => {
+    withState({ completedNormal: task(), activeNormal: task({ id: 50, status: 'pending' }),
       activeDeep: task({ id: 51, report_type: 'deep', status: 'running', analyzed_moves: 94 }) });
     renderPage();
     await waitFor(() => expect(rows()[0]).toHaveAttribute('data-state', 'running'));
@@ -578,8 +578,11 @@ describe('屏 19 · 行的五种状态', () => {
       expect(screen.getByRole('button', { name: '分析报告' })).toBeEnabled();
     });
     fireEvent.click(screen.getByRole('button', { name: '分析报告' }));
-    expect(screen.getByRole('button', { name: /分析中普通报告/ })).toBeDisabled();
-    expect(screen.queryByRole('button', { name: /查看普通报告/ })).toBeNull();
+    expect(screen.getByRole('button', { name: /分析中深度报告/ })).toBeDisabled();
+    const open = screen.getByRole('button', { name: /查看普通报告/ });
+    expect(open).toBeEnabled();
+    fireEvent.click(open);
+    expect(mocks.navigate).toHaveBeenCalledWith('/kiosk/report/41');
     expect(mocks.createReport).not.toHaveBeenCalled();
   });
 

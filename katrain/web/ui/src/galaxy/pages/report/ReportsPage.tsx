@@ -39,7 +39,7 @@ import {
 import { useReportTasks } from '../../../features/report/useReportTasks';
 import {
   presentActiveReport,
-  presentReportTier,
+  reportTierAction,
   toLibraryUserGameParams,
   toLocalUserGameParams,
 } from '../../../features/report/reportModel';
@@ -605,20 +605,19 @@ export default function ReportsPage() {
       </Box>
       <Menu anchorEl={reportMenuAnchor} open={Boolean(reportMenuAnchor)} onClose={() => setReportMenuAnchor(null)}>
         {(['normal', 'deep'] as const).map(tier => {
-          const value = presentReportTier(selectedReportState ?? {}, tier, selectedSummary?.move_count ?? 0);
-          const active = value.status === 'pending' || value.status === 'running';
-          const action = active ? t('review:tier_working', 'Generating')
-            : value.viewable ? t('review:tier_view', 'View')
-              : value.status === 'failed' ? t('kifu:retry', 'Retry') : t('review:tier_generate', 'Generate');
+          const action = reportTierAction(selectedReportState ?? {}, tier);
+          const actionLabel = action.kind === 'working' ? t('review:tier_working', 'Generating')
+            : action.kind === 'view' ? t('review:tier_view', 'View')
+              : action.kind === 'retry' ? t('kifu:retry', 'Retry') : t('review:tier_generate', 'Generate');
           const label = tier === 'normal' ? t('report:tier_normal', 'Normal report') : t('report:tier_deep', 'Advanced report');
-          const disabled = !selectedSummary || (!value.viewable && Boolean(selectedActiveReport));
+          const disabled = !selectedSummary || (action.kind !== 'view' && Boolean(selectedActiveReport));
           return <MenuItem key={tier} disabled={disabled} sx={{ minHeight: '48px', '@media (min-width:600px)': { minHeight: '48px' } }} onClick={() => {
             if (disabled || !selectedSummary) return;
             setReportMenuAnchor(null);
-            if (value.viewable) navigate(`/report/${value.task!.id}`);
-            else if (value.status === 'failed') void handleRetry(value.task!.id);
+            if (action.kind === 'view') navigate(`/report/${action.taskId}`);
+            else if (action.kind === 'retry') void handleRetry(action.taskId);
             else void handleCreateReport(selectedSummary, tier);
-          }}>{action} {label}</MenuItem>;
+          }}>{actionLabel} {label}</MenuItem>;
         })}
       </Menu>
       <ReportLocalImportDialog

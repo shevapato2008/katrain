@@ -13,7 +13,7 @@ import {
   UserGamesAPI, type DataAuthority, type UserGameDetail, type UserGameSummary,
 } from '../../api/userGamesApi';
 import { useAuth } from '../../context/AuthContext';
-import { presentActiveReport, presentReportTier, reportCardProgressLabel, toLibraryUserGameParams, type ReportGameStatus } from '../../features/report/reportModel';
+import { presentActiveReport, reportCardProgressLabel, reportTierAction, toLibraryUserGameParams, type ReportGameStatus } from '../../features/report/reportModel';
 import { ReportCardProgress } from '../../features/report/ReportCardProgress';
 import { summarizeReportMoves } from '../../features/report/reportStats';
 import { useReportTasks } from '../../features/report/useReportTasks';
@@ -454,17 +454,16 @@ export default function ReportsPage() {
             onClick={() => setReportMenuOpen(value => !value)}>{t('review:analysis_report', '分析报告')} <Icon name="caret-down" /></button>
           {reportMenuOpen && <div className="personal-games-tier-menu" role="group" aria-label={t("report:tier_menu", "Report tier")}>
             {(['normal', 'deep'] as const).map(tier => {
-              const value = presentReportTier(selectedReportState, tier, selectedSummary?.move_count ?? 0);
-              const active = value.status === 'pending' || value.status === 'running';
-              const disabled = !value.viewable && (!canAnalyzeSelected || Boolean(selectedActiveReport));
+              const action = reportTierAction(selectedReportState, tier);
+              const disabled = action.kind !== 'view' && (!canAnalyzeSelected || Boolean(selectedActiveReport));
               return <button key={tier} type="button" className="kiosk-btn" disabled={disabled}
                 onClick={() => {
                   if (disabled) return;
-                  if (value.viewable) navigate(`/kiosk/report/${value.task!.id}`);
-                  else if (value.status === 'failed') handleReportRequest(retryReport(value.task!.id));
+                  if (action.kind === 'view') navigate(`/kiosk/report/${action.taskId}`);
+                  else if (action.kind === 'retry') handleReportRequest(retryReport(action.taskId));
                   else if (selectedSummary) handleReportRequest(createForGame(selectedSummary, tier));
                   setReportMenuOpen(false);
-                }}><strong>{active ? t('review:tier_working', '分析中') : value.viewable ? t('review:tier_view', '查看') : value.status === 'failed' ? t('kifu:retry', '重试') : t('review:tier_generate', '生成')}{tier === 'normal' ? t('report:normal', '普通报告') : t('report:deep', '深度报告')}</strong><span>{t("每手", "每手")} {tier === 'normal' ? 500 : 2000} {t("次", "次")}</span></button>;
+                }}><strong>{action.kind === 'working' ? t('review:tier_working', '分析中') : action.kind === 'view' ? t('review:tier_view', '查看') : action.kind === 'retry' ? t('kifu:retry', '重试') : t('review:tier_generate', '生成')}{tier === 'normal' ? t('report:normal', '普通报告') : t('report:deep', '深度报告')}</strong><span>{t("每手", "每手")} {tier === 'normal' ? 500 : 2000} {t("次", "次")}</span></button>;
             })}
           </div>}
         </div>

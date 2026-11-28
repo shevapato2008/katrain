@@ -391,7 +391,8 @@ describe('ReportsPage', () => {
     expect(document.querySelector('.report-card-progress')).toHaveStyle({ width: '100%' });
   });
 
-  it('does not show a completed badge when the same report type is still running', async () => {
+  it('views the paid completion while a new same-tier task is running', async () => {
+    function LocationProbe() { return <div data-testid="report-location">{useLocation().pathname}</div>; }
     setReportTasks([
       {
         id: 7,
@@ -401,6 +402,10 @@ describe('ReportsPage', () => {
         total_moves: 2,
         analyzed_moves: 2,
         requested_visits: 500,
+        billing_version: 'v1',
+        operation_id: 71,
+        authorization_operation_id: 71,
+        operation_status: 'committed',
       },
       {
         id: 8,
@@ -413,20 +418,29 @@ describe('ReportsPage', () => {
       },
     ]);
 
-    render(
-      <MemoryRouter><GameNavigationProvider>
-        <ReportsPage />
-      </GameNavigationProvider></MemoryRouter>,
-    );
+    render(<MemoryRouter><GameNavigationProvider><ReportsPage /><LocationProbe /></GameNavigationProvider></MemoryRouter>);
 
-    await waitFor(() => {
-      expect(screen.getByText('Normal report Analyzing 1/2')).toBeVisible();
-    });
-
+    expect(await screen.findByText('Normal report Analyzing 1/2')).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'Analysis report' }));
-    expect(screen.getByRole('menuitem', { name: 'Generating Normal report' })).toHaveAttribute('aria-disabled', 'true');
     expect(screen.getByRole('menuitem', { name: 'Generate Advanced report' })).toHaveAttribute('aria-disabled', 'true');
-    expect(screen.queryByRole('menuitem', { name: 'View Normal report' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'View Normal report' }));
+    expect(screen.getByTestId('report-location')).toHaveTextContent('/report/7');
+  });
+
+  it('skips an unsettled historical completion when the tier is running', async () => {
+    const summary = { user_game_id: 'game-1', report_type: 'normal', total_moves: 2, requested_visits: 500 } as const;
+    function LocationProbe() { return <div data-testid="report-location">{useLocation().pathname}</div>; }
+    setReportTasks([
+      { ...summary, id: 7, status: 'completed', analyzed_moves: 2 },
+      { ...summary, id: 8, status: 'completed', analyzed_moves: 2, billing_version: 'v1',
+        operation_id: 81, authorization_operation_id: 81, operation_status: 'reserved' },
+      { ...summary, id: 9, status: 'running', analyzed_moves: 1 },
+    ]);
+    render(<MemoryRouter><GameNavigationProvider><ReportsPage /><LocationProbe /></GameNavigationProvider></MemoryRouter>);
+    expect(await screen.findByText('Normal report Analyzing 1/2')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Analysis report' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'View Normal report' }));
+    expect(screen.getByTestId('report-location')).toHaveTextContent('/report/7');
   });
 
   it('views a completed ordinary report while the advanced menu item remains disabled', async () => {

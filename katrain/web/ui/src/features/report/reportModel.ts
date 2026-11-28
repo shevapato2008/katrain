@@ -28,6 +28,8 @@ export interface ReportGameStatus {
   activeDeep?: ReportTaskSummary;
   completedNormal?: ReportTaskSummary;
   completedDeep?: ReportTaskSummary;
+  olderReadableNormal?: ReportTaskSummary;
+  olderReadableDeep?: ReportTaskSummary;
   failedNormal?: ReportTaskSummary;
   failedDeep?: ReportTaskSummary;
 }
@@ -57,6 +59,32 @@ export function presentReportTier(
     : task.status === 'completed' ? 'completed' : 'failed') : 'missing';
   const percent = total > 0 ? Math.round(analyzed / total * 100) : 0;
   return { tier, task, status, analyzed, total, percent, viewable: status === 'completed' };
+}
+
+function isKnownReadableCompletion(task: ReportTaskSummary | undefined): task is ReportTaskSummary & { status: 'completed' } {
+  if (!task || task.status !== 'completed' || task.id <= 0) return false;
+  const authorizationId = task.authorization_operation_id ?? task.operation_id;
+  if (task.billing_version == null && authorizationId == null && task.operation_status == null) return true;
+  return authorizationId != null && authorizationId === task.operation_id && task.operation_status === 'committed';
+}
+
+type ReportTierAction =
+  | { kind: 'view' | 'retry'; taskId: number }
+  | { kind: 'working' | 'generate' };
+
+export function reportTierAction(state: ReportGameStatus, tier: ReportType): ReportTierAction {
+  const active = tier === 'normal' ? state.activeNormal : state.activeDeep;
+  const completed = tier === 'normal' ? state.completedNormal : state.completedDeep;
+  if (isActiveReportTask(active)) {
+    // Viewing the latest terminal task can settle a paid report. During a new
+    // attempt only offer a historical result whose authorization is already committed.
+    const older = tier === 'normal' ? state.olderReadableNormal : state.olderReadableDeep;
+    const readable = isKnownReadableCompletion(completed) ? completed : older;
+    return readable ? { kind: 'view', taskId: readable.id } : { kind: 'working' };
+  }
+  if (completed) return { kind: 'view', taskId: completed.id };
+  const failed = tier === 'normal' ? state.failedNormal : state.failedDeep;
+  return failed ? { kind: 'retry', taskId: failed.id } : { kind: 'generate' };
 }
 
 function newestTaskFirst(left: ReportTaskSummary, right: ReportTaskSummary): number {
@@ -178,8 +206,13 @@ export function buildReportStatesByGame(tasks: ReportTaskSummary[]): ReportState
     const isDeep = task.report_type === 'deep';
 
     if (task.status === 'completed') {
-      if (isDeep) state.completedDeep ??= task;
-      else state.completedNormal ??= task;
+      const key = isDeep ? 'completedDeep' : 'completedNormal';
+      const olderKey = isDeep ? 'olderReadableDeep' : 'olderReadableNormal';
+      const newest = state[key];
+      if (!newest) state[key] = task;
+      else if (!state[olderKey] && !isKnownReadableCompletion(newest) && isKnownReadableCompletion(task)) {
+        state[olderKey] = task;
+      }
     } else if (task.status === 'failed') {
       if (isDeep) state.failedDeep ??= task;
       else state.failedNormal ??= task;

@@ -172,7 +172,7 @@ it('uses the real EN/KO catalogs for the rank and matched-rung sentence', async 
       expect(paragraph.textContent).not.toContain('Move  16');
       expect(paragraph.textContent).not.toMatch(/[\u3400-\u9fff]/);
       const report = render(<ReportAnalysisRail testId="locale-report" pagebar={null} players={['Alice', 'Bob']} metadata={null} status={null} details={[]}
-        analysis={{ score_lead: 2, winrate: .6, top_moves: [] } as unknown as MoveAnalysis} analysisByMove={{}} playerToMove="B" currentMove={4} totalMoves={4}
+        analysis={{ score_lead: 2, winrate: .6, top_moves: [] } as unknown as MoveAnalysis} analysisByMove={{}} playerToMove="B" candidates={[]} currentMove={4} totalMoves={4}
         points={[]} lead={[]} onMoveClick={() => {}} onCandidateClick={() => {}} activeMove={null} actions={null} toggles={null} navigation={null} />);
       const scores = report.container.querySelector('.report-analysis-rail__scores')!;
       expect(scores.textContent).toContain('2.0');

@@ -101,7 +101,7 @@ describe('屏 19 接真的报告任务钩子', () => {
     expect(mocks.reportCreate).toHaveBeenCalledWith('token', { user_game_id: 'game-1', report_type: 'normal' });
 
     await act(async () => resolveCreate(task('running', 1, 41)));
-    expect(await screen.findByText('正在分析 1/3')).toBeInTheDocument();
+    expect(await screen.findByText('普通报告 正在分析1/3')).toBeInTheDocument();
   });
 
   it('remount rehydrates both tiers through GET without creating or retrying a task', async () => {
@@ -110,11 +110,11 @@ describe('屏 19 接真的报告任务钩子', () => {
     mocks.reportList.mockResolvedValueOnce([completed, deep])
       .mockResolvedValue([{ ...completed }, { ...deep, analyzed_moves: 2 }]);
     const first = renderPage();
-    await waitFor(() => expect(document.querySelector('[data-tier="deep"]')).toHaveAttribute('aria-valuenow', '33'));
-    expect(document.querySelector('[data-tier="normal"]')).toBeNull();
+    expect(await screen.findByText('深度报告 正在分析1/3')).toBeInTheDocument();
+    expect(screen.getByTestId('review-row').querySelectorAll('.report-card-progress')).toHaveLength(1);
     first.unmount();
     renderPage();
-    await waitFor(() => expect(document.querySelector('[data-tier="deep"]')).toHaveAttribute('aria-valuenow', '67'));
+    expect(await screen.findByText('深度报告 正在分析2/3')).toBeInTheDocument();
     expect(mocks.reportList).toHaveBeenCalledTimes(2);
     expect(mocks.reportCreate).not.toHaveBeenCalled();
     expect(mocks.reportRetry).not.toHaveBeenCalled();
@@ -139,7 +139,7 @@ describe('屏 19 接真的报告任务钩子', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(1999); });
     expect(mocks.reportList).toHaveBeenCalledTimes(1);
     await act(async () => { await vi.advanceTimersByTimeAsync(1); });
-    expect(screen.getByText('正在分析 1/3')).toBeInTheDocument();
+    expect(screen.getByText('普通报告 正在分析1/3')).toBeInTheDocument();
     expect(mocks.reportList).toHaveBeenCalledTimes(2);
 
     await act(async () => { await vi.advanceTimersByTimeAsync(2000); });

@@ -139,7 +139,7 @@ describe('rowState —— 分析到哪一步了', () => {
   // ⚠️ **报告是按档发的** —— 同一局可以同时挂标准和精读两份。`taskId` 取最细的那一份,
   // 但 `taskIds` 必须把两档都带出来:一个「查看报告」键指不了两个 id。
   it('两档都跑完时把两个 id 都带出来,taskId 取更细的那一份', () => {
-    expect(rowState(game(), { completedNormal: task(), completedDeep: task({ id: 9 }) }))
+    expect(rowState(game(), { completedNormal: task(), completedDeep: task({ id: 9, report_type: 'deep' }) }))
       .toEqual({
         kind: 'analyzed',
         taskId: 9,
@@ -153,7 +153,7 @@ describe('rowState —— 分析到哪一步了', () => {
   });
 
   it('ordinary completed does not hide advanced active progress', () => {
-    expect(rowState(game(), { completedNormal: task(), activeDeep: task({ id: 8, status: 'running', analyzed_moves: 31 }) }))
+    expect(rowState(game(), { completedNormal: task(), activeDeep: task({ id: 8, report_type: 'deep', status: 'running', analyzed_moves: 31 }) }))
       .toMatchObject({ kind: 'running', taskId: 8, analyzed: 31 });
   });
 

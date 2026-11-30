@@ -211,3 +211,69 @@ def test_the_worker_logs_how_many_shadow_boxes_it_dropped(caplog):
     records = [r for r in caplog.records if r.message.startswith("vision: ")]
     assert len(records) == 1
     assert "shadow=30," in records[0].message
+
+
+def _brute_force_drop_shadow_boxes(extractor: BoardStateExtractor, detections: list[Detection], img_w: int, img_h: int):
+    import math
+    from katrain.vision.board_state import SHADOW_MAX_SIDE_RATIO, SHADOW_MIN_OFFSET, SHADOW_OVERLAP_MIN
+    from katrain.vision.classes import STONE_CLASS_IDS
+
+    stones = [
+        i
+        for i, d in enumerate(detections)
+        if d.class_id in STONE_CLASS_IDS
+        and math.isfinite(d.x_center)
+        and math.isfinite(d.y_center)
+        and d.bbox[2] - d.bbox[0] > 0
+        and d.bbox[3] - d.bbox[1] > 0
+    ]
+    offset = {}
+    side = {}
+    for i in stones:
+        d = detections[i]
+        _, _, fx, fy, _ = extractor._positions(d, img_w, img_h)
+        offset[i] = math.hypot(fy - round(fy), fx - round(fx))
+        side[i] = (d.bbox[2] - d.bbox[0] + d.bbox[3] - d.bbox[1]) / 2.0
+    shadows = set()
+    for i in stones:
+        if offset[i] < SHADOW_MIN_OFFSET:
+            continue
+        box, conf = detections[i].bbox, detections[i].confidence
+        for j in stones:
+            if j == i or offset[j] >= offset[i] or detections[j].confidence < conf:
+                continue
+            other = detections[j].bbox
+            if other[0] >= box[2] or box[0] >= other[2] or other[1] >= box[3] or box[1] >= other[3]:
+                continue
+            smaller, larger = (side[i], side[j]) if side[i] < side[j] else (side[j], side[i])
+            if larger <= SHADOW_MAX_SIDE_RATIO * smaller and _overlap_of_smaller(box, other) >= SHADOW_OVERLAP_MIN:
+                shadows.add(i)
+                break
+    return [d for i, d in enumerate(detections) if i not in shadows]
+
+
+def test_drop_shadow_boxes_spatial_grid_matches_bruteforce_on_dense_100_stone_boards():
+    rng = random.Random(20261130)
+    ex = BoardStateExtractor(CFG, parallax=DAYLIGHT_PARALLAX)
+
+    for trial in range(10):
+        cells = [(r, c) for r in range(19) for c in range(19)]
+        rng.shuffle(cells)
+        chosen = cells[:100]
+        dets: list[Detection] = []
+        for idx, (r, c) in enumerate(chosen):
+            cls = idx % 2
+            jitter_r = rng.uniform(-0.18, 0.18)
+            jitter_c = rng.uniform(-0.18, 0.18)
+            dets.append(_at(r + jitter_r, c + jitter_c, cls, rng.uniform(0.55, 0.96), cells=rng.uniform(0.98, 1.18)))
+            if idx % 5 == 0:
+                # Shadow box offset 0.40-0.65 cells with lower confidence
+                sr = r + rng.choice((-0.55, 0.55, 0.0))
+                sc = c + (0.55 if sr == r else rng.uniform(-0.2, 0.2))
+                dets.append(_at(sr, sc, cls, rng.uniform(0.30, 0.50), cells=rng.uniform(0.95, 1.10)))
+            if idx % 25 == 0:
+                dets.append(_at(r, c, 2, 0.85, cells=0.8))  # LED box must never be dropped
+        rng.shuffle(dets)
+        got = ex.drop_shadow_boxes(dets, IMG, IMG)
+        expected = _brute_force_drop_shadow_boxes(ex, dets, IMG, IMG)
+        assert got == expected, f"Mismatch on dense trial {trial}"

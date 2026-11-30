@@ -786,7 +786,7 @@ def test_empty_center_hover_duplicate_frames_bad_exposure_spill_never_auto_submi
         def rebuild_engine_moves(self, *args, **kwargs):
             pass
 
-    # 3a) Empty-center hover: high-conf center (9,9) with >=2 empty 5x5 neighbors having low ZNCC -> ambiguous_stone.
+    # 3a) Clean center placement with 5x5 neighbor ZNCC fluctuations confirms cleanly (no false neighborhood_changed).
     env_hover = _bind_real_pipeline(
         metrics, platform="golaxy", my_color="B", is_engine=True, adapter=RejectIfCalledAdapter(), ref_mode="on"
     )
@@ -816,11 +816,13 @@ def test_empty_center_hover_duplicate_frames_bad_exposure_spill_never_auto_submi
             cam_hover,
             [(hover_frame, [_det(9, 9, BLACK, conf=0.93)], 1, i + 2, float(i + 2)) for i in range(4)],
         )
-    assert not any(isinstance(e, ConfirmedMove) for e in evts_hover)
-    assert any(
+    assert not any(
         isinstance(e, dict) and e.get("type") == "ambiguous_stone" and e["data"].get("reason") == "neighborhood_changed"
         for e in evts_hover
     )
+    hover_confirmed = [e for e in evts_hover if isinstance(e, ConfirmedMove)]
+    assert len(hover_confirmed) == 1
+    assert (hover_confirmed[0].row, hover_confirmed[0].col, hover_confirmed[0].color) == (9, 9, BLACK)
 
     # 3b) Duplicate camera (stream_generation, frame_seq): 6 identical reads -> only 1 inference, 0 confirms.
     env_dup = _bind_real_pipeline(
@@ -859,7 +861,7 @@ def test_empty_center_hover_duplicate_frames_bad_exposure_spill_never_auto_submi
     assert delay_exp == 0.5
 
     # 3d) Spill into masked lit empty cell is dropped by BoardStateExtractor; unmasked spill sets is_spilled=True
-    #     and routes to ambiguous_stone (spilled/off_grid) in worker — never ConfirmedMove.
+    #     and routes to ambiguous_stone (spilled) in worker — never ConfirmedMove.
     ext = BoardStateExtractor(CONFIG)
     px_main, py_main = grid_to_px(CONFIG, 5.0, 5.0)
     px_spill, py_spill = grid_to_px(CONFIG, 5.45, 5.0)
@@ -896,7 +898,7 @@ def test_empty_center_hover_duplicate_frames_bad_exposure_spill_never_auto_submi
         and e.get("type") == "ambiguous_stone"
         and e["data"]["row"] == 5
         and e["data"]["col"] == 6
-        and e["data"].get("reason") in ("spilled", "off_grid")
+        and e["data"].get("reason") == "spilled"
         for e in evts_spill
     )
 
@@ -2241,3 +2243,96 @@ def test_api_move_vision_source_pins_validated_node_and_rejects_mid_request_adva
     assert m_plat.local_game_moves == 2
     assert kt_plat_ok.game.current_node.depth == 4
     assert kt_plat_ok.game.current_node.move.coords == (15, 15)
+
+
+# ---------------------------------------------------------------------------
+# Scenario 11: Black Move 105 transient board_lost + _rearm_detection livelock fix
+# ---------------------------------------------------------------------------
+
+
+def test_black_105_transient_board_lost_after_confirm_rearms_and_commits_with_zero_livelock(caplog):
+    """Reproduce Black 105 (13, 5) end-to-end:
+    1) obs=k confirms (13, 5, BLACK) and claims it on SyncStateMachine.
+    2) obs=k+1 suffers a 1-frame transient board_lost -> _handle_confirmed_move rejects with
+       observation_unusable and calls _rearm_detection(force_rearm=True), followed by release_confirmed_move.
+    3) _rearm_detection(force_rearm=True) clears _claimed_points and resets MoveDetector baseline.
+    4) Next usable frames re-confirm (13, 5, BLACK) with ZERO 'claim_confirmed_move rejected' cycles
+       and commit cleanly to BaseGame + gateway.
+    """
+    metrics = AcceptanceMetrics()
+    move_v = (13, 5)
+    move_gtp = vision_to_gtp(*move_v)
+
+    class Move105GolaxyAdapter:
+        is_connected = True
+
+        async def submit_engine_move(self, game_id, col, row):
+            metrics.record_remote_send("golaxy", col, row, expected_coords=move_gtp, is_stateful=False, move_slot=1)
+            return PlatformMove(col=15, row=15, color="W", move_number=2, game_id=game_id)
+
+        def rebuild_engine_moves(self, *args, **kwargs):
+            pass
+
+    env = _bind_real_pipeline(
+        metrics,
+        platform="golaxy",
+        my_color="B",
+        is_engine=True,
+        adapter=Move105GolaxyAdapter(),
+        consistency_frames=3,
+    )
+    app, vision, worker, camera, katrain = (
+        env["app"],
+        env["vision"],
+        env["worker"],
+        env["camera"],
+        env["katrain"],
+    )
+
+    board_105 = katrain.expected_board_np()
+    board_105[move_v] = BLACK
+    f_105 = _board_frame([(move_v[0], move_v[1], BLACK)])
+    dets_105 = [_det(move_v[0], move_v[1], BLACK, conf=0.92)]
+
+    # Step 1: obs=k confirms (13, 5, BLACK)
+    evts_confirm = _run_frames(worker, camera, [(f_105, dets_105, 1, i + 1, float(i + 1)) for i in range(4)])
+    confirmed1 = [e for e in evts_confirm if isinstance(e, ConfirmedMove)]
+    assert len(confirmed1) == 1
+    assert (confirmed1[0].row, confirmed1[0].col, confirmed1[0].color) == (13, 5, BLACK)
+    assert (13, 5, BLACK) in worker._sync._claimed_points
+
+    # Step 2: 1-frame transient board_lost right after obs=k -> frame_usable=False
+    orig_warp = worker._warp_frame
+    worker._warp_frame = lambda _img: (None, False)
+    _run_frames(worker, camera, [(f_105, [], 1, 5, 5.0)])
+    worker._warp_frame = orig_warp
+    assert worker._sync.state == SyncState.BOARD_LOST
+    assert worker.get_status().frame_usable is False
+
+    # Poller validates against obs=k+1 (board_lost) -> rejects with observation_unusable,
+    # calls _rearm_detection(force_rearm=True) and release_confirmed_move.
+    delay_lost = asyncio.run(_handle_confirmed_move(app, vision, "s1", confirmed1[0], LOG))
+    assert delay_lost == 0.5
+    assert metrics.logical_submits == 0
+
+    # Drain worker commands (_rearm_detection SET_EXPECTED_BOARD(force_rearm=True) + RELEASE_CONFIRMED_MOVE)
+    worker._drain_commands()
+    assert worker._sync._claimed_points == set()
+    assert worker._sync.has_confirmed_move is False
+
+    # Step 3: Next usable frames recover from board_lost and re-confirm cleanly with ZERO livelock rejections
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        evts_recover = _run_frames(worker, camera, [(f_105, dets_105, 1, 6 + i, float(6 + i)) for i in range(5)])
+    assert "claim_confirmed_move rejected" not in caplog.text
+    confirmed2 = [e for e in evts_recover if isinstance(e, ConfirmedMove)]
+    assert len(confirmed2) == 1
+    assert (confirmed2[0].row, confirmed2[0].col, confirmed2[0].color) == (13, 5, BLACK)
+
+    delay_ok = asyncio.run(_handle_confirmed_move(app, vision, "s1", confirmed2[0], LOG))
+    assert delay_ok == 0.0
+    assert metrics.wrong_history_sends == 0
+    assert metrics.stateful_duplicate_sends == 0
+    assert metrics.logical_submits == 1
+    assert metrics.local_game_moves == 2
+    assert metrics.remote_history == [("golaxy", move_gtp[0], move_gtp[1])]

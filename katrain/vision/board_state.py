@@ -239,25 +239,42 @@ class BoardStateExtractor:
         ]
         offset: dict[int, float] = {}
         side: dict[int, float] = {}
+        cell_of: dict[int, tuple[int, int]] = {}
+        cell_buckets: dict[tuple[int, int], list[int]] = {}
         for i in stones:
             d = detections[i]
             _, _, fx, fy, _ = self._positions(d, img_w, img_h)
             offset[i] = math.hypot(fy - round(fy), fx - round(fx))
             side[i] = (d.bbox[2] - d.bbox[0] + d.bbox[3] - d.bbox[1]) / 2.0
+            cell = (round(fy), round(fx))
+            cell_of[i] = cell
+            cell_buckets.setdefault(cell, []).append(i)
         shadows = set()
         for i in stones:
             if offset[i] < SHADOW_MIN_OFFSET:
                 continue
             box, conf = detections[i].bbox, detections[i].confidence
-            for j in stones:
-                if j == i or offset[j] >= offset[i] or detections[j].confidence < conf:
-                    continue
-                other = detections[j].bbox
-                if other[0] >= box[2] or box[0] >= other[2] or other[1] >= box[3] or box[1] >= other[3]:
-                    continue  # no intersection: skip the ratio and the division
-                smaller, larger = (side[i], side[j]) if side[i] < side[j] else (side[j], side[i])
-                if larger <= SHADOW_MAX_SIDE_RATIO * smaller and _overlap_of_smaller(box, other) >= SHADOW_OVERLAP_MIN:
-                    shadows.add(i)
+            cr, cc = cell_of[i]
+            dropped = False
+            for dr in (-1, 0, 1):
+                for dc in (-1, 0, 1):
+                    for j in cell_buckets.get((cr + dr, cc + dc), ()):
+                        if j == i or offset[j] >= offset[i] or detections[j].confidence < conf:
+                            continue
+                        other = detections[j].bbox
+                        if other[0] >= box[2] or box[0] >= other[2] or other[1] >= box[3] or box[1] >= other[3]:
+                            continue  # no intersection: skip the ratio and the division
+                        smaller, larger = (side[i], side[j]) if side[i] < side[j] else (side[j], side[i])
+                        if (
+                            larger <= SHADOW_MAX_SIDE_RATIO * smaller
+                            and _overlap_of_smaller(box, other) >= SHADOW_OVERLAP_MIN
+                        ):
+                            shadows.add(i)
+                            dropped = True
+                            break
+                    if dropped:
+                        break
+                if dropped:
                     break
         return [d for i, d in enumerate(detections) if i not in shadows]
 
@@ -472,11 +489,14 @@ class BoardStateExtractor:
             if not self._passes_hysteresis(det, cy, cx, prev_board, add_threshold):
                 continue
             if board[cy][cx] == EMPTY:
+                spilled_via_sticky = bool(
+                    sticky is not None and raw_cell != (cy, cx) and board[raw_cell[0]][raw_cell[1]] != EMPTY
+                )
                 board[cy][cx] = color
                 assignments[(cy, cx)] = CellAssignment(
                     color=color,
                     confidence=det.confidence,
-                    is_spilled=False,
+                    is_spilled=spilled_via_sticky,
                     offset=math.hypot(fy - cy, fx - cx),
                     raw_cell=raw_cell,
                 )
@@ -587,14 +607,21 @@ class BoardStateExtractor:
             out[key] = max(out.get(key, 0.0), det.confidence)
         return out
 
-    def cell_confidences(self, detections: list[Detection], img_w: int, img_h: int) -> dict:
-        """Max detection confidence per rounded intersection — used to classify a
-        pending move as confirmed vs ambiguous (PRD §3.4 ambiguous_stone)."""
+    @staticmethod
+    def cell_confidences_from_color(
+        color_conf_map: dict[tuple[int, int, int], float],
+    ) -> dict[tuple[int, int], float]:
+        """Collapse color-bound ``(row, col, color)`` confidences to max confidence per ``(row, col)``."""
         out: dict[tuple[int, int], float] = {}
-        for (r, c, _), conf in self.cell_color_confidences(detections, img_w, img_h).items():
+        for (r, c, _), conf in color_conf_map.items():
             key = (r, c)
             out[key] = max(out.get(key, 0.0), conf)
         return out
+
+    def cell_confidences(self, detections: list[Detection], img_w: int, img_h: int) -> dict:
+        """Max detection confidence per rounded intersection — used to classify a
+        pending move as confirmed vs ambiguous (PRD §3.4 ambiguous_stone)."""
+        return self.cell_confidences_from_color(self.cell_color_confidences(detections, img_w, img_h))
 
     @staticmethod
     def board_to_string(board: np.ndarray) -> str:

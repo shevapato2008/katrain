@@ -340,7 +340,7 @@ def test_lit_lamp_period_does_not_consume_conflict_attempt_or_mark_ref_disputed(
     assert (confirmed[0].row, confirmed[0].col, confirmed[0].color) == (9, 9, BLACK)
 
 
-def test_empty_center_hover_with_5x5_neighbor_zncc_anomalies_routes_to_review_not_auto_submit():
+def test_empty_center_placement_with_5x5_neighbor_zncc_anomalies_confirms_cleanly():
     ref_frame = _board_frame()
     hover_frame = _board_frame([(9, 9, BLACK)])
     entries = [(hover_frame, 1, i + 1, float(i + 2)) for i in range(4)]
@@ -372,11 +372,13 @@ def test_empty_center_hover_with_5x5_neighbor_zncc_anomalies_routes_to_review_no
         worker._loop()
 
     evts = _events(worker)
-    assert not any(isinstance(e, ConfirmedMove) for e in evts)
-    ambig = [e for e in evts if isinstance(e, dict) and e.get("type") == "ambiguous_stone"]
-    assert len(ambig) == 1
-    assert ambig[0]["data"]["row"] == 9 and ambig[0]["data"]["col"] == 9
-    assert ambig[0]["data"]["reason"] == "neighborhood_changed"
+    assert not any(
+        isinstance(e, dict) and e.get("type") == "ambiguous_stone" and e["data"].get("reason") == "neighborhood_changed"
+        for e in evts
+    )
+    confirmed = [e for e in evts if isinstance(e, ConfirmedMove)]
+    assert len(confirmed) == 1
+    assert (confirmed[0].row, confirmed[0].col, confirmed[0].color) == (9, 9, BLACK)
 
 
 def test_unaveraged_single_frame_witness_blocks_averager_ghost_after_hand_leaves():
@@ -626,23 +628,43 @@ def test_large_capture_exemption_prevents_false_board_lost_in_worker_loop():
     assert (confirmed[0].row, confirmed[0].col, confirmed[0].color) == (0, 0, BLACK)
 
 
-def test_off_grid_stone_routes_to_ambiguous_not_auto_submit():
+@pytest.mark.parametrize("offset_cells", [0.31, 0.36, 0.42])
+def test_normal_off_center_stone_snaps_and_confirms_without_off_grid_diversion(offset_cells):
     frame = _board_frame([(9, 9, BLACK)])
-    cam = _DuplicateMetadataCamera([(frame, 1, i + 1, float(i + 2)) for i in range(3)])
-    w = _make_inprocess(cam, consistency_frames=3)
-    w._warp_frame = lambda img: (img, True)
-    x, y = grid_to_px(CONFIG, 9.36, 9.0)
-    w._detector.detect.return_value = [
-        Detection(x_center=x, y_center=y, class_id=0, confidence=0.92, bbox=(x - 20, y - 20, x + 20, y + 20))
-    ]
-    w._running = True
-    w._loop()
+    x, y = grid_to_px(CONFIG, 9.0 + offset_cells, 9.0)
+    det = Detection(x_center=x, y_center=y, class_id=0, confidence=0.92, bbox=(x - 20, y - 20, x + 20, y + 20))
 
-    evts = _events(w)
-    assert not any(isinstance(e, ConfirmedMove) for e in evts)
-    ambig = [e for e in evts if isinstance(e, dict) and e.get("type") == "ambiguous_stone"]
-    assert len(ambig) == 1
-    assert ambig[0]["data"]["reason"] == "off_grid"
+    cam1 = _DuplicateMetadataCamera([(frame, 1, i + 1, float(i + 2)) for i in range(3)])
+    w1 = _make_inprocess(cam1, consistency_frames=3)
+    w1._warp_frame = lambda img: (img, True)
+    w1._detector.detect.return_value = [det]
+    w1._running = True
+    w1._loop()
+
+    evts1 = _events(w1)
+    assert not any(
+        isinstance(e, dict) and e.get("type") == "ambiguous_stone" and e["data"].get("reason") == "off_grid"
+        for e in evts1
+    )
+    confirmed1 = [e for e in evts1 if isinstance(e, ConfirmedMove)]
+    assert len(confirmed1) == 1
+    assert (confirmed1[0].row, confirmed1[0].col, confirmed1[0].color) == (9, 9, BLACK)
+
+    cam2 = _DuplicateIdentifiedCamera([(frame, i + 1, float(i + 2)) for i in range(3)])
+    w2 = _make_subprocess(cam2, consistency_frames=3)
+    w2._board_finder.find_focus.return_value = (frame, True)
+    w2._detector.detect.return_value = [det]
+    w2._running = True
+    w2._processing_loop()
+
+    evts2 = _events(w2)
+    assert not any(
+        isinstance(e, dict) and e.get("type") == "ambiguous_stone" and e["data"].get("reason") == "off_grid"
+        for e in evts2
+    )
+    confirmed2 = [e for e in evts2 if isinstance(e, ConfirmedMove)]
+    assert len(confirmed2) == 1
+    assert (confirmed2[0].row, confirmed2[0].col, confirmed2[0].color) == (9, 9, BLACK)
 
 
 def test_diag_ring_records_last_10_frames():
@@ -1008,30 +1030,41 @@ def test_workers_scope_pending_and_fast_peak_by_expected_color():
 
 
 def test_ambiguous_non_low_confidence_log_does_not_claim_peak_lt_gate(caplog):
-    frame = _board_frame([(9, 9, BLACK)])
-    x, y = grid_to_px(CONFIG, 9.36, 9.0)
-    off_grid_det = Detection(x_center=x, y_center=y, class_id=0, confidence=0.92, bbox=(x - 20, y - 20, x + 20, y + 20))
+    expected = _empty()
+    expected[9, 9] = BLACK
+    frame = _board_frame([(9, 9, BLACK), (9, 10, BLACK)])
+    x, y = grid_to_px(CONFIG, 9.32, 9.0)
+    base_det = _det(9, 9, 0, conf=0.95)
+    spilled_det = Detection(x_center=x, y_center=y, class_id=0, confidence=0.92, bbox=(x - 20, y - 20, x + 20, y + 20))
 
     cam1 = _DuplicateMetadataCamera([(frame, 1, i + 1, float(i + 2)) for i in range(3)])
     w1 = _make_inprocess(cam1, consistency_frames=3)
+    w1._expected_np = expected.copy()
+    w1._sync.reset(expected)
+    w1._sync.set_expected_board(expected, expected_node_id=10)
+    w1._move_detector.force_sync(expected)
     w1._warp_frame = lambda img: (img, True)
-    w1._detector.detect.return_value = [off_grid_det]
+    w1._detector.detect.return_value = [base_det, spilled_det]
     w1._running = True
     with caplog.at_level("INFO"):
         w1._loop()
     assert "0.92 < 0.55" not in caplog.text
-    assert "reason=off_grid" in caplog.text
+    assert "reason=spilled" in caplog.text
 
     caplog.clear()
     cam2 = _DuplicateIdentifiedCamera([(frame, i + 1, float(i + 2)) for i in range(3)])
     w2 = _make_subprocess(cam2, consistency_frames=3)
+    w2._expected_np = expected.copy()
+    w2._sync.reset(expected)
+    w2._sync.set_expected_board(expected, expected_node_id=10)
+    w2._move_detector.force_sync(expected)
     w2._board_finder.find_focus.return_value = (frame, True)
-    w2._detector.detect.return_value = [off_grid_det]
+    w2._detector.detect.return_value = [base_det, spilled_det]
     w2._running = True
     with caplog.at_level("INFO"):
         w2._processing_loop()
     assert "0.92 < 0.55" not in caplog.text
-    assert "reason=off_grid" in caplog.text
+    assert "reason=spilled" in caplog.text
 
 
 def test_promoter_pauses_in_conflict_and_ignores_wrong_color():
@@ -1135,23 +1168,29 @@ def test_opt_in_debug_dump_triggers_on_conflict_ambiguous_illegal_and_board_lost
     monkeypatch.setattr(wip, "DUMP_FLAG", str(flag_path))
     monkeypatch.setattr(wip, "DUMP_DIR", str(out_dir))
 
-    # Ambiguous stone (off_grid) + move_conflict + board_lost
-    frame = _board_frame([(9, 9, BLACK)])
+    # Ambiguous stone (spilled) + move_conflict + board_lost
+    expected = _empty()
+    expected[9, 9] = BLACK
+    frame = _board_frame([(9, 9, BLACK), (9, 10, BLACK)])
     cam = _DuplicateMetadataCamera([(frame, 1, i + 1, float(i + 2)) for i in range(6)])
     w = _make_inprocess(cam, consistency_frames=3)
-    x, y = grid_to_px(CONFIG, 9.36, 9.0)
-    off_grid_det = Detection(x_center=x, y_center=y, class_id=0, confidence=0.92, bbox=(x - 20, y - 20, x + 20, y + 20))
+    w._expected_np = expected.copy()
+    w._sync.reset(expected)
+    w._sync.set_expected_board(expected, expected_node_id=10)
+    w._move_detector.force_sync(expected)
+    x, y = grid_to_px(CONFIG, 9.32, 9.0)
+    spilled_det = Detection(x_center=x, y_center=y, class_id=0, confidence=0.92, bbox=(x - 20, y - 20, x + 20, y + 20))
     call_idx = [0]
 
     def warp_fn(img):
         call_idx[0] += 1
-        # Frames 1-3: off_grid stone triggers ambiguous_stone; Frames 4-6: board not found -> board_lost
+        # Frames 1-3: spilled stone triggers ambiguous_stone; Frames 4-6: board not found -> board_lost
         if call_idx[0] <= 3:
             return img, True
         return None, False
 
     w._warp_frame = warp_fn
-    w._detector.detect.return_value = [off_grid_det]
+    w._detector.detect.return_value = [_det(9, 9, 0, conf=0.95), spilled_det]
     w._running = True
     w._loop()
 
@@ -1262,3 +1301,257 @@ def test_get_board_observation_details_includes_conflict_id():
     svc._worker = worker
     details = svc.get_board_observation_details()
     assert details["conflict_id"] == "cid-live-7"
+
+
+def test_premature_illegal_change_suppressed_for_active_pending_move_but_kept_for_real_mismatches():
+    """Case A: Active single-cell pending_move counting to 5 frames while SyncStateMachine hits
+    illegal_change early (e.g. illegal_change_frames=3) does NOT flash premature illegal_change,
+    then confirms cleanly.
+    Case B: Claimed-and-rejected, uncounted/wrong-color, multi-stone, or missing mismatch DOES
+    still emit illegal_change.
+    """
+    frame_99 = _board_frame([(9, 9, BLACK)])
+    dets_99 = [_det(9, 9, 0, conf=0.60)]  # slow path: below fast confirm, counts full 5 frames
+
+    # --- Case A (InProcessAdapter & _VisionWorkerLoop) ---
+    cam1 = _DuplicateMetadataCamera([(frame_99, 1, i + 1, float(i + 2)) for i in range(6)])
+    w1 = _make_inprocess(cam1, consistency_frames=5)
+    w1._expected_color = BLACK
+    w1._fast_confirm_frames = 3
+    w1._fast_confirm_confidence = 0.75
+    w1._sync = SyncStateMachine(illegal_change_frames=3)
+    w1._sync.bind()
+    w1._sync.confirm_pose_lock()
+    w1._sync.set_expected_board(_empty(), expected_node_id=10)
+    w1._warp_frame = lambda img: (img, True)
+    w1._detector.detect.return_value = dets_99
+    w1._running = True
+    w1._loop()
+
+    evts1 = _events(w1)
+    assert not any(isinstance(e, dict) and e.get("type") == "illegal_change" for e in evts1)
+    confirmed1 = [e for e in evts1 if isinstance(e, ConfirmedMove)]
+    assert len(confirmed1) == 1
+    assert (confirmed1[0].row, confirmed1[0].col, confirmed1[0].color) == (9, 9, BLACK)
+
+    cam2 = _DuplicateIdentifiedCamera([(frame_99, i + 1, float(i + 2)) for i in range(6)])
+    w2 = _make_subprocess(cam2, consistency_frames=5)
+    w2._expected_color = BLACK
+    w2._fast_confirm_frames = 3
+    w2._fast_confirm_confidence = 0.75
+    w2._sync = SyncStateMachine(illegal_change_frames=3)
+    w2._sync.bind()
+    w2._sync.confirm_pose_lock()
+    w2._sync.set_expected_board(_empty(), expected_node_id=10)
+    w2._board_finder.find_focus.return_value = (frame_99, True)
+    w2._detector.detect.return_value = dets_99
+    w2._running = True
+    w2._processing_loop()
+
+    evts2 = _events(w2)
+    assert not any(isinstance(e, dict) and e.get("type") == "illegal_change" for e in evts2)
+    confirmed2 = [e for e in evts2 if isinstance(e, ConfirmedMove)]
+    assert len(confirmed2) == 1
+    assert (confirmed2[0].row, confirmed2[0].col, confirmed2[0].color) == (9, 9, BLACK)
+
+    # --- Case B1: Claimed-and-released (in _claimed_points) still emits illegal_change ---
+    cam_b1 = _DuplicateMetadataCamera([(frame_99, 1, i + 1, float(i + 2)) for i in range(5)])
+    wb1 = _make_inprocess(cam_b1, consistency_frames=5)
+    wb1._expected_color = BLACK
+    wb1._sync = SyncStateMachine(illegal_change_frames=3)
+    wb1._sync.bind()
+    wb1._sync.confirm_pose_lock()
+    wb1._sync.set_expected_board(_empty(), expected_node_id=10)
+    prior = ConfirmedMove(col=9, row=9, color=BLACK, observation_seq=1, binding_epoch=1, expected_revision=1)
+    obs_99 = _empty()
+    obs_99[9, 9] = BLACK
+    assert wb1._sync.claim_confirmed_move(prior, obs_99)
+    assert wb1._sync.release_confirmed_move(prior.token)
+    wb1._warp_frame = lambda img: (img, True)
+    wb1._detector.detect.return_value = dets_99
+    wb1._running = True
+    wb1._loop()
+    evts_b1 = _events(wb1)
+    assert not any(isinstance(e, ConfirmedMove) for e in evts_b1)
+    assert any(isinstance(e, dict) and e.get("type") == "illegal_change" for e in evts_b1)
+
+    # --- Case B2: Uncounted wrong-color stone when BLACK expected still emits illegal_change ---
+    frame_w = _board_frame([(9, 9, WHITE)])
+    cam_b2 = _DuplicateMetadataCamera([(frame_w, 1, i + 1, float(i + 2)) for i in range(5)])
+    wb2 = _make_inprocess(cam_b2, consistency_frames=5)
+    wb2._expected_color = BLACK
+    wb2._sync = SyncStateMachine(illegal_change_frames=3)
+    wb2._sync.bind()
+    wb2._sync.confirm_pose_lock()
+    wb2._sync.set_expected_board(_empty(), expected_node_id=10)
+    wb2._warp_frame = lambda img: (img, True)
+    wb2._detector.detect.return_value = [_det(9, 9, 1, conf=0.90)]
+    wb2._running = True
+    wb2._loop()
+    assert any(isinstance(e, dict) and e.get("type") == "illegal_change" for e in _events(wb2))
+
+    # --- Case B3: Multi-stone mismatch still emits illegal_change ---
+    frame_multi = _board_frame([(9, 9, BLACK), (10, 10, BLACK)])
+    cam_b3 = _DuplicateMetadataCamera([(frame_multi, 1, i + 1, float(i + 2)) for i in range(5)])
+    wb3 = _make_inprocess(cam_b3, consistency_frames=5)
+    wb3._expected_color = BLACK
+    wb3._sync = SyncStateMachine(illegal_change_frames=3)
+    wb3._sync.bind()
+    wb3._sync.confirm_pose_lock()
+    wb3._sync.set_expected_board(_empty(), expected_node_id=10)
+    wb3._warp_frame = lambda img: (img, True)
+    wb3._detector.detect.return_value = [_det(9, 9, 0, conf=0.90), _det(10, 10, 0, conf=0.90)]
+    wb3._running = True
+    wb3._loop()
+    assert any(isinstance(e, dict) and e.get("type") == "illegal_change" for e in _events(wb3))
+
+
+@pytest.mark.parametrize("kind", ["inprocess", "subprocess"])
+def test_black_105_force_rearm_clears_claimed_points_and_breaks_livelock(kind, caplog):
+    frame = _board_frame([(13, 5, BLACK)])
+    det_13_5 = [_det(13, 5, 0, conf=0.92)]
+    empty = _empty()
+
+    if kind == "inprocess":
+        cam = _DuplicateMetadataCamera([(frame, 1, i + 1, float(i + 2)) for i in range(6)])
+        w = _make_inprocess(cam, consistency_frames=3)
+        w._warp_frame = lambda img: (img, True)
+        run_loop = w._loop
+        drain = w._drain_commands
+    else:
+        cam = _DuplicateIdentifiedCamera([(frame, i + 1, float(i + 2)) for i in range(6)])
+        w = _make_subprocess(cam, consistency_frames=3)
+        w._board_finder.find_focus.return_value = (frame, True)
+        run_loop = w._processing_loop
+        drain = w._process_commands
+
+    w._expected_node_id = 10
+    w._expected_color = BLACK
+    w._detector.detect.return_value = det_13_5
+    w._running = True
+    run_loop()
+
+    first_confirmed = [e for e in _events(w) if isinstance(e, ConfirmedMove)]
+    assert len(first_confirmed) == 1
+    move1 = first_confirmed[0]
+    assert (move1.row, move1.col, move1.color) == (13, 5, BLACK)
+    assert (13, 5, BLACK) in w._sync._claimed_points
+
+    # Simulate transient board_lost + server _rearm_detection(force_rearm=True) + RELEASE_CONFIRMED_MOVE
+    w._cmd_queue.put(
+        WorkerCommand(
+            CommandType.SET_EXPECTED_BOARD,
+            {
+                "board": empty.tolist(),
+                "expected_node_id": 10,
+                "binding_epoch": 1,
+                "expected_revision": 1,
+                "expected_player": "B",
+                "force_rearm": True,
+            },
+        )
+    )
+    w._cmd_queue.put(WorkerCommand(CommandType.RELEASE_CONFIRMED_MOVE, {"token": move1.token}))
+    drain()
+    assert w._sync._claimed_points == set()
+    assert w._sync.has_confirmed_move is False
+
+    # Subsequent usable frames re-confirm cleanly with ZERO "claim_confirmed_move rejected" warnings
+    if kind == "inprocess":
+        cam._entries = [(frame, 1, i + 10, float(i + 12)) for i in range(5)]
+    else:
+        cam._entries = [(frame, i + 10, float(i + 12)) for i in range(5)]
+    caplog.clear()
+    w._running = True
+    with caplog.at_level("WARNING"):
+        run_loop()
+
+    assert "claim_confirmed_move rejected" not in caplog.text
+    reconfirmed = [e for e in _events(w) if isinstance(e, ConfirmedMove)]
+    assert len(reconfirmed) == 1
+    assert (reconfirmed[0].row, reconfirmed[0].col, reconfirmed[0].color) == (13, 5, BLACK)
+
+
+def test_workers_derive_conf_map_without_redundant_cell_confidences_call():
+    frame = _board_frame([(9, 9, BLACK)])
+    det = [_det(9, 9, 0, conf=0.88)]
+
+    cam1 = _DuplicateMetadataCamera([(frame, 1, 1, 2.0)])
+    w1 = _make_inprocess(cam1, consistency_frames=3)
+    w1._warp_frame = lambda img: (img, True)
+    w1._detector.detect.return_value = det
+    with patch.object(BoardStateExtractor, "cell_confidences", side_effect=AssertionError("redundant call")):
+        w1._running = True
+        w1._loop()
+    assert w1._prev_conf_map == {(9, 9): pytest.approx(0.88)}
+
+    cam2 = _DuplicateIdentifiedCamera([(frame, 1, 2.0)])
+    w2 = _make_subprocess(cam2, consistency_frames=3)
+    w2._board_finder.find_focus.return_value = (frame, True)
+    w2._detector.detect.return_value = det
+    with patch.object(BoardStateExtractor, "cell_confidences", side_effect=AssertionError("redundant call")):
+        w2._running = True
+        w2._processing_loop()
+    assert w2._prev_conf_map == {(9, 9): pytest.approx(0.88)}
+
+
+def test_publish_current_expected_force_rearm_sends_flag_even_when_unchanged():
+    from katrain.web.core.physical_play_orchestrator import publish_current_expected
+
+    svc = VisionService(VisionServiceConfig())
+    worker = MagicMock()
+    svc._worker = worker
+    state = {"stones": [], "board_size": [19, 19], "current_node_id": 10, "player_to_move": "B"}
+    session = SimpleNamespace(
+        game_type="free",
+        last_state=state,
+        katrain=SimpleNamespace(game=object(), get_state=lambda: state),
+    )
+    svc.bind_session("s", session=session)
+    source = svc.capture_binding_source("s", session)
+
+    assert publish_current_expected(svc, "s", session, source) is True
+    worker.send_command.reset_mock()
+
+    # Unchanged target with force_rearm=True must still send SET_EXPECTED_BOARD with force_rearm=True
+    publish_current_expected(svc, "s", session, source, force_rearm=True)
+    set_cmds = [
+        call.args[0]
+        for call in worker.send_command.call_args_list
+        if call.args[0].action == CommandType.SET_EXPECTED_BOARD
+    ]
+    assert len(set_cmds) == 1
+    assert set_cmds[0].data["force_rearm"] is True
+
+
+@pytest.mark.parametrize("kind", ["inprocess", "subprocess"])
+def test_bare_release_without_force_rearm_prevents_move_detector_spin(kind, caplog):
+    frame = _board_frame([(13, 5, BLACK)])
+    det_13_5 = [_det(13, 5, 0, conf=0.92)]
+
+    if kind == "inprocess":
+        cam = _DuplicateMetadataCamera([(frame, 1, i + 1, float(i + 2)) for i in range(6)])
+        w = _make_inprocess(cam, consistency_frames=3)
+        w._warp_frame = lambda img: (img, True)
+        run_loop = w._loop
+    else:
+        cam = _DuplicateIdentifiedCamera([(frame, i + 1, float(i + 2)) for i in range(6)])
+        w = _make_subprocess(cam, consistency_frames=3)
+        w._board_finder.find_focus.return_value = (frame, True)
+        run_loop = w._processing_loop
+
+    w._expected_color = BLACK
+    w._detector.detect.return_value = det_13_5
+    obs = _empty()
+    obs[13, 5] = BLACK
+    prior = ConfirmedMove(row=13, col=5, color=BLACK, observation_seq=1, binding_epoch=1, expected_revision=1)
+    assert w._sync.claim_confirmed_move(prior, obs) is True
+    assert w._sync.release_confirmed_move(prior.token) is True
+
+    w._running = True
+    with caplog.at_level("WARNING"):
+        run_loop()
+
+    assert "claim_confirmed_move rejected" not in caplog.text
+    assert not any(isinstance(e, ConfirmedMove) for e in _events(w))
+    assert w._move_detector.leader_for(BLACK) is None

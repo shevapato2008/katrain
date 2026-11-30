@@ -151,3 +151,73 @@ class TestUnrelatedMissingExpectedCells:
         obs_plain_missing[8, 6] = BLACK
         obs_plain_missing[9, 2] = EMPTY
         assert unrelated_missing_expected_cells(expected, obs_plain_missing, 8, 6, BLACK) == {(9, 2)}
+
+
+class TestShouldSuppressPendingIllegalChange:
+    def test_suppresses_only_active_unclaimed_non_conflict_non_ambig_single_cell(self):
+        from katrain.vision.gating import should_suppress_pending_illegal_change
+
+        pos = (9, 9, 1)
+        data = {"positions": [pos], "missing": []}
+        assert (
+            should_suppress_pending_illegal_change(
+                "illegal_change",
+                data,
+                active_leader=pos,
+                in_conflict=False,
+                claimed_points=set(),
+                ambig_diverted=None,
+            )
+            is True
+        )
+        assert (
+            should_suppress_pending_illegal_change(
+                "illegal_change",
+                data,
+                active_leader=pos,
+                in_conflict=True,
+                claimed_points=set(),
+            )
+            is False
+        )
+        assert (
+            should_suppress_pending_illegal_change(
+                "illegal_change",
+                data,
+                active_leader=pos,
+                in_conflict=False,
+                claimed_points={pos},
+            )
+            is False
+        )
+        assert (
+            should_suppress_pending_illegal_change(
+                "illegal_change",
+                data,
+                active_leader=pos,
+                in_conflict=False,
+                claimed_points=set(),
+                ambig_diverted=pos,
+            )
+            is False
+        )
+        assert (
+            should_suppress_pending_illegal_change(
+                "illegal_change",
+                {"positions": [pos], "missing": [(1, 1, 2)]},
+                active_leader=pos,
+                in_conflict=False,
+                claimed_points=set(),
+            )
+            is False
+        )
+        assert (
+            should_suppress_pending_illegal_change(
+                "illegal_change",
+                {"positions": [pos, (10, 10, 1)], "missing": []},
+                active_leader=pos,
+                in_conflict=False,
+                claimed_points=set(),
+            )
+            is False
+        )

@@ -35,17 +35,18 @@ from katrain.vision.gating import (
     HintObservationGate,
     build_move_conflict_event,
     compute_unvoted_veto_cells,
-    count_neighborhood_zncc_anomalies,
     emit_diag_log,
     filter_promoter_candidates,
     log_ambiguous_confirmation,
     mean_detection_confidence,
+    merge_claimed_ignore_cells,
     move_event,
     read_camera_frame,
     record_diag_frame,
     should_detect_moves,
     should_feed_sync,
     should_feed_sync_frame,
+    should_suppress_pending_illegal_change,
     should_suppress_same_frame_illegal_change,
     unrelated_missing_expected_cells,
 )
@@ -2021,6 +2022,7 @@ class InProcessAdapter:
                             expected_board=self._expected_np,
                         )
                         color_conf_map = extractor.cell_color_confidences(detections, img_w=w, img_h=h)
+                        conf_map = extractor.cell_confidences_from_color(color_conf_map)
                     else:
                         observed_board = extractor.detections_to_board(
                             detections + sustained,
@@ -2034,7 +2036,7 @@ class InProcessAdapter:
                         )
                         assignments = {}
                         color_conf_map = {}
-                    conf_map = extractor.cell_confidences(detections, img_w=w, img_h=h)
+                        conf_map = extractor.cell_confidences(detections, img_w=w, img_h=h)
 
                     # 2-frame per-cell voting (ported from worker.py): a cell may only
                     # change when two consecutive frames agree; disagreement holds the
@@ -2200,6 +2202,9 @@ class InProcessAdapter:
                         raw_frame=frame,
                     )
                     claimed_this_frame: tuple[int, int, int] | None = None
+                    ambig_diverted_this_frame: tuple[int, int, int] | None = None
+                    active_pending_after: tuple[int, int, int] | None = None
+                    md_in_conflict = False
 
                     # Outer gate = our monitor/armed/paused gate (subsumes develop's `not self._paused`).
                     # bound → develop's confidence-gated game pipeline (ambiguous dialog / ConfirmedMove);
@@ -2233,6 +2238,7 @@ class InProcessAdapter:
                             self._fast_confirm_frames if fast else self._move_detector.consistency_frames
                         )
                         prior_conflict_id = self._active_conflict_id
+                        detect_ignore = merge_claimed_ignore_cells(masked, self._sync, monitor=self._monitor)
                         if is_real_md:
                             unvoted_veto = compute_unvoted_veto_cells(
                                 denied_observation, observed_board, self._move_detector.prev_board
@@ -2240,7 +2246,7 @@ class InProcessAdapter:
                             spill_cells = {cell for cell, a in assignments.items() if a.is_spilled}
                             move_result = self._move_detector.detect_new_move(
                                 observed_board,
-                                ignore_cells=masked,
+                                ignore_cells=detect_ignore,
                                 required_frames=self._fast_confirm_frames if fast else None,
                                 expected_color=active_expected_color,
                                 unvoted_veto_cells=unvoted_veto or None,
@@ -2249,7 +2255,7 @@ class InProcessAdapter:
                         else:
                             move_result = self._move_detector.detect_new_move(
                                 observed_board,
-                                ignore_cells=masked,
+                                ignore_cells=detect_ignore,
                                 required_frames=self._fast_confirm_frames if fast else None,
                             )
                         if is_real_md:
@@ -2322,14 +2328,12 @@ class InProcessAdapter:
                                     if isinstance(extractor, BoardStateExtractor):
                                         assignment = assignments.get((row, col))
                                         is_spilled = bool(assignment.is_spilled) if assignment is not None else False
-                                        offset = float(assignment.offset) if assignment is not None else 0.0
                                         conf = color_conf_map.get(
                                             (row, col, color),
                                             self._prev_color_conf_map.get((row, col, color), 0.0),
                                         )
                                     else:
                                         is_spilled = False
-                                        offset = 0.0
                                         conf = conf_map.get((row, col), self._prev_conf_map.get((row, col), 0.0))
                                     conf = (
                                         self._conf_peak.gate_confidence(row, col, conf, color=color)
@@ -2342,38 +2346,16 @@ class InProcessAdapter:
                                     ambiguous_gate = self._ambiguous_confidence
                                     if self._move_detector.is_suspect(row, col):
                                         ambiguous_gate = min(0.95, ambiguous_gate + SUSPECT_CONFIDENCE_BONUS)
-                                    neighbor_anomalies = (
-                                        count_neighborhood_zncc_anomalies(
-                                            self._last_ref_sim,
-                                            self._expected_np,
-                                            observed_board,
-                                            row,
-                                            col,
-                                            lit_points=self._lit_points,
-                                            reference_board=self._reference.board,
-                                            zncc_threshold=REFERENCE_ZNCC,
-                                        )
-                                        if (
-                                            local_window is None
-                                            and self._last_ref_sim is not None
-                                            and self._reference is not None
-                                            and self._reference_live()
-                                        )
-                                        else 0
-                                    )
                                     ambig_reason = None
                                     if is_spilled:
                                         ambig_reason = "spilled"
-                                    elif offset > 0.30:
-                                        ambig_reason = "off_grid"
                                     elif self._ref_disputed[row, col]:
                                         ambig_reason = "ref_disputed"
-                                    elif neighbor_anomalies >= 2:
-                                        ambig_reason = "neighborhood_changed"
                                     elif conf < ambiguous_gate:
                                         ambig_reason = "low_confidence"
 
                                     if ambig_reason is not None:
+                                        ambig_diverted_this_frame = (int(row), int(col), int(color))
                                         self._move_detector.charge_carded_confirmation(row, col)
                                         if (
                                             self._frame_count - self._ambig_last_emit.get((row, col), -(10**9))
@@ -2535,6 +2517,12 @@ class InProcessAdapter:
                                 )
                         self._prev_conf_map = conf_map
                         self._prev_color_conf_map = color_conf_map
+                        active_pending_after = (
+                            self._move_detector.leader_for(active_expected_color)
+                            if is_real_md
+                            else self._move_detector.pending_move
+                        )
+                        md_in_conflict = bool(self._move_detector.in_conflict) if is_real_md else False
 
                         about_to_confirm = (
                             self._move_detector.about_to_confirm_for(active_expected_color)
@@ -2552,8 +2540,19 @@ class InProcessAdapter:
                                 _use_active=False,
                             )
 
+                    raw_claimed = getattr(self._sync, "_claimed_points", ())
+                    claimed_points = raw_claimed if isinstance(raw_claimed, (set, frozenset)) else ()
                     for evt in pending_sync_events:
-                        if should_suppress_same_frame_illegal_change(evt.type.value, evt.data, claimed_this_frame):
+                        if should_suppress_same_frame_illegal_change(
+                            evt.type.value, evt.data, claimed_this_frame
+                        ) or should_suppress_pending_illegal_change(
+                            evt.type.value,
+                            evt.data,
+                            active_leader=active_pending_after,
+                            in_conflict=md_in_conflict,
+                            claimed_points=claimed_points,
+                            ambig_diverted=ambig_diverted_this_frame,
+                        ):
                             continue
                         if evt.type in (SyncEventType.ILLEGAL_CHANGE, SyncEventType.BOARD_LOST):
                             emit_diag_log(logger, evt.type.value, self._diag_ring, data=evt.data)
@@ -3103,15 +3102,17 @@ class InProcessAdapter:
                 baseline_ok = self._move_detector.prev_board is not None and np.array_equal(
                     self._move_detector.prev_board, board
                 )
+                force_rearm = bool(cmd.data.get("force_rearm"))
                 self._sync.set_expected_board(
                     board,
                     expected_node_id=new_node_id,
                     **({"recovery_id": cmd.data["recovery_id"]} if "recovery_id" in cmd.data else {}),
+                    **({"force_rearm": True} if force_rearm else {}),
                 )
                 node_changed = new_node_id is not None and new_node_id != prev_node_id
                 rev_changed = bool(revision and revision != prev_revision)
                 color_changed = prev_expected_color != self._expected_color
-                if node_changed or rev_changed or color_changed:
+                if node_changed or rev_changed or color_changed or (force_rearm and "recovery_id" not in cmd.data):
                     self._move_detector.clear_candidates()
                     self._conf_peak.observe(None, {})
                     self._clear_conflict_state()

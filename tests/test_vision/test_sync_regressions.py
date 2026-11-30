@@ -221,3 +221,30 @@ def test_owned_extra_does_not_mask_mature_missing_capture_or_board_lost():
     observed[3, 3] = 1
     sync.claim_confirmed_move(ConfirmedMove(3, 3, 1, 10, 2, 8), observed)
     assert sync.update(observed)[0].type == SyncEventType.CAPTURE_PENDING
+
+
+def test_set_expected_board_force_rearm_clears_confirmed_and_claimed_on_unchanged_board():
+    from katrain.vision.ipc import ConfirmedMove
+
+    sync = _synced_machine()
+    expected = empty_board()
+    sync.set_expected_board(expected, expected_node_id=10)
+    observed = board_with({(13, 5): BLACK})
+    move = ConfirmedMove(row=13, col=5, color=BLACK, observation_seq=1992, binding_epoch=1, expected_revision=1)
+    assert sync.claim_confirmed_move(move, observed) is True
+    assert sync.release_confirmed_move(move.token) is True
+    # Without force_rearm on unchanged board/node, re-claim is rejected
+    assert not sync.claim_confirmed_move(
+        ConfirmedMove(row=13, col=5, color=BLACK, observation_seq=1993, binding_epoch=1, expected_revision=1), observed
+    )
+    # With force_rearm=True on unchanged board/node, _claimed_points and _confirmed_move clear
+    sync.set_expected_board(expected, expected_node_id=10, force_rearm=True)
+    assert sync._claimed_points == set()
+    assert sync.has_confirmed_move is False
+    assert sync.claim_confirmed_move(
+        ConfirmedMove(row=13, col=5, color=BLACK, observation_seq=1994, binding_epoch=1, expected_revision=1), observed
+    )
+    # force_rearm=True also invalidates an active un-released _confirmed_move when recovery_id is None
+    sync.set_expected_board(expected, expected_node_id=10, force_rearm=True)
+    assert sync.has_confirmed_move is False
+    assert sync._claimed_points == set()

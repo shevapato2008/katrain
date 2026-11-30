@@ -165,7 +165,12 @@ class SyncStateMachine:
         return True
 
     def set_expected_board(
-        self, board: np.ndarray, *, expected_node_id: int | None = None, recovery_id: str | None = None
+        self,
+        board: np.ndarray,
+        *,
+        expected_node_id: int | None = None,
+        recovery_id: str | None = None,
+        force_rearm: bool = False,
     ) -> None:
         """Set the expected board (from game engine).
 
@@ -176,9 +181,19 @@ class SyncStateMachine:
         exact physical match.
         """
         board_changed = not np.array_equal(board, self._expected_board)
-        if board_changed or expected_node_id != self._expected_node_id:
+        if board_changed or expected_node_id != self._expected_node_id or (force_rearm and recovery_id is None):
             self.invalidate_confirmed_move()
             self._claimed_points.clear()
+        elif force_rearm:
+            # Scoped recovery (recovery_id set) preserves an active in-flight confirmation
+            # token on an unchanged node while clearing stale non-owner claims.
+            owner = self._confirmed_move
+            if owner is None:
+                self._claimed_points.clear()
+            else:
+                self._claimed_points = {
+                    cell for cell in self._claimed_points if cell == (owner.row, owner.col, owner.color)
+                }
         if board_changed:
             self._prev_expected_board = self._expected_board.copy()
             self._expected_board = board.copy()

@@ -13,6 +13,7 @@ the game poller; monitor moves -> dict event fanned out over /ws/vision (Task 5 
 from __future__ import annotations
 
 import math
+from collections.abc import Set as AbstractSet
 from typing import Any, Sequence
 
 import numpy as np
@@ -227,6 +228,49 @@ def should_suppress_same_frame_illegal_change(
     if claimed_move is None or event_type_value != "illegal_change":
         return False
     return event_data.get("positions") == [claimed_move] and not event_data.get("missing")
+
+
+def should_suppress_pending_illegal_change(
+    event_type_value: str,
+    event_data: dict[str, Any],
+    *,
+    active_leader: tuple[int, int, int] | None,
+    in_conflict: bool,
+    claimed_points: AbstractSet[tuple[int, int, int]],
+    ambig_diverted: tuple[int, int, int] | None = None,
+) -> bool:
+    """Suppress premature ILLEGAL_CHANGE when MoveDetector is actively counting that exact single cell."""
+    if event_type_value != "illegal_change" or active_leader is None or in_conflict:
+        return False
+    if event_data.get("missing"):
+        return False
+    positions = event_data.get("positions") or []
+    if len(positions) != 1:
+        return False
+    pos = tuple(positions[0])
+    if pos != active_leader:
+        return False
+    if pos in claimed_points:
+        return False
+    if ambig_diverted == pos:
+        return False
+    return True
+
+
+def merge_claimed_ignore_cells(
+    masked: set[tuple[int, int]] | None,
+    sync: Any,
+    *,
+    monitor: bool,
+) -> set[tuple[int, int]] | None:
+    """Include still-claimed points in MoveDetector ignore_cells so bare releases cannot spin."""
+    if monitor:
+        return masked
+    raw_claimed = getattr(sync, "_claimed_points", None)
+    if not isinstance(raw_claimed, (set, frozenset, list, tuple)) or not raw_claimed:
+        return masked
+    claimed = {(int(r), int(c)) for r, c, _clr in raw_claimed}
+    return (masked | claimed) if masked else claimed
 
 
 def record_diag_frame(

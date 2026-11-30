@@ -6395,7 +6395,13 @@ async def _submit_confirmed_move(
         if not current():
             return
         orchestrator = getattr(app.state, "physical_play", None)
-        if orchestrator is not None and hasattr(orchestrator, "binding_source"):
+        orch_source = getattr(orchestrator, "binding_source", None) if orchestrator is not None else None
+        orch_session_id = (
+            getattr(orch_source, "session_id", getattr(orchestrator, "_session_id", session_id))
+            if orch_source is not None
+            else None
+        )
+        if orch_source is not None and orch_session_id == session_id:
             orchestrator.on_game_state(None, source=source, force_rearm=True)
         else:
             publish_current_expected(vision, session_id, session, source, force_rearm=True)

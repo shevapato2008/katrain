@@ -879,3 +879,287 @@ def test_command_handlers_reset_conflict_expected_and_conf_maps(kind):
     assert w._active_conflict_candidates == ()
     assert w._prev_conf_map == {}
     assert w._prev_color_conf_map == {}
+
+
+def test_workers_defer_confirm_while_unrelated_expected_stones_missing_then_confirm_on_return(caplog):
+    expected = _empty()
+    expected[2, 14] = WHITE
+    expected[3, 9] = WHITE
+    expected[3, 15] = WHITE
+    expected[9, 2] = BLACK
+
+    # Frames 1-4: phantom (8,6)B arrives while (3,15)W and (9,2)B are occluded (missing).
+    # Frames 5-12: hand leaves, (3,15)W and (9,2)B return, phantom (8,6) vanishes, real (2,16)B sits cleanly.
+    occluded_stones = [(2, 14, WHITE), (3, 9, WHITE), (8, 6, BLACK)]
+    clean_stones = [(2, 14, WHITE), (3, 9, WHITE), (3, 15, WHITE), (9, 2, BLACK), (2, 16, BLACK)]
+    occluded_frame = _board_frame(occluded_stones)
+    clean_frame = _board_frame(clean_stones)
+    occluded_dets = [_det(r, c, 0 if clr == BLACK else 1, conf=0.90) for r, c, clr in occluded_stones]
+    clean_dets = [_det(r, c, 0 if clr == BLACK else 1, conf=0.90) for r, c, clr in clean_stones]
+
+    # InProcessAdapter
+    inproc_entries = [(occluded_frame, 1, i + 1, float(i + 2)) for i in range(4)] + [
+        (clean_frame, 1, i + 5, float(i + 6)) for i in range(8)
+    ]
+    cam1 = _DuplicateMetadataCamera(inproc_entries)
+    w1 = _make_inprocess(cam1, consistency_frames=3)
+    w1._expected_np = expected.copy()
+    w1._expected_color = BLACK
+    w1._sync.reset(expected)
+    w1._sync.set_expected_board(expected, expected_node_id=20)
+    w1._move_detector.force_sync(expected)
+    w1._warp_frame = lambda img: (img, True)
+    idx1 = [0]
+
+    def det1(_img):
+        idx1[0] += 1
+        return occluded_dets if idx1[0] <= 4 else clean_dets
+
+    w1._detector.detect.side_effect = det1
+    w1._running = True
+    with caplog.at_level("INFO"):
+        w1._loop()
+
+    evts1 = _events(w1)
+    confirmed1 = [e for e in evts1 if isinstance(e, ConfirmedMove)]
+    assert len(confirmed1) == 1
+    assert (confirmed1[0].row, confirmed1[0].col, confirmed1[0].color) == (2, 16, BLACK)
+    assert not any(isinstance(e, dict) and e.get("type") == "ambiguous_stone" for e in evts1)
+    assert "deferring confirm at (8,6) while 2 unrelated expected stone(s) are missing" in caplog.text
+
+    # _VisionWorkerLoop (subprocess worker)
+    caplog.clear()
+    sub_entries = [(occluded_frame, i + 1, float(i + 2)) for i in range(4)] + [
+        (clean_frame, i + 5, float(i + 6)) for i in range(8)
+    ]
+    cam2 = _DuplicateIdentifiedCamera(sub_entries)
+    w2 = _make_subprocess(cam2, consistency_frames=3)
+    w2._expected_np = expected.copy()
+    w2._expected_color = BLACK
+    w2._sync.reset(expected)
+    w2._sync.set_expected_board(expected, expected_node_id=20)
+    w2._move_detector.force_sync(expected)
+    w2._board_finder.find_focus.side_effect = lambda img, **_kw: (img, True)
+    idx2 = [0]
+
+    def det2(_img):
+        idx2[0] += 1
+        return occluded_dets if idx2[0] <= 4 else clean_dets
+
+    w2._detector.detect.side_effect = det2
+    w2._running = True
+    with caplog.at_level("INFO"):
+        w2._processing_loop()
+
+    evts2 = _events(w2)
+    confirmed2 = [e for e in evts2 if isinstance(e, ConfirmedMove)]
+    assert len(confirmed2) == 1
+    assert (confirmed2[0].row, confirmed2[0].col, confirmed2[0].color) == (2, 16, BLACK)
+    assert not any(isinstance(e, dict) and e.get("type") == "ambiguous_stone" for e in evts2)
+    assert "deferring confirm at (8,6) while 2 unrelated expected stone(s) are missing" in caplog.text
+
+
+def test_workers_scope_pending_and_fast_peak_by_expected_color():
+    # Opposite-color WHITE at (4,4) with high conf 0.90 sits in _candidates with count=2;
+    # Expected-color BLACK at (2,16) has conf 0.60 (< 0.70 fast gate).
+    # Must NOT use WHITE's 0.90 peak to grant fast path (3 frames) to BLACK (consistency_frames=5).
+    frame = _board_frame([(4, 4, WHITE), (2, 16, BLACK)])
+    dets = [_det(4, 4, 1, conf=0.90), _det(2, 16, 0, conf=0.60)]
+
+    def setup_candidates(worker):
+        worker._expected_color = BLACK
+        worker._fast_confirm_frames = 3
+        worker._fast_confirm_confidence = 0.70
+        worker._ambiguous_confidence = 0.42
+        b = _empty()
+        b[4, 4] = WHITE
+        worker._move_detector.detect_new_move(b)
+        worker._move_detector.detect_new_move(b)
+        worker._conf_peak.observe((4, 4, WHITE), {(4, 4, WHITE): 0.90})
+
+    # InProcessAdapter: 4 frames (frame 1 sets prev_observed, frames 2-4 give BLACK count=3) -> must NOT fast-confirm
+    cam1 = _DuplicateMetadataCamera([(frame, 1, i + 1, float(i + 2)) for i in range(4)])
+    w1 = _make_inprocess(cam1, consistency_frames=5)
+    setup_candidates(w1)
+    w1._warp_frame = lambda img: (img, True)
+    w1._detector.detect.return_value = dets
+    w1._running = True
+    w1._loop()
+
+    evts1 = _events(w1)
+    assert not any(isinstance(e, ConfirmedMove) for e in evts1)
+    pend1 = [e for e in evts1 if isinstance(e, dict) and e.get("type") == "move_pending"]
+    assert pend1 and pend1[0]["data"] == {"row": 2, "col": 16, "color": BLACK}
+
+    # _VisionWorkerLoop
+    cam2 = _DuplicateIdentifiedCamera([(frame, i + 1, float(i + 2)) for i in range(4)])
+    w2 = _make_subprocess(cam2, consistency_frames=5)
+    setup_candidates(w2)
+    w2._board_finder.find_focus.return_value = (frame, True)
+    w2._detector.detect.return_value = dets
+    w2._running = True
+    w2._processing_loop()
+
+    evts2 = _events(w2)
+    assert not any(isinstance(e, ConfirmedMove) for e in evts2)
+    pend2 = [e for e in evts2 if isinstance(e, dict) and e.get("type") == "move_pending"]
+    assert pend2 and pend2[0]["data"] == {"row": 2, "col": 16, "color": BLACK}
+
+
+def test_ambiguous_non_low_confidence_log_does_not_claim_peak_lt_gate(caplog):
+    frame = _board_frame([(9, 9, BLACK)])
+    x, y = grid_to_px(CONFIG, 9.36, 9.0)
+    off_grid_det = Detection(x_center=x, y_center=y, class_id=0, confidence=0.92, bbox=(x - 20, y - 20, x + 20, y + 20))
+
+    cam1 = _DuplicateMetadataCamera([(frame, 1, i + 1, float(i + 2)) for i in range(3)])
+    w1 = _make_inprocess(cam1, consistency_frames=3)
+    w1._warp_frame = lambda img: (img, True)
+    w1._detector.detect.return_value = [off_grid_det]
+    w1._running = True
+    with caplog.at_level("INFO"):
+        w1._loop()
+    assert "0.92 < 0.55" not in caplog.text
+    assert "reason=off_grid" in caplog.text
+
+    caplog.clear()
+    cam2 = _DuplicateIdentifiedCamera([(frame, i + 1, float(i + 2)) for i in range(3)])
+    w2 = _make_subprocess(cam2, consistency_frames=3)
+    w2._board_finder.find_focus.return_value = (frame, True)
+    w2._detector.detect.return_value = [off_grid_det]
+    w2._running = True
+    with caplog.at_level("INFO"):
+        w2._processing_loop()
+    assert "0.92 < 0.55" not in caplog.text
+    assert "reason=off_grid" in caplog.text
+
+
+def test_promoter_pauses_in_conflict_and_ignores_wrong_color():
+    # Sub-add WHITE detection when expected_color=BLACK must not feed promoter;
+    # active in_conflict must pause promoter.
+    for kind in ("inprocess", "subprocess"):
+        if kind == "inprocess":
+            w = _make_inprocess(_DuplicateMetadataCamera([]))
+        else:
+            w = _make_subprocess(_DuplicateIdentifiedCamera([]))
+        w._expected_color = BLACK
+        w._add_threshold = 0.50
+        w._promoter = MagicMock()
+        w._promoter.step.return_value = None
+        w._move_detector._in_conflict = False
+        dets = [_det(5, 5, 1, conf=0.35), _det(6, 6, 0, conf=0.35)]  # WHITE(cls=1), BLACK(cls=0)
+        w._promote_stuck_stone(dets, SIZE, SIZE, _empty(), None)
+        passed = w._promoter.step.call_args.args[0]
+        assert (5, 5) not in passed
+        assert (6, 6) in passed
+
+        w._promoter.step.reset_mock()
+        w._move_detector._in_conflict = True
+        w._promote_stuck_stone(dets, SIZE, SIZE, _empty(), None)
+        w._promoter.step.assert_not_called()
+
+
+def test_opt_in_debug_dump_disabled_by_default_and_bounded_async_10_frames(tmp_path, monkeypatch):
+    import json
+    import katrain.vision.worker_inprocess as wip
+
+    flag_path = tmp_path / "dump-flag"
+    out_dir = tmp_path / "dump-out"
+    monkeypatch.setattr(wip, "DUMP_FLAG", str(flag_path))
+    monkeypatch.setattr(wip, "DUMP_DIR", str(out_dir))
+
+    # 1) Disabled by default: zero memory buffering, zero files written
+    frame = _board_frame([(9, 9, BLACK)])
+    cam_off = _DuplicateMetadataCamera([(frame, 1, i + 1, float(i + 2)) for i in range(4)])
+    w_off = _make_inprocess(cam_off, consistency_frames=3)
+    w_off._warp_frame = lambda img: (img, True)
+    w_off._detector.detect.return_value = [_det(9, 9, 0, conf=0.92)]
+    w_off._running = True
+    w_off._loop()
+    w_off.flush_debug_dumps()
+    assert len(w_off._dump_ring) == 0
+    assert not out_dir.exists()
+
+    # 2) Opted in: rolling max 10 frames buffered and dumped asynchronously on trigger events
+    flag_path.write_text("1")
+    frames_12 = [(_board_frame([(9, 9, BLACK)], seed=i), 1, i + 1, float(i + 2)) for i in range(12)]
+    cam_on = _DuplicateMetadataCamera(frames_12)
+    w_on = _make_inprocess(cam_on, consistency_frames=3)
+    w_on._warp_frame = lambda img: (img, True)
+    idx = [0]
+
+    def det_on(_img):
+        idx[0] += 1
+        # Confirm at frame 12 (frame 9 enters raw, frames 10..12 enter stable_board -> 3 sightings)
+        return [_det(9, 9, 0, conf=0.92)] if idx[0] >= 9 else []
+
+    w_on._detector.detect.side_effect = det_on
+    w_on._running = True
+    w_on._loop()
+    w_on.flush_debug_dumps()
+    assert len(w_on._dump_ring) == 10
+    dump_dirs = sorted(out_dir.iterdir())
+    assert len(dump_dirs) == 1
+    meta = json.loads((dump_dirs[0] / "meta.json").read_text())
+    assert meta["event"] == "move_confirmed"
+    assert len(meta["frames"]) == 10
+    jpegs = sorted(dump_dirs[0].glob("*.jpg"))
+    assert len(jpegs) == 10
+
+    # 3) Bounded cap: pruning keeps at most DUMP_MAX_DIRS (50) dump directories
+    monkeypatch.setattr(wip, "DUMP_MAX_DIRS", 5)
+    for k in range(7):
+        d = out_dir / f"000000000000{k}_ambiguous_stone"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "meta.json").write_text("{}")
+    w_on._write_debug_dump(
+        {"event": "ambiguous_stone", "ts": 9999999999.0, "details": {}, "diag_ring": [], "frames": []}
+    )
+    assert len(list(out_dir.iterdir())) <= 5
+
+    # 4) Write failure (e.g. out_dir is a regular file) does not crash
+    bad_out = tmp_path / "not-a-dir"
+    bad_out.write_text("x")
+    monkeypatch.setattr(wip, "DUMP_DIR", str(bad_out))
+    w_on._write_debug_dump({"event": "board_lost", "ts": 9999999999.1, "details": {}, "diag_ring": [], "frames": []})
+    w_on.stop()
+
+
+def test_opt_in_debug_dump_triggers_on_conflict_ambiguous_illegal_and_board_lost(tmp_path, monkeypatch):
+    import json
+    import katrain.vision.worker_inprocess as wip
+
+    flag_path = tmp_path / "dump-flag"
+    out_dir = tmp_path / "dump-triggers"
+    flag_path.write_text("1")
+    monkeypatch.setattr(wip, "DUMP_FLAG", str(flag_path))
+    monkeypatch.setattr(wip, "DUMP_DIR", str(out_dir))
+
+    # Ambiguous stone (off_grid) + move_conflict + board_lost
+    frame = _board_frame([(9, 9, BLACK)])
+    cam = _DuplicateMetadataCamera([(frame, 1, i + 1, float(i + 2)) for i in range(6)])
+    w = _make_inprocess(cam, consistency_frames=3)
+    x, y = grid_to_px(CONFIG, 9.36, 9.0)
+    off_grid_det = Detection(x_center=x, y_center=y, class_id=0, confidence=0.92, bbox=(x - 20, y - 20, x + 20, y + 20))
+    call_idx = [0]
+
+    def warp_fn(img):
+        call_idx[0] += 1
+        # Frames 1-3: off_grid stone triggers ambiguous_stone; Frames 4-6: board not found -> board_lost
+        if call_idx[0] <= 3:
+            return img, True
+        return None, False
+
+    w._warp_frame = warp_fn
+    w._detector.detect.return_value = [off_grid_det]
+    w._running = True
+    w._loop()
+
+    # Also trigger move_conflict and illegal_change through the scheduler
+    w._maybe_schedule_debug_dump("move_conflict", conflict_id="c1", candidates=((1, 1, 1), (2, 2, 1)))
+    w._maybe_schedule_debug_dump("illegal_change", data={"positions": [(3, 3, 1)]})
+    w._maybe_schedule_debug_dump("board_lost", data={"diff_count": 12})
+    w.flush_debug_dumps()
+    w.stop()
+
+    events = {json.loads((d / "meta.json").read_text())["event"] for d in out_dir.iterdir()}
+    assert {"ambiguous_stone", "move_conflict", "illegal_change", "board_lost"}.issubset(events)

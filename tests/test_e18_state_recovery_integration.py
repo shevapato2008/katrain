@@ -34,7 +34,7 @@ class ObservedWorker:
         self.commands = []
         self.events = deque()
         self.recovery_commands = asyncio.Queue()
-        self.status = WorkerStatus(detected_board=board, observation_seq=10)
+        self.status = WorkerStatus(detected_board=board, observation_seq=10, frame_usable=True)
 
     def send_command(self, command):
         self.commands.append(command)
@@ -42,7 +42,7 @@ class ObservedWorker:
             self.recovery_commands.put_nowait(command)
 
     def observe(self, board, sequence, expected=None):
-        self.status = WorkerStatus(detected_board=board, observation_seq=sequence)
+        self.status = WorkerStatus(detected_board=board, observation_seq=sequence, frame_usable=True)
         if expected is not None:
             assert np.array_equal(board, expected.data["board"])
             self.events.append(

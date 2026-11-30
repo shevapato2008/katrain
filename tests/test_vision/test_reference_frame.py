@@ -1620,3 +1620,73 @@ def test_optional_reference_preparation_failure_keeps_old_photo_and_recognition_
         assert worker._reference_attempt.spent == 1 and worker._reference_attempt.not_before >= 105.0
     else:
         assert worker._reference_refresh_attempt_at == 102.0
+
+
+def test_resolved_reference_conflict_does_not_set_disputed_reason():
+    from katrain.vision.worker_inprocess import _ReferenceSource
+
+    ref_board = _empty_board()
+    worker = _with_reference("on", _board_frame(), ref_board)
+    worker._add_threshold = 0.50
+    worker._reference_reason = None
+    worker._reference_source = _ReferenceSource(
+        bgr=_board_frame([(9, 9, BLACK)]),
+        gray=to_gray(_board_frame([(9, 9, BLACK)])),
+        metadata=FrameMetadata(1, 2, 2.0, 1, 1, True, 0.0, True),
+        lighting=None,
+        geometry=worker._geometry,
+        context=(),
+    )
+    worker._ref_evidence[9, 9] = worker._move_detector.consistency_frames - 1
+    raw_obs = _empty_board()
+    raw_obs[9, 9] = BLACK
+    # Witness confirms raw_observed[9, 9] == BLACK, resolving the conflict cleanly
+    worker._witness_reference = lambda src, tgt: raw_obs.copy()
+    worker._commit_reference = lambda src, cb: (cb(), True)[1]
+
+    with mock_patch.object(
+        ReferenceFrame, "unchanged", return_value=(np.ones((19, 19), dtype=bool), np.ones((19, 19), dtype=float))
+    ):
+        worker._reference_check(
+            _empty_board(),
+            to_gray(_board_frame()),
+            raw_observed=raw_obs,
+            confidences={(9, 9): 0.85},
+        )
+
+    assert not worker._ref_disputed[9, 9]
+    assert worker._reference_reason is None
+
+
+def test_reference_evidence_resets_on_non_consecutive_frame():
+    from katrain.vision.worker_inprocess import _ReferenceSource
+
+    worker = _with_reference("on", _board_frame(), _empty_board())
+    worker._add_threshold = 0.50
+    worker._reference_source = _ReferenceSource(
+        bgr=_board_frame(),
+        gray=to_gray(_board_frame()),
+        metadata=FrameMetadata(1, 2, 2.0, 1, 1, True, 0.0, True),
+        lighting=None,
+        geometry=worker._geometry,
+        context=(),
+    )
+    raw_obs = _empty_board()
+    raw_obs[9, 9] = BLACK
+    with mock_patch.object(
+        ReferenceFrame, "unchanged", return_value=(np.ones((19, 19), dtype=bool), np.ones((19, 19), dtype=float))
+    ):
+        # 2 frames with evidence -> streak 2
+        for _ in range(2):
+            worker._reference_check(
+                _empty_board(), to_gray(_board_frame()), raw_observed=raw_obs, confidences={(9, 9): 0.85}
+            )
+        assert worker._ref_evidence[9, 9] == 2
+        # 1 frame without evidence -> must reset to 0
+        worker._reference_check(_empty_board(), to_gray(_board_frame()), raw_observed=_empty_board(), confidences={})
+        assert worker._ref_evidence[9, 9] == 0
+        # 1 more frame with evidence -> streak 1 (not 3)
+        worker._reference_check(
+            _empty_board(), to_gray(_board_frame()), raw_observed=raw_obs, confidences={(9, 9): 0.85}
+        )
+        assert worker._ref_evidence[9, 9] == 1

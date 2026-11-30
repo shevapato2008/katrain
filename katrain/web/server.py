@@ -5790,6 +5790,40 @@ def _read_vision_observation(vision):
     return False, None, None
 
 
+def _is_two_human_local_session(session, *, fail_closed: bool) -> bool:
+    """Return True only for local two-human free/pvp_local sessions with no AI seat."""
+    if fail_closed or session is None:
+        return False
+    katrain = getattr(session, "katrain", None)
+    game_types = {
+        getattr(session, "game_type", None),
+        getattr(katrain, "game_type", None),
+    }
+    if game_types & {"pvp_online", "pvp_lobby", "ranked", "rated", "ai_ladder_ranked"}:
+        return False
+    if getattr(session, "player_b_id", None) is not None or getattr(session, "player_w_id", None) is not None:
+        return False
+    if getattr(katrain, "platform_engine_color", None) in ("B", "W"):
+        return False
+    players_info = getattr(katrain, "players_info", None)
+    if not isinstance(players_info, dict):
+        players_info = (getattr(session, "last_state", None) or {}).get("players_info")
+    if not isinstance(players_info, dict) or "B" not in players_info or "W" not in players_info:
+        return False
+    for bw in ("B", "W"):
+        seat = players_info[bw]
+        if isinstance(seat, dict):
+            if seat.get("player_type") != "player:human":
+                return False
+        elif (
+            not bool(getattr(seat, "human", False))
+            or bool(getattr(seat, "ai", False))
+            or getattr(seat, "player_type", "player:human") != "player:human"
+        ):
+            return False
+    return True
+
+
 def _validate_physical_submission(
     app: FastAPI,
     vision,
@@ -5838,16 +5872,21 @@ def _validate_physical_submission(
             if actual_rev is not None and actual_rev != expected_revision:
                 return _PhysicalValidationResult(False, "stale_revision", "Vision expected revision changed")
 
+    uses_details, details, obs_err = _read_vision_observation(vision)
+
     orchestrator = getattr(app.state, "physical_play", None)
-    if orchestrator is not None and (fail_closed or require_observed):
+    orch_session_id = getattr(orchestrator, "_session_id", None) if orchestrator is not None else None
+    orch_matches = orchestrator is not None and (
+        (not hasattr(orchestrator, "_session_id")) or orch_session_id in (None, session_id)
+    )
+    if orch_matches and (fail_closed or uses_details or require_observed):
         if getattr(orchestrator, "board_caught_up", True) is False:
             return _PhysicalValidationResult(
                 False, "board_not_caught_up", "Physical board has not caught up with the digital game yet"
             )
 
-    uses_details, details, obs_err = _read_vision_observation(vision)
     if obs_err is not None:
-        if (uses_details and fail_closed) or require_observed:
+        if uses_details or require_observed:
             return _PhysicalValidationResult(
                 False, "observation_unusable", f"Failed to read board observation: {obs_err}"
             )
@@ -5879,7 +5918,7 @@ def _validate_physical_submission(
     observed_raw = details.get("board") if details is not None else None
     observed_seq = int(details.get("observation_seq", 0) or 0) if details is not None else 0
     frame_usable = bool(details.get("frame_usable", False)) if details is not None else False
-    strict_observation = (uses_details and fail_closed) or require_observed
+    strict_observation = uses_details or require_observed
 
     if strict_observation:
         if details is None or not frame_usable:
@@ -5986,7 +6025,7 @@ def _validate_physical_submission(
             and game is not None
             and isinstance(getattr(game, "board_size", None), tuple)
             and callable(getattr(game, "_validate_move_and_update_chains", None))
-            and (strict_observation or (frame_usable and int(observed_np[row, col]) == color_num))
+            and (strict_observation or (frame_usable and int(observed_np[row, col]) != 0))
         ):
             board_size = int(game.board_size[0])
             if hasattr(game, "stones"):
@@ -6003,7 +6042,7 @@ def _validate_physical_submission(
                 row,
                 col,
                 color_num,
-                allow_opposite_extra=not fail_closed,
+                allow_opposite_extra=_is_two_human_local_session(session, fail_closed=fail_closed),
             )
             if not parent_res.ok:
                 return _PhysicalValidationResult(
@@ -6132,11 +6171,22 @@ async def submit_physical_review_move(
         manager.broadcast_to_session(session_id, {"type": "game_update", "state": state})
         return {"ok": True, "session_id": session_id, "state": state, "source": source}
 
-    def _flush_expected_and_conflict() -> None:
+    def _flush_expected_and_conflict(*, game_ended: bool = False) -> None:
         orchestrator = getattr(app.state, "physical_play", None)
-        if orchestrator is not None and hasattr(orchestrator, "binding_source"):
-            orchestrator.on_game_state(None, source=orchestrator.binding_source)
-        elif vision is not None and getattr(vision, "bound_session_id", None) == session_id:
+        orch_source = getattr(orchestrator, "binding_source", None) if orchestrator is not None else None
+        orch_session_id = (
+            getattr(orch_source, "session_id", getattr(orchestrator, "_session_id", session_id))
+            if orch_source is not None
+            else None
+        )
+        vision_bound = vision is not None and getattr(vision, "bound_session_id", None) == session_id
+        if orch_source is not None and orch_session_id == session_id:
+            orchestrator.on_game_state(None, source=orch_source)
+            if game_ended and vision_bound:
+                resample = getattr(vision, "resample_conflict", None)
+                if callable(resample):
+                    resample()
+        elif vision_bound:
             publish_current_expected(vision, session_id, session, capture_vision_source(vision, session_id, session))
             resample = getattr(vision, "resample_conflict", None)
             if callable(resample):
@@ -6167,7 +6217,7 @@ async def submit_physical_review_move(
             state = session.katrain.get_state()
             session.last_state = state
             await _record_platform_engine_game_off_request(session, app)
-            _flush_expected_and_conflict()
+            _flush_expected_and_conflict(game_ended=True)
             return {"ok": True, "session_id": session_id, "state": state, "source": source}
 
     session_lock = getattr(session, "lock", None)
@@ -6349,7 +6399,7 @@ async def _submit_confirmed_move(
     move_expected_node_id = getattr(move_data, "expected_node_id", None)
     move_seq = int(getattr(move_data, "observation_seq", 0))
     move_binding_epoch = getattr(move_data, "binding_epoch", 0) or None
-    move_expected_revision = move_data.expected_revision if move_binding_epoch else None
+    move_expected_revision = getattr(move_data, "expected_revision", None) if move_binding_epoch else None
 
     validation = _validate_physical_submission(
         app,

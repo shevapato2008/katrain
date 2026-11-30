@@ -17,7 +17,9 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from katrain.vision.board_state import EMPTY
 from katrain.vision.ipc import ConfirmedMove
+from katrain.vision.sync import candidate_capture_exempt_cells
 
 
 class HintObservationGate:
@@ -269,3 +271,90 @@ def move_event(bound: bool, row: int, col: int, color: int):
         # with bound=False), but if that ever changes, stamp a real observation_seq here.
         return ConfirmedMove(col=col, row=row, color=color)
     return {"type": "move_confirmed", "data": {"row": row, "col": col, "color": color}}
+
+
+def unrelated_missing_expected_cells(
+    expected_board: np.ndarray | None,
+    observed_board: np.ndarray | None,
+    row: int,
+    col: int,
+    color: int,
+) -> set[tuple[int, int]]:
+    """Return expected stones missing from ``observed_board`` that are not legal captures of ``(row, col, color)``."""
+    if expected_board is None or observed_board is None:
+        return set()
+    missing = {(int(r), int(c)) for r, c in zip(*np.where((expected_board != EMPTY) & (observed_board == EMPTY)))}
+    if not missing:
+        return set()
+    return missing - candidate_capture_exempt_cells(expected_board, observed_board, [(row, col, color)])
+
+
+def log_ambiguous_confirmation(
+    logger: Any,
+    *,
+    row: int,
+    col: int,
+    conf: float,
+    gate: float,
+    required_frames: int,
+    observed_frames: int,
+    suspicion: int,
+    reason: str,
+) -> None:
+    """Log ambiguous routing with reason-accurate wording."""
+    if reason == "low_confidence":
+        logger.info(
+            "move at (%d,%d) confirmed but peak conf %.2f < %.2f — ambiguous prompt; "
+            "required_frames=%d observed_frames=%d suspicion=%d reason=%s",
+            row,
+            col,
+            conf,
+            gate,
+            required_frames,
+            observed_frames,
+            suspicion,
+            reason,
+        )
+    else:
+        logger.info(
+            "move at (%d,%d) confirmed but diverted (%s) — ambiguous prompt; "
+            "peak_conf=%.2f gate=%.2f required_frames=%d observed_frames=%d suspicion=%d reason=%s",
+            row,
+            col,
+            reason,
+            conf,
+            gate,
+            required_frames,
+            observed_frames,
+            suspicion,
+            reason,
+        )
+
+
+def filter_promoter_candidates(
+    top: dict[tuple[int, int], tuple[float, int]],
+    *,
+    add_threshold: float,
+    stable_board: np.ndarray,
+    expected_board: np.ndarray | None,
+    masked: set[tuple[int, int]] | None,
+    expected_color: int | None = None,
+    ref_disagree: np.ndarray | None = None,
+) -> dict[tuple[int, int], tuple[float, int]]:
+    """Filter sub-add cell_top detections for AmbiguousPromoter consistently across workers."""
+    return {
+        cell: v
+        for cell, v in top.items()
+        if v[0] < add_threshold
+        and (expected_color is None or int(v[1]) + 1 == expected_color)
+        and int(stable_board[cell[0]][cell[1]]) == EMPTY
+        and (expected_board is None or int(expected_board[cell[0]][cell[1]]) == EMPTY)
+        and not (masked and cell in masked)
+        # 参考帧正在否决这一格 ⇒ 那里的像素与拍参考时逐点相同 ⇒ **没有新东西落上去**。
+        # 「持续存在」正是反光的特征(它不会动),提升器把它当成了「是真子」的证据,于是
+        # 一个 0.33 的检测绕过否决进了盘面 —— 2026-09-24 实测 (18,12) 两局复现,
+        # refcheck 已经 `zncc=1.00 held=7/10` 连否,紧接着就是 ambiguous promotion。
+        # 这不会堵死提升器存在的理由(低置信度真子唯一的通道):真子会改变像素,
+        # 参考帧根本不会否决它。
+        and not (ref_disagree is not None and bool(ref_disagree[cell[0]][cell[1]]))
+    }

@@ -139,6 +139,19 @@ class MoveDetector:
             key=lambda k: (-self._candidates[k]["count"], self._candidates[k]["first_seen"]),
         )
 
+    def leader_for(self, expected_color: int | None = None) -> tuple[int, int, int] | None:
+        """Return the leading candidate, optionally scoped to ``expected_color``."""
+        return self._leader(expected_color)
+
+    def count_for(self, expected_color: int | None = None) -> int:
+        """Consecutive sightings of the leading candidate for ``expected_color``."""
+        leader = self._leader(expected_color)
+        return 0 if leader is None else self._candidates[leader]["count"]
+
+    def about_to_confirm_for(self, expected_color: int | None = None) -> bool:
+        """Color-scoped ``about_to_confirm`` check."""
+        return self.count_for(expected_color) == self.consistency_frames - 1
+
     @property
     def conflict_candidates(self) -> tuple[tuple[int, int, int], ...]:
         """Sorted competing same-color candidates once conflict persists for consistency_frames."""

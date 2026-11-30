@@ -120,3 +120,34 @@ class TestCountNeighborhoodZnccAnomalies:
         assert count_neighborhood_zncc_anomalies(sim, expected, observed, 9, 9) == 2
         # Passing reference_board ignores cells that previously had captured stones.
         assert count_neighborhood_zncc_anomalies(sim, expected, observed, 9, 9, reference_board=reference) == 0
+
+
+class TestUnrelatedMissingExpectedCells:
+    def test_distinguishes_legal_captures_from_unrelated_missing_stones(self):
+        import numpy as np
+        from katrain.vision.board_state import BLACK, EMPTY, WHITE
+        from katrain.vision.gating import unrelated_missing_expected_cells
+
+        expected = np.zeros((19, 19), dtype=int)
+        # White at (0, 1) surrounded by Black at (1, 1), (0, 2); Black plays (0, 0) to capture (0, 1)
+        expected[0, 1] = WHITE
+        expected[1, 1] = BLACK
+        expected[0, 2] = BLACK
+        expected[9, 2] = BLACK  # unrelated stone elsewhere
+
+        # Legal capture: (0, 1) removed, (9, 2) still present -> empty
+        obs_capture = expected.copy()
+        obs_capture[0, 0] = BLACK
+        obs_capture[0, 1] = EMPTY
+        assert unrelated_missing_expected_cells(expected, obs_capture, 0, 0, BLACK) == set()
+
+        # Unrelated missing stone (9, 2) occluded during capture -> {(9, 2)}
+        obs_capture_plus_missing = obs_capture.copy()
+        obs_capture_plus_missing[9, 2] = EMPTY
+        assert unrelated_missing_expected_cells(expected, obs_capture_plus_missing, 0, 0, BLACK) == {(9, 2)}
+
+        # Non-capture move while (9, 2) is occluded -> {(9, 2)}
+        obs_plain_missing = expected.copy()
+        obs_plain_missing[8, 6] = BLACK
+        obs_plain_missing[9, 2] = EMPTY
+        assert unrelated_missing_expected_cells(expected, obs_plain_missing, 8, 6, BLACK) == {(9, 2)}

@@ -1287,3 +1287,261 @@ def test_unstamped_confirmed_move_passes_when_expected_revision_advanced():
 
     assert delay == 0.0
     assert session.katrain.plays == [(3, 15)]
+
+
+def _make_real_local_session(
+    *, game_type="free", black_human=True, white_human=False, player_b_id=None, player_w_id=None
+):
+    from katrain.core.constants import PLAYER_AI, PLAYER_HUMAN
+    from katrain.core.game import BaseGame
+    from katrain.core.sgf_parser import Move
+
+    class RealLocalKatrain:
+        def __init__(self):
+            self.ai_ladder_commit_lock = threading.RLock()
+            self.update_state_callback = None
+            self.game_type = game_type
+            self.plays = []
+            self.players_info = {
+                "B": SimpleNamespace(
+                    human=black_human,
+                    ai=not black_human,
+                    player_type=PLAYER_HUMAN if black_human else PLAYER_AI,
+                ),
+                "W": SimpleNamespace(
+                    human=white_human,
+                    ai=not white_human,
+                    player_type=PLAYER_HUMAN if white_human else PLAYER_AI,
+                ),
+            }
+            self.game = BaseGame(self, game_properties={"SZ": 19, "RU": "japanese"}, bypass_config=True)
+            self.game.play(Move((10, 10), player="B"))
+            self.game.play(Move((11, 11), player="W"))
+
+        def config(self, *_):
+            return None
+
+        def get_state(self):
+            return {
+                "game_id": self.game.game_id,
+                "current_node_id": id(self.game.current_node),
+                "board_size": [19, 19],
+                "player_to_move": self.game.current_node.next_player,
+                "end_result": self.game.end_result,
+                "stones": [[m.player, list(m.coords), None, i + 1] for i, m in enumerate(self.game.stones)],
+            }
+
+        def next_player_to_move(self):
+            return self.game.current_node.next_player
+
+        @property
+        def next_player_info(self):
+            return SimpleNamespace(player=self.game.current_node.next_player)
+
+        def __call__(self, command, coords=None, **kwargs):
+            if command == "play":
+                self.plays.append(coords)
+                self.game.play(Move(coords=coords, player=self.game.current_node.next_player))
+
+    kt = RealLocalKatrain()
+    return SimpleNamespace(
+        session_id="s1",
+        game_type=game_type,
+        mode="play",
+        player_b_id=player_b_id,
+        player_w_id=player_w_id,
+        katrain=kt,
+        last_state=kt.get_state(),
+        lock=threading.RLock(),
+    )
+
+
+@pytest.mark.parametrize("mode", ["unusable", "no_board", "wrong_color", "missing_unrelated", "not_caught_up"])
+def test_free_ai_mode_with_real_vision_service_fails_closed(mode):
+    from katrain.vision.config_service import VisionServiceConfig
+    from katrain.vision.ipc import WorkerStatus
+    from katrain.vision.service import VisionService
+
+    session = _make_real_local_session(game_type="free", black_human=True, white_human=False)
+    sm = FakeSessionManager({"s1": session})
+    board = _board_with({(18 - 10, 10): BLACK, (18 - 11, 11): WHITE, (3, 3): BLACK})
+    frame_usable = True
+    if mode == "unusable":
+        frame_usable = False
+    elif mode == "no_board":
+        board = None
+    elif mode == "wrong_color":
+        board[3][3] = WHITE
+    elif mode == "missing_unrelated":
+        board[18 - 10][10] = 0
+
+    status = WorkerStatus(
+        detected_board=board,
+        observation_seq=10,
+        frame_usable=frame_usable,
+        expected_node_id=id(session.katrain.game.current_node),
+    )
+
+    class DetailsWorker:
+        def send_command(self, _cmd):
+            pass
+
+        def get_status(self):
+            return status
+
+        def poll_events(self):
+            return []
+
+    vision = VisionService(VisionServiceConfig())
+    vision._worker = DetailsWorker()
+    vision.bind_session("s1", session=session)
+    orch = SimpleNamespace(board_caught_up=(mode != "not_caught_up"))
+    app = _app(sm, orchestrator=orch)
+    move = ConfirmedMove(
+        col=3,
+        row=3,
+        color=BLACK,
+        observation_seq=9,
+        binding_epoch=vision.binding_epoch,
+        expected_revision=vision.expected_revision,
+        expected_node_id=id(session.katrain.game.current_node),
+    )
+
+    delay = asyncio.run(_handle_confirmed_move(app, vision, "s1", move, log))
+
+    assert delay == 0.5
+    assert session.katrain.plays == []
+
+
+@pytest.mark.parametrize(
+    ("game_type", "white_human", "player_w_id", "expect_allowed"),
+    [
+        ("free", False, None, False),
+        ("free", True, None, True),
+        ("pvp_online", True, 2, False),
+    ],
+)
+def test_free_mode_opposite_extra_allowed_only_for_two_human_local(game_type, white_human, player_w_id, expect_allowed):
+    from katrain.vision.config_service import VisionServiceConfig
+    from katrain.vision.ipc import WorkerStatus
+    from katrain.vision.service import VisionService
+
+    session = _make_real_local_session(
+        game_type=game_type, black_human=True, white_human=white_human, player_w_id=player_w_id
+    )
+    sm = FakeSessionManager({"s1": session})
+    # Observed board has Black (3,3) plus a legal follow-up White (4,4) already placed on the board.
+    board = _board_with({(18 - 10, 10): BLACK, (18 - 11, 11): WHITE, (3, 3): BLACK, (4, 4): WHITE})
+    status = WorkerStatus(
+        detected_board=board,
+        observation_seq=10,
+        frame_usable=True,
+        expected_node_id=id(session.katrain.game.current_node),
+    )
+
+    class DetailsWorker:
+        def send_command(self, _cmd):
+            pass
+
+        def get_status(self):
+            return status
+
+        def poll_events(self):
+            return []
+
+    vision = VisionService(VisionServiceConfig())
+    vision._worker = DetailsWorker()
+    vision.bind_session("s1", session=session)
+    app = _app(sm)
+    move = ConfirmedMove(
+        col=3,
+        row=3,
+        color=BLACK,
+        observation_seq=9,
+        binding_epoch=vision.binding_epoch,
+        expected_revision=vision.expected_revision,
+        expected_node_id=id(session.katrain.game.current_node),
+    )
+
+    delay = asyncio.run(_handle_confirmed_move(app, vision, "s1", move, log))
+
+    if expect_allowed:
+        assert delay == 0.0
+        assert session.katrain.plays == [(3, 15)]
+    else:
+        assert delay == 0.5
+        assert session.katrain.plays == []
+
+
+def test_free_ai_reach_across_transient_unusable_does_not_submit_phantom_g11():
+    from katrain.vision.config_service import VisionServiceConfig
+    from katrain.vision.ipc import WorkerStatus
+    from katrain.vision.service import VisionService
+
+    session = _make_real_local_session(game_type="free", black_human=True, white_human=False)
+    sm = FakeSessionManager({"s1": session})
+    # Phantom G11 (row=8, col=6) confirmed while hand motion then flips frame_usable=False, detected_board=None
+    status = WorkerStatus(
+        detected_board=None,
+        observation_seq=11,
+        frame_usable=False,
+        expected_node_id=id(session.katrain.game.current_node),
+    )
+
+    class DetailsWorker:
+        def send_command(self, _cmd):
+            pass
+
+        def get_status(self):
+            return status
+
+        def poll_events(self):
+            return []
+
+    vision = VisionService(VisionServiceConfig())
+    vision._worker = DetailsWorker()
+    vision.bind_session("s1", session=session)
+    app = _app(sm)
+    phantom = ConfirmedMove(
+        col=6,
+        row=8,
+        color=BLACK,
+        observation_seq=10,
+        binding_epoch=vision.binding_epoch,
+        expected_revision=vision.expected_revision,
+        expected_node_id=id(session.katrain.game.current_node),
+    )
+
+    delay = asyncio.run(_handle_confirmed_move(app, vision, "s1", phantom, log))
+
+    assert delay == 0.5
+    assert session.katrain.plays == []
+
+
+def test_legacy_observation_wrong_color_still_runs_parent_board_check():
+    session = _make_real_local_session(game_type="free", black_human=True, white_human=False)
+    sm = FakeSessionManager({"s1": session})
+    vision = FakeVision()
+    vision.detected_board = _board_with({(18 - 10, 10): BLACK, (18 - 11, 11): WHITE, (3, 3): WHITE})
+    vision.observation_seq = 12
+    app = _app(sm)
+
+    delay = asyncio.run(_handle_confirmed_move(app, vision, "s1", _confirmed(seq=11), log))
+
+    assert delay == 0.5
+    assert session.katrain.plays == []
+
+
+def test_submitted_confirmed_move_handles_stub_without_expected_revision():
+    from katrain.web.server import _submit_confirmed_move
+
+    session = FakeSession(player_to_move="B")
+    sm = FakeSessionManager({"s1": session})
+    app = _app(sm)
+    vision = FakeVision()
+    stub_move = SimpleNamespace(col=3, row=3, color=BLACK, observation_seq=1, binding_epoch=1)
+
+    delay = asyncio.run(_submit_confirmed_move(app, vision, "s1", stub_move, log))
+
+    assert delay == 0.0
+    assert session.katrain.plays == [(3, 15)]

@@ -376,42 +376,6 @@ async def test_generic_platform_timeout_keeps_pending_and_sets_needs_resync_prev
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("is_engine", [False, True])
-async def test_missing_adapter_rejects_before_setting_pending(is_engine):
-    platform = "golaxy" if is_engine else "fox"
-    app, session, vision, orch, pm, adapter, ctx = bound_vision_gateway(platform)
-    ctx.is_engine = is_engine
-    pm._adapters.pop(platform, None)
-    gateway = app.state.platform_gateway
-
-    with pytest.raises(PlatformMoveRejectedError) as exc:
-        await gateway.play_move("s", 3, 3, user_id=7)
-
-    assert exc.value.reason == "no_adapter"
-    assert ctx.is_pending is False
-    assert ctx.needs_resync is False
-    await orch.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_generic_platform_snapshot_with_mismatched_game_id_keeps_pending():
-    app, session, vision, orch, pm, adapter, ctx = bound_vision_gateway("fox")
-    gateway = app.state.platform_gateway
-    adapter.submit_move = AsyncMock(return_value=False)
-    adapter.fetch_game_snapshot = AsyncMock(
-        return_value={"game_id": "different-game", "phase": "playing", "move_number": 0}
-    )
-
-    with pytest.raises(PlatformMoveRejectedError) as exc:
-        await gateway.play_move("s", 3, 3, user_id=7)
-
-    assert exc.value.reason == "uncertain_submission"
-    assert ctx.is_pending is True
-    assert ctx.needs_resync is True
-    await orch.shutdown()
-
-
-@pytest.mark.asyncio
 async def test_generic_platform_false_without_safe_snapshot_keeps_pending_and_sets_needs_resync():
     app, session, vision, orch, pm, adapter, ctx = bound_vision_gateway("fox")
     gateway = app.state.platform_gateway

@@ -1152,3 +1152,24 @@ def test_spill_cell_does_not_use_fast_confirm_shortcut():
     for _ in range(4):
         assert det.detect_new_move(board, expected_color=1, required_frames=3, spill_cells={(8, 4)}) is None
     assert det.detect_new_move(board, expected_color=1, required_frames=3, spill_cells={(8, 4)}) == (8, 4, 1)
+
+
+def test_leader_for_count_for_and_about_to_confirm_for_scope_by_expected_color():
+    det = MoveDetector(consistency_frames=5, miss_grace=2)
+    board = np.zeros((19, 19), dtype=int)
+    det.detect_new_move(board)
+    board[4, 4] = 2
+    for _ in range(4):
+        assert det.detect_new_move(board) is None  # WHITE at count=4
+    board[2, 16] = 1
+    # Now BLACK arrives on frame 5 while expected_color=1
+    assert det.detect_new_move(board, expected_color=1) is None
+
+    # Unscoped pending_move still sees WHITE (count=4), whereas color-scoped sees BLACK (count=1)
+    assert det.leader_for(None) == (4, 4, 2)
+    assert det.leader_for(1) == (2, 16, 1)
+    assert det.count_for(1) == 1
+    assert det.about_to_confirm_for(1) is False
+    assert det.leader_for(2) == (4, 4, 2)
+    assert det.count_for(2) == 4
+    assert det.about_to_confirm_for(2) is True

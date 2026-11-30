@@ -7,10 +7,12 @@ in-thread — no subprocess overhead, easy to debug.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import os
 import queue
+import shutil
 import threading
 import time
 import uuid
@@ -35,6 +37,8 @@ from katrain.vision.gating import (
     compute_unvoted_veto_cells,
     count_neighborhood_zncc_anomalies,
     emit_diag_log,
+    filter_promoter_candidates,
+    log_ambiguous_confirmation,
     mean_detection_confidence,
     move_event,
     read_camera_frame,
@@ -43,6 +47,7 @@ from katrain.vision.gating import (
     should_feed_sync,
     should_feed_sync_frame,
     should_suppress_same_frame_illegal_change,
+    unrelated_missing_expected_cells,
 )
 from katrain.vision.ipc import (
     CommandType,
@@ -89,6 +94,13 @@ AMBIG_REPROMPT_FRAMES = 40  # ~4s at ~10fps
 # Per-frame latency trace: `touch` this file on the box to get one "vtrace" INFO line per processed frame
 # (stage timings + what the frame decided), `rm` it to stop. Checked every frame, no restart needed.
 TRACE_FLAG = "/tmp/katrain-vision-trace"
+# Opt-in rolling 10-frame debug dump: `touch /tmp/katrain-vision-dump` (or set KATRAIN_VISION_DUMP=1)
+# to capture the last 10 frames + metadata asynchronously to DUMP_DIR on anomaly/confirm events.
+DUMP_FLAG = "/tmp/katrain-vision-dump"
+DUMP_DIR = "/tmp/katrain-vision-dump-out"
+DUMP_MAX_FRAMES = 10
+DUMP_MAX_DIRS = 50
+DUMP_QUEUE_MAXSIZE = 4
 
 
 # Frames to skip after a lamp changes before measuring its glow: the LED board shows it asynchronously.
@@ -478,6 +490,12 @@ class InProcessAdapter:
         self._recently_occluded: bool = False
         self._stable_clean_frames: int = 0
         self._diag_ring: deque = deque(maxlen=10)
+        self._dump_ring: deque = deque(maxlen=DUMP_MAX_FRAMES)
+        self._dump_queue: queue.Queue = queue.Queue(maxsize=DUMP_QUEUE_MAXSIZE)
+        self._dump_thread: threading.Thread | None = None
+        self._dump_lock = threading.Lock()
+        self._dump_cv = threading.Condition()
+        self._dump_pending = 0
 
         # Diagnostics observer (admin vision lab): None in production. When set it only receives copies of
         # what one processing batch already computed; it never re-runs inference or stateful logic.
@@ -772,8 +790,8 @@ class InProcessAdapter:
             for (row, col), confidence in confidences.items():
                 confidence_backed[row, col] = confidence >= self._add_threshold
             evidence &= confidence_backed
-            next_evidence = self._ref_evidence.copy()
-            next_evidence[evidence] += 1
+            next_evidence = np.zeros_like(self._ref_evidence)
+            next_evidence[evidence] = self._ref_evidence[evidence] + 1
             conflict = evidence & (next_evidence >= self._move_detector.consistency_frames)
             if conflict.any():
                 conflict_cells = {(int(r), int(c)) for r, c in zip(*np.where(conflict))}
@@ -791,9 +809,11 @@ class InProcessAdapter:
                     self._last_ref_sim = None
                     return board
                 resolved = conflict & (witnessed == raw_observed) if witnessed is not None else np.zeros_like(conflict)
+                unresolved = conflict & ~resolved
                 self._ref_released |= conflict
-                self._ref_disputed |= conflict & ~resolved
-                self._reference_reason = "reference empty label disputed"
+                self._ref_disputed |= unresolved
+                if unresolved.any():
+                    self._reference_reason = "reference empty label disputed"
             self._ref_evidence[:] = next_evidence
         disagree = unchanged & valid & (board != reference.board) & ~self._ref_released
         self._ref_hold[disagree] += 1
@@ -1343,23 +1363,18 @@ class InProcessAdapter:
 
         Candidates: highest detection per cell that is below the add threshold, on a
         cell empty in BOTH the stable and expected boards, and not an LED-masked cell."""
+        if isinstance(self._move_detector, MoveDetector) and self._move_detector.in_conflict:
+            return
         top = self._active_extractor().cell_top(detections, img_w=w, img_h=h)
-        exp = self._expected_np
-        candidates = {
-            cell: v
-            for cell, v in top.items()
-            if v[0] < self._add_threshold
-            and int(stable_board[cell[0]][cell[1]]) == EMPTY
-            and (exp is None or int(exp[cell[0]][cell[1]]) == EMPTY)
-            and not (masked and cell in masked)
-            # 参考帧正在否决这一格 ⇒ 那里的像素与拍参考时逐点相同 ⇒ **没有新东西落上去**。
-            # 「持续存在」正是反光的特征(它不会动),提升器把它当成了「是真子」的证据,于是
-            # 一个 0.33 的检测绕过否决进了盘面 —— 2026-09-24 实测 (18,12) 两局复现,
-            # refcheck 已经 `zncc=1.00 held=7/10` 连否,紧接着就是 ambiguous promotion。
-            # 这不会堵死提升器存在的理由(低置信度真子唯一的通道):真子会改变像素,
-            # 参考帧根本不会否决它。
-            and not (self._ref_disagree is not None and bool(self._ref_disagree[cell[0]][cell[1]]))
-        }
+        candidates = filter_promoter_candidates(
+            top,
+            add_threshold=self._add_threshold,
+            stable_board=stable_board,
+            expected_board=self._expected_np,
+            masked=masked,
+            expected_color=self._expected_color,
+            ref_disagree=self._ref_disagree,
+        )
         hit = self._promoter.step(candidates)
         if hit is None:
             return
@@ -1369,6 +1384,9 @@ class InProcessAdapter:
                 "type": "ambiguous_stone",
                 "data": {"row": int(r), "col": int(c), "color": int(class_id) + 1, "confidence": round(float(conf), 3)},
             }
+        )
+        self._maybe_schedule_debug_dump(
+            "ambiguous_stone", row=int(r), col=int(c), color=int(class_id) + 1, reason="sub_add_promotion"
         )
         logger.info("ambiguous promotion: sustained sub-add stone at (%d,%d) conf=%.2f", r, c, conf)
 
@@ -1386,7 +1404,11 @@ class InProcessAdapter:
             self._ae_advisory = True
             logger.info("AE: exposure controls ineffective on this platform — advisory mode only")
             return
-        if self._move_detector.about_to_confirm:
+        md = self._move_detector
+        about_to_confirm = (
+            md.about_to_confirm_for(self._expected_color) if isinstance(md, MoveDetector) else md.about_to_confirm
+        )
+        if about_to_confirm:
             return  # never shift exposure on the frame that decides a confirmation
         if self._ae.current_exposure is None:
             self._ae.seed(getattr(self._camera, "initial_exposure", None))
@@ -1420,11 +1442,164 @@ class InProcessAdapter:
         self._thread.start()
         logger.info("In-process vision adapter started")
 
+    @staticmethod
+    def _dump_enabled() -> bool:
+        return os.path.exists(DUMP_FLAG) or os.getenv("KATRAIN_VISION_DUMP", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+
+    def _record_dump_frame(
+        self,
+        *,
+        observation_seq: int,
+        frame_seq: int | None,
+        exposure_ok: bool,
+        motion_still: bool,
+        board_detected: bool,
+        delta_count: int,
+        pending_move: tuple[int, int, int] | None,
+        detections: list | None = None,
+        observed_board: np.ndarray | None = None,
+        raw_warped: np.ndarray | None = None,
+        raw_frame: np.ndarray | None = None,
+    ) -> None:
+        if not self._dump_enabled():
+            if self._dump_ring:
+                self._dump_ring.clear()
+            return
+        src_img = raw_warped if raw_warped is not None else raw_frame
+        self._dump_ring.append(
+            {
+                "observation_seq": int(observation_seq),
+                "stream_generation": int(self._last_camera_stream_generation),
+                "frame_seq": int(frame_seq) if frame_seq is not None else None,
+                "ts": time.time(),
+                "exposure_ok": bool(exposure_ok),
+                "motion_still": bool(motion_still),
+                "board_detected": bool(board_detected),
+                "delta_count": int(delta_count),
+                "pending_move": tuple(int(x) for x in pending_move) if pending_move is not None else None,
+                "detections": [
+                    {
+                        "cls": int(d.class_id),
+                        "conf": round(float(d.confidence), 3),
+                        "xc": round(float(d.x_center), 1),
+                        "yc": round(float(d.y_center), 1),
+                    }
+                    for d in (detections or ())
+                ],
+                "observed_board": observed_board.tolist() if observed_board is not None else None,
+                "image": src_img.copy() if src_img is not None else None,
+            }
+        )
+
+    def _ensure_dump_worker(self) -> None:
+        with self._dump_lock:
+            if self._dump_thread is not None and self._dump_thread.is_alive():
+                return
+            self._dump_thread = threading.Thread(target=self._dump_writer_loop, daemon=True, name="vision-dump")
+            self._dump_thread.start()
+
+    def _stop_dump_worker(self, timeout: float = 2.0) -> None:
+        with self._dump_lock:
+            thread = self._dump_thread
+        if thread is None or not thread.is_alive():
+            return
+        with self._dump_cv:
+            try:
+                self._dump_queue.put_nowait(None)
+            except queue.Full:
+                try:
+                    dropped = self._dump_queue.get_nowait()
+                    if dropped is not None:
+                        self._dump_pending = max(0, self._dump_pending - 1)
+                except queue.Empty:
+                    pass
+                try:
+                    self._dump_queue.put_nowait(None)
+                except queue.Full:
+                    pass
+        thread.join(timeout=timeout)
+
+    def flush_debug_dumps(self, timeout: float = 5.0) -> None:
+        """Wait until queued background debug dumps finish writing."""
+        with self._dump_cv:
+            self._dump_cv.wait_for(lambda: self._dump_pending == 0, timeout=max(0.0, timeout))
+
+    def _dump_writer_loop(self) -> None:
+        while True:
+            job = self._dump_queue.get()
+            if job is None:
+                break
+            try:
+                self._write_debug_dump(job)
+            finally:
+                with self._dump_cv:
+                    self._dump_pending = max(0, self._dump_pending - 1)
+                    self._dump_cv.notify_all()
+
+    def _write_debug_dump(self, job: dict[str, Any]) -> None:
+        try:
+            base_dir = DUMP_DIR
+            os.makedirs(base_dir, exist_ok=True)
+            tag = f"{int(job['ts'] * 1000):013d}_{job['event']}_{uuid.uuid4().hex[:6]}"
+            dump_path = os.path.join(base_dir, tag)
+            os.makedirs(dump_path, exist_ok=True)
+            frames_meta = []
+            for idx, item in enumerate(job.get("frames", [])[-DUMP_MAX_FRAMES:]):
+                entry = {k: v for k, v in item.items() if k != "image"}
+                img = item.get("image")
+                if img is not None:
+                    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                    if ok:
+                        fname = f"frame_{idx:02d}_seq{entry.get('observation_seq', 0)}.jpg"
+                        with open(os.path.join(dump_path, fname), "wb") as f:
+                            f.write(buf.tobytes())
+                        entry["image_file"] = fname
+                frames_meta.append(entry)
+            meta = {
+                "event": job["event"],
+                "ts": job["ts"],
+                "details": job.get("details", {}),
+                "diag_ring": job.get("diag_ring", []),
+                "frames": frames_meta,
+            }
+            with open(os.path.join(dump_path, "meta.json"), "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, indent=2, default=str)
+            entries = sorted(name for name in os.listdir(base_dir) if os.path.isdir(os.path.join(base_dir, name)))
+            excess = len(entries) - DUMP_MAX_DIRS
+            for old_name in entries[: max(0, excess)]:
+                shutil.rmtree(os.path.join(base_dir, old_name), ignore_errors=True)
+        except Exception:
+            logger.warning("vision debug dump failed", exc_info=True)
+
+    def _maybe_schedule_debug_dump(self, event_name: str, **details: Any) -> None:
+        if not self._dump_enabled():
+            return
+        self._ensure_dump_worker()
+        job = {
+            "event": event_name,
+            "ts": time.time(),
+            "details": dict(details),
+            "diag_ring": list(self._diag_ring),
+            "frames": list(self._dump_ring)[-DUMP_MAX_FRAMES:],
+        }
+        with self._dump_cv:
+            try:
+                self._dump_queue.put_nowait(job)
+                self._dump_pending += 1
+            except queue.Full:
+                logger.debug("vision dump queue full; dropping %s", event_name)
+
     def stop(self) -> None:
         self._running = False
         self._usb_requested.clear()
         if self._thread:
             self._thread.join(timeout=5)
+        self._stop_dump_worker(timeout=2.0)
         if self._owns_camera:
             self._camera.close()
 
@@ -1948,17 +2123,15 @@ class InProcessAdapter:
                     )
                     if sync_should_run:
                         exempt_cells: set[tuple[int, int]] = set()
+                        md = self._move_detector
                         if self._expected_np is not None and observed_board is not None:
                             cand_cells = [
                                 (int(r), int(c), int(observed_board[r, c]))
                                 for r, c in zip(*np.where((self._expected_np == EMPTY) & (observed_board != EMPTY)))
                             ]
-                            if (
-                                isinstance(self._move_detector, MoveDetector)
-                                and self._move_detector.pending_move is not None
-                            ):
-                                pm = self._move_detector.pending_move
-                                if pm not in cand_cells:
+                            if isinstance(md, MoveDetector):
+                                pm = md.leader_for(self._expected_color)
+                                if pm is not None and pm not in cand_cells:
                                     cand_cells.append(pm)
                             if 0 < len(cand_cells) < DISRUPTION_THRESHOLD:
                                 exempt_cells = candidate_capture_exempt_cells(
@@ -1988,6 +2161,8 @@ class InProcessAdapter:
                         if observed_board is not None and self._expected_np is not None
                         else 0
                     )
+                    is_real_md_diag = isinstance(self._move_detector, MoveDetector)
+                    diag_pending = self._move_detector.leader_for(self._expected_color) if is_real_md_diag else None
                     record_diag_frame(
                         self._diag_ring,
                         observation_seq=self._observation_seq,
@@ -1996,9 +2171,20 @@ class InProcessAdapter:
                         exposure_ok=exposure_ok,
                         motion_still=motion_stable,
                         delta_count=delta_count,
-                        pending_move=(
-                            self._move_detector.pending_move if isinstance(self._move_detector, MoveDetector) else None
-                        ),
+                        pending_move=diag_pending,
+                    )
+                    self._record_dump_frame(
+                        observation_seq=self._observation_seq,
+                        frame_seq=camera_seq,
+                        exposure_ok=exposure_ok,
+                        motion_still=motion_stable,
+                        board_detected=board_detected,
+                        delta_count=delta_count,
+                        pending_move=diag_pending,
+                        detections=all_detections,
+                        observed_board=observed_board,
+                        raw_warped=raw_warped,
+                        raw_frame=frame,
                     )
                     claimed_this_frame: tuple[int, int, int] | None = None
 
@@ -2017,11 +2203,19 @@ class InProcessAdapter:
                     ):
                         is_real_md = isinstance(self._move_detector, MoveDetector)
                         is_real_peak = isinstance(self._conf_peak, PendingConfidencePeak)
-                        pending_before = self._move_detector.pending_move
+                        pending_before = (
+                            self._move_detector.leader_for(self._expected_color)
+                            if is_real_md
+                            else self._move_detector.pending_move
+                        )
                         self._conf_peak.observe(pending_before, color_conf_map or conf_map)
-                        pending_peak = self._conf_peak.peak_for(self._move_detector.pending_move)
+                        pending_peak = self._conf_peak.peak_for(pending_before)
                         fast = pending_peak is not None and pending_peak >= self._fast_confirm_confidence
-                        candidate_sightings = self._move_detector.count
+                        candidate_sightings = (
+                            self._move_detector.count_for(self._expected_color)
+                            if is_real_md
+                            else self._move_detector.count
+                        )
                         selected_required_frames = (
                             self._fast_confirm_frames if fast else self._move_detector.consistency_frames
                         )
@@ -2069,6 +2263,11 @@ class InProcessAdapter:
                                             conflict_id=self._active_conflict_id,
                                             candidates=conflict_cands,
                                         )
+                                        self._maybe_schedule_debug_dump(
+                                            "move_conflict",
+                                            conflict_id=self._active_conflict_id,
+                                            candidates=conflict_cands,
+                                        )
                                 else:
                                     self._active_conflict_candidates = ()
                                     self._active_conflict_id = None
@@ -2076,9 +2275,14 @@ class InProcessAdapter:
                                 self._active_conflict_candidates = ()
                                 self._active_conflict_id = None
                         if tr:
+                            tr_pending = (
+                                self._move_detector.leader_for(self._expected_color)
+                                if is_real_md
+                                else self._move_detector.pending_move
+                            )
                             peak = "-" if pending_peak is None else f"{pending_peak:.2f}"
                             tr.note(
-                                f"pend={self._move_detector.pending_move} seen={candidate_sightings + 1}/"
+                                f"pend={tr_pending} seen={candidate_sightings + 1}/"
                                 f"{selected_required_frames} peak={peak} confirmed={move_result}"
                             )
                         if move_result is not None:
@@ -2091,173 +2295,169 @@ class InProcessAdapter:
                                 self._emit_event(move_event(self._game_active, row, col, color))
                                 self._move_detector.force_sync(observed_board)
                             else:
-                                if isinstance(extractor, BoardStateExtractor):
-                                    assignment = assignments.get((row, col))
-                                    is_spilled = bool(assignment.is_spilled) if assignment is not None else False
-                                    offset = float(assignment.offset) if assignment is not None else 0.0
-                                    conf = color_conf_map.get(
-                                        (row, col, color),
-                                        self._prev_color_conf_map.get((row, col, color), 0.0),
-                                    )
-                                else:
-                                    is_spilled = False
-                                    offset = 0.0
-                                    conf = conf_map.get((row, col), self._prev_conf_map.get((row, col), 0.0))
-                                conf = (
-                                    self._conf_peak.gate_confidence(row, col, conf, color=color)
-                                    if is_real_peak
-                                    else self._conf_peak.gate_confidence(row, col, conf)
+                                missing_expected = unrelated_missing_expected_cells(
+                                    self._expected_np, observed_board, row, col, color
                                 )
-                                # A cell with a track record of lying must clear a
-                                # higher bar before it may auto-play; it can still
-                                # reach the user via the confirmation card.
-                                ambiguous_gate = self._ambiguous_confidence
-                                if self._move_detector.is_suspect(row, col):
-                                    ambiguous_gate = min(0.95, ambiguous_gate + SUSPECT_CONFIDENCE_BONUS)
-                                neighbor_anomalies = (
-                                    count_neighborhood_zncc_anomalies(
-                                        self._last_ref_sim,
-                                        self._expected_np,
-                                        observed_board,
+                                if missing_expected:
+                                    logger.info(
+                                        "deferring confirm at (%d,%d) while %d unrelated expected stone(s) are missing",
                                         row,
                                         col,
-                                        lit_points=self._lit_points,
-                                        reference_board=self._reference.board,
-                                        zncc_threshold=REFERENCE_ZNCC,
+                                        len(missing_expected),
                                     )
-                                    if (
-                                        local_window is None
-                                        and self._last_ref_sim is not None
-                                        and self._reference is not None
-                                        and self._reference_live()
-                                    )
-                                    else 0
-                                )
-                                ambig_reason = None
-                                if is_spilled:
-                                    ambig_reason = "spilled"
-                                elif offset > 0.30:
-                                    ambig_reason = "off_grid"
-                                elif self._ref_disputed[row, col]:
-                                    ambig_reason = "ref_disputed"
-                                elif neighbor_anomalies >= 2:
-                                    ambig_reason = "neighborhood_changed"
-                                elif conf < ambiguous_gate:
-                                    ambig_reason = "low_confidence"
-
-                                if ambig_reason is not None:
-                                    self._move_detector.charge_carded_confirmation(row, col)
-                                    if (
-                                        self._frame_count - self._ambig_last_emit.get((row, col), -(10**9))
-                                        >= AMBIG_REPROMPT_FRAMES
-                                    ):
-                                        self._ambig_last_emit[(row, col)] = self._frame_count
-                                        logger.info(
-                                            "move at (%d,%d) confirmed but peak conf %.2f < %.2f — ambiguous prompt; "
-                                            "required_frames=%d observed_frames=%d suspicion=%d reason=%s",
-                                            row,
-                                            col,
-                                            conf,
-                                            ambiguous_gate,
-                                            selected_required_frames,
-                                            candidate_sightings + 1,
-                                            self._move_detector.suspicion_of(row, col),
-                                            ambig_reason,
-                                        )
-                                        self._queue_move_event(
-                                            {
-                                                "type": "ambiguous_stone",
-                                                "data": {
-                                                    "row": int(row),
-                                                    "col": int(col),
-                                                    "color": int(color),
-                                                    "confidence": round(float(conf), 3),
-                                                    "unbacked": conf <= 0.0,
-                                                    "reason": ambig_reason,
-                                                },
-                                            }
-                                        )
-                                        emit_diag_log(
-                                            logger,
-                                            "ambiguous_stone",
-                                            self._diag_ring,
-                                            row=row,
-                                            col=col,
-                                            color=color,
-                                            reason=ambig_reason,
-                                        )
                                 else:
-                                    witness_ok = True
-                                    raw_witness_detections = None
-                                    should_witness = (
-                                        raw_warped is not None
-                                        and isinstance(self._averager, FrameAverager)
-                                        and self._averager.n > 1
-                                        and len(self._averager._frames) > 1
-                                    )
-                                    if should_witness:
-                                        witness_ok, witness_conf, raw_witness_detections = (
-                                            self._witness_cell_unaveraged_detections(
-                                                raw_warped, row, col, color, min_conf=self._add_threshold
-                                            )
+                                    if isinstance(extractor, BoardStateExtractor):
+                                        assignment = assignments.get((row, col))
+                                        is_spilled = bool(assignment.is_spilled) if assignment is not None else False
+                                        offset = float(assignment.offset) if assignment is not None else 0.0
+                                        conf = color_conf_map.get(
+                                            (row, col, color),
+                                            self._prev_color_conf_map.get((row, col, color), 0.0),
                                         )
-                                        if not witness_ok:
-                                            logger.info(
-                                                "move at (%d,%d) color=%d rejected by unaveraged witness "
-                                                "(conf=%.2f < %.2f)",
-                                                row,
-                                                col,
-                                                color,
-                                                witness_conf,
-                                                self._add_threshold,
-                                            )
-                                            self._averager.reset()
-                                    if witness_ok:
-                                        logger.info(
-                                            "move confirmed: (%d,%d) color=%d peak_conf=%.2f "
-                                            "required_frames=%d observed_frames=%d suspicion=%d",
+                                    else:
+                                        is_spilled = False
+                                        offset = 0.0
+                                        conf = conf_map.get((row, col), self._prev_conf_map.get((row, col), 0.0))
+                                    conf = (
+                                        self._conf_peak.gate_confidence(row, col, conf, color=color)
+                                        if is_real_peak
+                                        else self._conf_peak.gate_confidence(row, col, conf)
+                                    )
+                                    # A cell with a track record of lying must clear a
+                                    # higher bar before it may auto-play; it can still
+                                    # reach the user via the confirmation card.
+                                    ambiguous_gate = self._ambiguous_confidence
+                                    if self._move_detector.is_suspect(row, col):
+                                        ambiguous_gate = min(0.95, ambiguous_gate + SUSPECT_CONFIDENCE_BONUS)
+                                    neighbor_anomalies = (
+                                        count_neighborhood_zncc_anomalies(
+                                            self._last_ref_sim,
+                                            self._expected_np,
+                                            observed_board,
                                             row,
                                             col,
-                                            color,
-                                            conf,
-                                            selected_required_frames,
-                                            candidate_sightings + 1,
-                                            self._move_detector.suspicion_of(row, col),
+                                            lit_points=self._lit_points,
+                                            reference_board=self._reference.board,
+                                            zncc_threshold=REFERENCE_ZNCC,
                                         )
-                                        confirmed = ConfirmedMove(
-                                            col=col,
-                                            row=row,
-                                            color=color,
-                                            observation_seq=self._observation_seq,
-                                            binding_epoch=getattr(self, "_binding_epoch", 0),
-                                            expected_revision=getattr(self, "_expected_revision", 0),
-                                            expected_node_id=self._expected_node_id,
-                                            camera_stream_generation=self._last_camera_stream_generation,
-                                            camera_frame_seq=self._last_camera_frame_seq,
-                                            conflict_id=prior_conflict_id,
+                                        if (
+                                            local_window is None
+                                            and self._last_ref_sim is not None
+                                            and self._reference is not None
+                                            and self._reference_live()
                                         )
-                                        if local_window is not None:
-                                            self._stage_reference_candidate(
-                                                confirmed,
-                                                denied_stable,
-                                                denied_observation,
-                                                ref_gray,
-                                                raw_detections=raw_witness_detections,
+                                        else 0
+                                    )
+                                    ambig_reason = None
+                                    if is_spilled:
+                                        ambig_reason = "spilled"
+                                    elif offset > 0.30:
+                                        ambig_reason = "off_grid"
+                                    elif self._ref_disputed[row, col]:
+                                        ambig_reason = "ref_disputed"
+                                    elif neighbor_anomalies >= 2:
+                                        ambig_reason = "neighborhood_changed"
+                                    elif conf < ambiguous_gate:
+                                        ambig_reason = "low_confidence"
+
+                                    if ambig_reason is not None:
+                                        self._move_detector.charge_carded_confirmation(row, col)
+                                        if (
+                                            self._frame_count - self._ambig_last_emit.get((row, col), -(10**9))
+                                            >= AMBIG_REPROMPT_FRAMES
+                                        ):
+                                            self._ambig_last_emit[(row, col)] = self._frame_count
+                                            log_ambiguous_confirmation(
+                                                logger,
+                                                row=row,
+                                                col=col,
+                                                conf=conf,
+                                                gate=ambiguous_gate,
+                                                required_frames=selected_required_frames,
+                                                observed_frames=candidate_sightings + 1,
+                                                suspicion=self._move_detector.suspicion_of(row, col),
+                                                reason=ambig_reason,
                                             )
-                                            if local_window.candidate is None:
-                                                local_window.candidate = confirmed
-                                        else:
-                                            if not self._monitor and not self._sync.claim_confirmed_move(
-                                                confirmed, observed_board
-                                            ):
-                                                logger.warning(
-                                                    "claim_confirmed_move rejected (%d,%d) color=%d obs=%d",
+                                            self._queue_move_event(
+                                                {
+                                                    "type": "ambiguous_stone",
+                                                    "data": {
+                                                        "row": int(row),
+                                                        "col": int(col),
+                                                        "color": int(color),
+                                                        "confidence": round(float(conf), 3),
+                                                        "unbacked": conf <= 0.0,
+                                                        "reason": ambig_reason,
+                                                    },
+                                                }
+                                            )
+                                            emit_diag_log(
+                                                logger,
+                                                "ambiguous_stone",
+                                                self._diag_ring,
+                                                row=row,
+                                                col=col,
+                                                color=color,
+                                                reason=ambig_reason,
+                                            )
+                                            self._maybe_schedule_debug_dump(
+                                                "ambiguous_stone",
+                                                row=row,
+                                                col=col,
+                                                color=color,
+                                                reason=ambig_reason,
+                                            )
+                                    else:
+                                        witness_ok = True
+                                        raw_witness_detections = None
+                                        should_witness = (
+                                            raw_warped is not None
+                                            and isinstance(self._averager, FrameAverager)
+                                            and self._averager.n > 1
+                                            and len(self._averager._frames) > 1
+                                        )
+                                        if should_witness:
+                                            witness_ok, witness_conf, raw_witness_detections = (
+                                                self._witness_cell_unaveraged_detections(
+                                                    raw_warped, row, col, color, min_conf=self._add_threshold
+                                                )
+                                            )
+                                            if not witness_ok:
+                                                logger.info(
+                                                    "move at (%d,%d) color=%d rejected by unaveraged witness "
+                                                    "(conf=%.2f < %.2f)",
                                                     row,
                                                     col,
                                                     color,
-                                                    self._observation_seq,
+                                                    witness_conf,
+                                                    self._add_threshold,
                                                 )
-                                            else:
+                                                self._averager.reset()
+                                        if witness_ok:
+                                            logger.info(
+                                                "move confirmed: (%d,%d) color=%d peak_conf=%.2f "
+                                                "required_frames=%d observed_frames=%d suspicion=%d",
+                                                row,
+                                                col,
+                                                color,
+                                                conf,
+                                                selected_required_frames,
+                                                candidate_sightings + 1,
+                                                self._move_detector.suspicion_of(row, col),
+                                            )
+                                            confirmed = ConfirmedMove(
+                                                col=col,
+                                                row=row,
+                                                color=color,
+                                                observation_seq=self._observation_seq,
+                                                binding_epoch=getattr(self, "_binding_epoch", 0),
+                                                expected_revision=getattr(self, "_expected_revision", 0),
+                                                expected_node_id=self._expected_node_id,
+                                                camera_stream_generation=self._last_camera_stream_generation,
+                                                camera_frame_seq=self._last_camera_frame_seq,
+                                                conflict_id=prior_conflict_id,
+                                            )
+                                            if local_window is not None:
                                                 self._stage_reference_candidate(
                                                     confirmed,
                                                     denied_stable,
@@ -2265,20 +2465,52 @@ class InProcessAdapter:
                                                     ref_gray,
                                                     raw_detections=raw_witness_detections,
                                                 )
-                                                self._emit_event(confirmed)
-                                                self._move_detector.force_sync(observed_board)
-                                                claimed_this_frame = (row, col, color)
-                                                emit_diag_log(
-                                                    logger,
-                                                    "move_confirmed",
-                                                    self._diag_ring,
-                                                    row=row,
-                                                    col=col,
-                                                    color=color,
-                                                    observation_seq=self._observation_seq,
-                                                )
+                                                if local_window.candidate is None:
+                                                    local_window.candidate = confirmed
+                                            else:
+                                                if not self._monitor and not self._sync.claim_confirmed_move(
+                                                    confirmed, observed_board
+                                                ):
+                                                    logger.warning(
+                                                        "claim_confirmed_move rejected (%d,%d) color=%d obs=%d",
+                                                        row,
+                                                        col,
+                                                        color,
+                                                        self._observation_seq,
+                                                    )
+                                                else:
+                                                    self._stage_reference_candidate(
+                                                        confirmed,
+                                                        denied_stable,
+                                                        denied_observation,
+                                                        ref_gray,
+                                                        raw_detections=raw_witness_detections,
+                                                    )
+                                                    self._emit_event(confirmed)
+                                                    self._move_detector.force_sync(observed_board)
+                                                    claimed_this_frame = (row, col, color)
+                                                    emit_diag_log(
+                                                        logger,
+                                                        "move_confirmed",
+                                                        self._diag_ring,
+                                                        row=row,
+                                                        col=col,
+                                                        color=color,
+                                                        observation_seq=self._observation_seq,
+                                                    )
+                                                    self._maybe_schedule_debug_dump(
+                                                        "move_confirmed",
+                                                        row=row,
+                                                        col=col,
+                                                        color=color,
+                                                        observation_seq=self._observation_seq,
+                                                    )
                         else:
-                            pending_after = self._move_detector.pending_move
+                            pending_after = (
+                                self._move_detector.leader_for(self._expected_color)
+                                if is_real_md
+                                else self._move_detector.pending_move
+                            )
                             if pending_after is not None and pending_after != pending_before:
                                 r, c, clr = pending_after
                                 # "确认中" chip (PRD §3.2/Q3): first frame of the 3-frame window
@@ -2291,7 +2523,12 @@ class InProcessAdapter:
                         self._prev_conf_map = conf_map
                         self._prev_color_conf_map = color_conf_map
 
-                        if move_result is None and not self._move_detector.about_to_confirm:
+                        about_to_confirm = (
+                            self._move_detector.about_to_confirm_for(self._expected_color)
+                            if is_real_md
+                            else self._move_detector.about_to_confirm
+                        )
+                        if move_result is None and not about_to_confirm:
                             self._promote_stuck_stone(detections, w, h, observed_board, masked)
 
                     for evt in pending_sync_events:
@@ -2299,6 +2536,7 @@ class InProcessAdapter:
                             continue
                         if evt.type in (SyncEventType.ILLEGAL_CHANGE, SyncEventType.BOARD_LOST):
                             emit_diag_log(logger, evt.type.value, self._diag_ring, data=evt.data)
+                            self._maybe_schedule_debug_dump(evt.type.value, data=evt.data)
                         self._emit_event(
                             {
                                 "type": evt.type.value,
@@ -2361,6 +2599,16 @@ class InProcessAdapter:
                 )
                 and should_feed_sync_frame(frame is not None, motion_stable)
             ):
+                self._record_dump_frame(
+                    observation_seq=self._observation_seq,
+                    frame_seq=camera_seq,
+                    exposure_ok=False,
+                    motion_still=motion_stable,
+                    board_detected=False,
+                    delta_count=0,
+                    pending_move=None,
+                    raw_frame=frame,
+                )
                 events = self._sync.update(
                     observed_board=observed_board,
                     mean_confidence=mean_confidence,
@@ -2373,6 +2621,7 @@ class InProcessAdapter:
                 for evt in events:
                     if evt.type in (SyncEventType.ILLEGAL_CHANGE, SyncEventType.BOARD_LOST):
                         emit_diag_log(logger, evt.type.value, self._diag_ring, data=evt.data)
+                        self._maybe_schedule_debug_dump(evt.type.value, data=evt.data)
                     self._emit_event(
                         {
                             "type": evt.type.value,
@@ -2952,7 +3201,11 @@ class InProcessAdapter:
                     and not self._local_confirmation_mode
                     and self._expected_np is not None
                     and not self._sync.has_confirmed_move
-                    and self._move_detector.pending_move is None
+                    and (
+                        self._move_detector.leader_for(self._expected_color) is None
+                        if isinstance(self._move_detector, MoveDetector)
+                        else self._move_detector.pending_move is None
+                    )
                     and cmd.data["binding_epoch"] == self._binding_epoch
                 ):
                     self._hint_gate.begin(

@@ -1173,3 +1173,52 @@ def test_leader_for_count_for_and_about_to_confirm_for_scope_by_expected_color()
     assert det.leader_for(2) == (4, 4, 2)
     assert det.count_for(2) == 4
     assert det.about_to_confirm_for(2) is True
+
+
+def test_transient_unvoted_veto_clearing_does_not_reset_real_candidate_count():
+    det = MoveDetector(consistency_frames=3, miss_grace=2)
+    board = np.zeros((19, 19), dtype=int)
+    det.detect_new_move(board, expected_color=1)
+    board[8, 4] = 1
+
+    # Frame 1: candidate seen (count=1)
+    assert det.detect_new_move(board, expected_color=1) is None
+    assert det.count_for(1) == 1
+    # Frame 2: candidate seen (count=2), transient 1-frame raw glare vetoes
+    assert det.detect_new_move(board, expected_color=1, unvoted_veto_cells={(2, 13, 1)}) is None
+    assert det.in_conflict is True
+    assert det.count_for(1) == 2
+    # Frame 3: raw glare clears; count must NOT reset back to 1 -> confirms on frame 3!
+    assert det.detect_new_move(board, expected_color=1) == (8, 4, 1)
+    assert det.in_conflict is False
+
+
+def test_intermittent_unvoted_veto_does_not_starve_candidate_while_real_conflict_still_recounts():
+    # Part 1: intermittent 1-frame raw glare every other frame must not starve confirmation
+    det = MoveDetector(consistency_frames=5, miss_grace=2)
+    board = np.zeros((19, 19), dtype=int)
+    det.detect_new_move(board, expected_color=1)
+    board[8, 4] = 1
+
+    assert det.detect_new_move(board, expected_color=1) is None  # count=1
+    assert det.detect_new_move(board, expected_color=1, unvoted_veto_cells={(2, 13, 1)}) is None  # count=2, vetoed
+    assert det.detect_new_move(board, expected_color=1) is None  # count=3, glare cleared (not reset to 1)
+    assert det.count_for(1) == 3
+    assert det.detect_new_move(board, expected_color=1, unvoted_veto_cells={(2, 13, 1)}) is None  # count=4, vetoed
+    assert det.detect_new_move(board, expected_color=1) == (8, 4, 1)  # count=5 -> confirms!
+
+    # Part 2: a real voted conflict (_conflict_frames > 0) must still reset survivor to count=1
+    det2 = MoveDetector(consistency_frames=3, miss_grace=0)
+    b2 = np.zeros((19, 19), dtype=int)
+    det2.detect_new_move(b2, expected_color=1)
+    b2[8, 4] = 1
+    assert det2.detect_new_move(b2, expected_color=1) is None  # (8,4) count=1
+    assert det2.detect_new_move(b2, expected_color=1) is None  # (8,4) count=2
+    b2[2, 13] = 1
+    assert det2.detect_new_move(b2, expected_color=1) is None  # real voted conflict (_conflict_frames=1)
+    b2[2, 13] = 0
+    # Competitor gone (miss_grace=0): survivor must be reset to count=1 and NOT confirm immediately
+    assert det2.detect_new_move(b2, expected_color=1) is None
+    assert det2.count_for(1) == 1
+    assert det2.detect_new_move(b2, expected_color=1) is None  # count=2
+    assert det2.detect_new_move(b2, expected_color=1) == (8, 4, 1)  # count=3 -> confirms

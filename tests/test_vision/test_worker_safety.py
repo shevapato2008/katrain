@@ -573,6 +573,7 @@ def test_vision_service_observation_details_expected_player_and_resample_conflic
         "expected_revision": 5,
         "expected_node_id": 88,
         "sync_state": "synced",
+        "conflict_id": None,
     }
 
     session = SimpleNamespace(katrain=SimpleNamespace(game=object()))
@@ -1163,3 +1164,101 @@ def test_opt_in_debug_dump_triggers_on_conflict_ambiguous_illegal_and_board_lost
 
     events = {json.loads((d / "meta.json").read_text())["event"] for d in out_dir.iterdir()}
     assert {"ambiguous_stone", "move_conflict", "illegal_change", "board_lost"}.issubset(events)
+
+
+def test_subprocess_worker_forces_status_publish_on_conflict_resample_and_expected_board():
+    import time as _time
+
+    cmd_q = queue.Queue()
+    evt_q = queue.Queue()
+    status_q = queue.Queue()
+    preview_q = queue.Queue()
+    w = _VisionWorkerLoop(cmd_q, evt_q, status_q, preview_q, {"auto_exposure": "off"})
+    w._board_finder = MagicMock()
+    w._board_finder.last_transform_matrix = np.eye(3)
+    w._camera = MagicMock(is_connected=True)
+    # Simulate a recent status publish (< 1s ago) so non-forced publish would be skipped
+    w._last_status_time = _time.monotonic()
+
+    board = _empty()
+    # 1) SET_EXPECTED_BOARD forces immediate status publish
+    cmd_q.put(
+        WorkerCommand(
+            CommandType.SET_EXPECTED_BOARD,
+            {"board": board.tolist(), "expected_node_id": 42, "expected_player": "B"},
+        )
+    )
+    w._process_commands()
+    st_expected = status_q.get_nowait()
+    assert st_expected.expected_node_id == 42
+    assert st_expected.conflict_id is None
+
+    # 2) RESAMPLE_CONFLICT forces immediate status publish (clearing conflict_id)
+    w._active_conflict_id = "cid-old"
+    w._active_conflict_candidates = ((3, 3, BLACK), (4, 4, BLACK))
+    w._last_status_time = _time.monotonic()
+    cmd_q.put(WorkerCommand(CommandType.RESAMPLE_CONFLICT, {}))
+    w._process_commands()
+    st_resample = status_q.get_nowait()
+    assert st_resample.conflict_id is None
+    assert st_resample.conflict_candidates == []
+
+    # 3) move_conflict during loop forces immediate status publish with new conflict_id
+    import threading as _threading
+    from katrain.vision.worker import ProcessingOverlay
+
+    frame = _board_frame([(3, 3, BLACK), (4, 4, BLACK)])
+    cam = _DuplicateMetadataCamera([(frame, 1, i + 1, float(i + 2)) for i in range(5)])
+    w2 = _VisionWorkerLoop(queue.Queue(), queue.Queue(), queue.Queue(), queue.Queue(), {"auto_exposure": "off"})
+    w2._camera = cam
+    w2._enhance_mode = "off"
+    w2._add_threshold = 0.5
+    w2._overlay = ProcessingOverlay()
+    w2._overlay_lock = _threading.Lock()
+    w2._detector = MagicMock()
+    w2._detector.detect.return_value = [_det(3, 3, 0, conf=0.92), _det(4, 4, 0, conf=0.92)]
+    w2._board_finder = MagicMock()
+    w2._board_finder.last_transform_matrix = np.eye(3)
+    w2._board_finder.last_warp_size = (frame.shape[1], frame.shape[0])
+    w2._board_finder.pre_corner_point = []
+    w2._board_finder.find_focus.return_value = (frame, True)
+    w2._motion_is_stable = lambda _f: True
+    w2._averager.n = 1
+    w2._move_detector = MoveDetector(consistency_frames=3, miss_grace=2)
+    w2._bound = True
+    w2._expected_np = board.copy()
+    w2._expected_color = BLACK
+    w2._move_detector.force_sync(board)
+    w2._sync.bind()
+    w2._sync.confirm_pose_lock()
+    w2._sync.set_expected_board(board, expected_node_id=42)
+    w2._last_status_time = _time.monotonic() + 100.0  # guarantee non-forced publish cannot fire
+    w2._running = True
+    cam.worker = w2
+    w2._processing_loop()
+
+    conflict_evts = []
+    while True:
+        try:
+            ev = w2._event_queue.get_nowait()
+        except queue.Empty:
+            break
+        if isinstance(ev, dict) and ev.get("type") == "move_conflict":
+            conflict_evts.append(ev)
+    assert conflict_evts, "Expected move_conflict event in subprocess worker"
+    st_conflict = w2._status_queue.get_nowait()
+    assert st_conflict.conflict_id == conflict_evts[-1]["data"]["conflict_id"]
+
+
+def test_get_board_observation_details_includes_conflict_id():
+    svc = VisionService(VisionServiceConfig(enabled=True))
+    worker = MagicMock()
+    worker.get_status.return_value = WorkerStatus(
+        detected_board=_empty().tolist(),
+        observation_seq=7,
+        frame_usable=True,
+        conflict_id="cid-live-7",
+    )
+    svc._worker = worker
+    details = svc.get_board_observation_details()
+    assert details["conflict_id"] == "cid-live-7"

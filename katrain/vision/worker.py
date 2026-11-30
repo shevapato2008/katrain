@@ -188,8 +188,6 @@ class _VisionWorkerLoop:
         self._last_camera_frame_seq: int = 0
         self._last_camera_frame_ts: float = 0.0
         self._frame_usable: bool = False
-        self._recently_occluded: bool = False
-        self._stable_clean_frames: int = 0
         self._diag_ring: deque = deque(maxlen=10)
 
         # Inference backend — lazy import so the heavy deps only load in the worker process
@@ -349,15 +347,10 @@ class _VisionWorkerLoop:
             self._frame_count += 1
             stable_ok = False
             if frame is None:
-                self._recently_occluded = True
-                self._stable_clean_frames = 0
                 if self._frame_count % 30 == 0:
                     logger.info("camera read_frame returned None (frame #%d)", self._frame_count)
             else:
                 stable_ok = self._motion_is_stable(frame)
-                if not stable_ok:
-                    self._recently_occluded = True
-                    self._stable_clean_frames = 0
 
             if stable_ok:
                 # Board detection + perspective transform
@@ -379,9 +372,6 @@ class _VisionWorkerLoop:
                 if found and warped is not None:
                     board_detected = True
                     self._consecutive_failures = 0
-                    self._stable_clean_frames = getattr(self, "_stable_clean_frames", 0) + 1
-                    if self._stable_clean_frames >= 10:
-                        self._recently_occluded = False
                     if self._ae is not None:
                         # Meter the raw warped frame (pre-average, pre-CLAHE) — the reading
                         # must reflect the actual sensor exposure, not our processing.
@@ -620,12 +610,17 @@ class _VisionWorkerLoop:
                                             conflict_id=self._active_conflict_id,
                                             candidates=conflict_cands,
                                         )
+                                        self._maybe_publish_status(force=True)
                                 else:
                                     self._active_conflict_candidates = ()
                                     self._active_conflict_id = None
+                                    if prior_conflict_id is not None:
+                                        self._maybe_publish_status(force=True)
                             else:
                                 self._active_conflict_candidates = ()
                                 self._active_conflict_id = None
+                                if prior_conflict_id is not None:
+                                    self._maybe_publish_status(force=True)
                         if move_result is not None:
                             row, col, color = move_result
                             if not self._game_active:
@@ -1085,6 +1080,7 @@ class _VisionWorkerLoop:
                 if not (unchanged and baseline_ok):
                     self._move_detector.force_sync(board)
                     self._expected_np = board
+                self._maybe_publish_status(force=True)
                 # else: analysis-stream repeat (game_updates arrive every ~0.25s while the
                 # engine streams) with a clean baseline. force_syncing on every repeat reset
                 # the confirmation counter faster than it could ever reach
@@ -1099,6 +1095,7 @@ class _VisionWorkerLoop:
                 if getattr(self, "_conf_peak", None) is not None:
                     self._conf_peak.observe(None, {})
                 self._clear_conflict_state()
+                self._maybe_publish_status(force=True)
             elif cmd.action == CommandType.ENTER_SETUP_MODE:
                 target = np.array(cmd.data["target_board"], dtype=int)
                 self._expected_node_id = None
@@ -1312,11 +1309,17 @@ class _VisionWorkerLoop:
             or self._sync.state == SyncState.SETUP_IN_PROGRESS
         )
 
-    def _maybe_publish_status(self) -> None:
-        """Publish status to main process every ~1 second."""
+    def _maybe_publish_status(self, *, force: bool = False) -> None:
+        """Publish status to main process every ~1 second (or immediately when forced)."""
+        if (
+            getattr(self, "_status_queue", None) is None
+            or getattr(self, "_hint_gate", None) is None
+            or getattr(self, "_camera", None) is None
+        ):
+            return
         now = time.monotonic()
         hint_status = self._hint_gate.status_with_motion(self._last_motion_at)
-        if now - self._last_status_time < 1.0 and hint_status == self._last_hint_status:
+        if not force and now - self._last_status_time < 1.0 and hint_status == self._last_hint_status:
             return
         self._last_hint_status = hint_status
 
@@ -1330,7 +1333,7 @@ class _VisionWorkerLoop:
             last_motion_at=self._last_motion_at,
             hint_lighting=hint_status,
             camera_ready=bool(self._camera.is_connected),
-            geometry_ready=self._board_finder.last_transform_matrix is not None,
+            geometry_ready=self._board_finder is not None and self._board_finder.last_transform_matrix is not None,
             model_ready=self._detector is not None,
             recognition_ready=bool(self._camera.is_connected and self._detector is not None),
             observation_seq=self._observation_seq,

@@ -370,7 +370,15 @@ class LocalConfirmationController:
                         [[stone.player, list(stone.coords)] for stone in katrain.game.stones],
                         katrain.game.board_size[0],
                     )
-                    vision.complete_local_window(token, after, expected_node_id=id(katrain.game.current_node))
+                    next_player = getattr(katrain.game.current_node, "next_player", None)
+                    if next_player not in ("B", "W"):
+                        next_player = "W" if request.color == "B" else "B"
+                    vision.complete_local_window(
+                        token,
+                        after,
+                        expected_node_id=id(katrain.game.current_node),
+                        expected_player=next_player,
+                    )
                     opened = False
             return accepted
         except Exception:

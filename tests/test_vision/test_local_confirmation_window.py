@@ -836,8 +836,8 @@ def test_local_confirmation_allows_rapid_black_white_one_move_at_a_time_when_leg
                 session_id="s-local",
             )
 
-        def complete_local_window(self, token, accepted_board, *, expected_node_id):
-            completed_boards.append(np.asarray(accepted_board, dtype=int).copy())
+        def complete_local_window(self, token, accepted_board, *, expected_node_id, expected_player=None):
+            completed_boards.append((np.asarray(accepted_board, dtype=int).copy(), expected_player))
 
         def cancel_local_window(self, token):
             pass
@@ -862,7 +862,8 @@ def test_local_confirmation_allows_rapid_black_white_one_move_at_a_time_when_leg
     assert katrain.game.current_node.depth == 1
     assert katrain.game.current_node.move.coords == (3, 15)
     assert len(completed_boards) == 1
-    assert completed_boards[0][3, 3] == 1 and completed_boards[0][4, 4] == 0
+    assert completed_boards[0][0][3, 3] == 1 and completed_boards[0][0][4, 4] == 0
+    assert completed_boards[0][1] == "W"
 
     req_w = LocalConfirmRequest(
         session_id="s-local",
@@ -877,6 +878,8 @@ def test_local_confirmation_allows_rapid_black_white_one_move_at_a_time_when_leg
     assert accepted_w is True
     assert katrain.game.current_node.depth == 2
     assert katrain.game.current_node.move.coords == (4, 14)
+    assert len(completed_boards) == 2
+    assert completed_boards[1][1] == "B"
 
     # Same-color two stones must still be rejected as multiple_stones.
     same_color_board = rapid_board.copy()
@@ -896,3 +899,140 @@ def test_local_confirmation_allows_rapid_black_white_one_move_at_a_time_when_leg
     assert accepted_bad is False
     assert katrain.local_confirmation_state["reason"] == "multiple_stones"
     assert katrain.game.current_node.depth == 2
+
+
+def test_inprocess_local_window_honors_window_expected_color_and_complete_preserves_next_player():
+    """Real InProcessAdapter + MoveDetector + VisionService.complete_local_window:
+    1) Active _LocalWindow.expected_color overrides stale self._expected_color for move detection,
+       local_window pending flag, AE guard, and promoter.
+    2) complete_local_window(..., expected_player='W') preserves _expected_color=WHITE instead of
+       wiping it to None, allowing rapid alternating turns without stale color interference.
+    """
+    from katrain.vision.ipc import LocalWindowObservation
+
+    result, camera = worker()
+    result._averager.n = 1
+    result._config["move_confirm_frames"] = 3
+    result._move_detector.consistency_frames = 3
+    result._fast_confirm_frames = 3
+
+    svc = VisionService(VisionServiceConfig(enabled=True))
+    svc._worker = result
+    session = SimpleNamespace(
+        session_id="s-local",
+        katrain=SimpleNamespace(game=SimpleNamespace(game_id="g-local"), game_type="pvp_local"),
+    )
+    svc.bind_session("s-local", session=session)
+    assert svc.set_local_confirmation_mode(True, session_id="s-local", game_id="g-local")
+    source = svc.capture_binding_source("s-local", session)
+    svc.publish_expected_from_stones(source, [], expected_node_id=10, expected_player="W")
+    result._drain_commands()
+    result._sync.confirm_pose_lock()
+    assert result._expected_color == 2  # Deliberately stale WHITE before opening BLACK window
+
+    # Bootstrap reference on empty board so local_bootstrap_state becomes "ready"
+    img = frame()
+    t0 = time.monotonic() + 1.0
+    result._detector.detect.return_value = []
+    run(result, camera, identities=[(10, t0, img), (11, t0 + 0.1, img), (12, t0 + 0.2, img)])
+    svc.refresh_status()
+    assert result._local_bootstrap_state == "ready"
+    assert svc.local_confirmation_ready is True
+
+    # Open BLACK local window while worker._expected_color was stale WHITE (or overridden by SET_EXPECTED_BOARD)
+    assert svc.open_local_window(
+        "tok-b",
+        board(),
+        expected_node_id=10,
+        expected_color=1,
+        deadline_monotonic=t0 + 60.0,
+    )
+    result._drain_commands()
+    # Simulate a stale/background SET_EXPECTED_BOARD setting _expected_color to WHITE while window is open
+    result._expected_color = 2
+
+    # First frame: only opposite-color WHITE at (4,4) -> must NOT set pending=True on BLACK window!
+    changed_w = img.copy()
+    changed_w[45:75, 45:75] = 240
+    result._detector.detect.return_value = [detection(4, 4, color=2, confidence=0.92)]
+    run(result, camera, identities=[(20, t0 + 1.0, changed_w), (21, t0 + 1.1, changed_w)])
+    obs_list = []
+    while True:
+        ev = result.get_event()
+        if ev is None:
+            break
+        if isinstance(ev, LocalWindowObservation):
+            obs_list.append(ev)
+    assert obs_list
+    assert obs_list[-1].candidate is None
+    assert obs_list[-1].pending is False
+
+    # Next frames: rapid alternating — both BLACK (3,3) and WHITE (4,4) present on the board.
+    # Because _LocalWindow.expected_color == BLACK (1), BLACK (3,3) must confirm (not WHITE!).
+    changed_both = changed_w.copy()
+    changed_both[30:60, 30:60] = 15
+    result._detector.detect.return_value = [
+        detection(3, 3, color=1, confidence=0.92),
+        detection(4, 4, color=2, confidence=0.92),
+    ]
+    run(
+        result,
+        camera,
+        identities=[
+            (22, t0 + 1.2, changed_both),
+            (23, t0 + 1.3, changed_both),
+            (24, t0 + 1.4, changed_both),
+            (25, t0 + 1.5, changed_both),
+        ],
+    )
+    obs_list = []
+    while True:
+        ev = result.get_event()
+        if ev is None:
+            break
+        if isinstance(ev, LocalWindowObservation):
+            obs_list.append(ev)
+    confirmed_obs = [o for o in obs_list if o.candidate is not None]
+    assert confirmed_obs, "Expected BLACK candidate to confirm despite stale _expected_color=WHITE"
+    assert (confirmed_obs[-1].candidate.row, confirmed_obs[-1].candidate.col, confirmed_obs[-1].candidate.color) == (
+        3,
+        3,
+        1,
+    )
+
+    # Complete BLACK window with expected_player="W": must preserve _published_expected_player and worker._expected_color
+    after_b = board([(3, 3, 1)])
+    assert svc.complete_local_window("tok-b", after_b, expected_node_id=11, expected_player="W")
+    assert svc._published_expected_player == "W"
+    result._drain_commands()
+    assert result._expected_color == 2  # Preserved WHITE, NOT wiped to None!
+
+    # Open WHITE local window and verify WHITE (4,4) confirms cleanly
+    assert svc.open_local_window(
+        "tok-w",
+        after_b,
+        expected_node_id=11,
+        expected_color=2,
+        deadline_monotonic=t0 + 120.0,
+    )
+    result._drain_commands()
+    run(
+        result,
+        camera,
+        identities=[
+            (30, t0 + 2.0, changed_both),
+            (31, t0 + 2.1, changed_both),
+            (32, t0 + 2.2, changed_both),
+            (33, t0 + 2.3, changed_both),
+        ],
+    )
+    obs_w = []
+    while True:
+        ev = result.get_event()
+        if ev is None:
+            break
+        if isinstance(ev, LocalWindowObservation):
+            obs_w.append(ev)
+    confirmed_w = [o for o in obs_w if o.candidate is not None]
+    assert confirmed_w, "Expected WHITE candidate to confirm on the following alternating turn"
+    assert (confirmed_w[-1].candidate.row, confirmed_w[-1].candidate.col, confirmed_w[-1].candidate.color) == (4, 4, 2)

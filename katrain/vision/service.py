@@ -799,7 +799,14 @@ class VisionService:
         self._worker.send_command(WorkerCommand(action=CommandType.CANCEL_LOCAL_WINDOW, data={"token": token}))
         return True
 
-    def complete_local_window(self, token: str, accepted_board: np.ndarray, *, expected_node_id: int | None) -> bool:
+    def complete_local_window(
+        self,
+        token: str,
+        accepted_board: np.ndarray,
+        *,
+        expected_node_id: int | None,
+        expected_player: str | None = None,
+    ) -> bool:
         """Publish the controller's true accepted board, then finish its scoped window.
 
         The local controller holds session.lock and the actual game's commit lock
@@ -822,7 +829,7 @@ class VisionService:
                 or not self._source_is_current_locked(source, binding_game_identity(source.session))
             ):
                 return False
-            self._publish_expected_locked(source, board, expected_node_id)
+            self._publish_expected_locked(source, board, expected_node_id, expected_player=expected_player)
             self._worker.send_command(
                 WorkerCommand(
                     action=CommandType.COMPLETE_LOCAL_WINDOW,
@@ -1036,6 +1043,7 @@ class VisionService:
                 "expected_revision": self._expected_revision,
                 "expected_node_id": None,
                 "sync_state": "unbound",
+                "conflict_id": None,
             }
         self.refresh_status()
         status = self._latest_status
@@ -1050,6 +1058,7 @@ class VisionService:
             "expected_revision": self._expected_revision,
             "expected_node_id": getattr(status, "expected_node_id", None),
             "sync_state": status.sync_state,
+            "conflict_id": getattr(status, "conflict_id", None),
         }
 
     def get_preview_jpeg(self) -> bytes | None:

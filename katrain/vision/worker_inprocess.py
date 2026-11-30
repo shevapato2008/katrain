@@ -487,8 +487,6 @@ class InProcessAdapter:
         self._last_camera_frame_seq: int = 0
         self._last_camera_frame_ts: float = 0.0
         self._frame_usable: bool = False
-        self._recently_occluded: bool = False
-        self._stable_clean_frames: int = 0
         self._diag_ring: deque = deque(maxlen=10)
         self._dump_ring: deque = deque(maxlen=DUMP_MAX_FRAMES)
         self._dump_queue: queue.Queue = queue.Queue(maxsize=DUMP_QUEUE_MAXSIZE)
@@ -1358,13 +1356,28 @@ class InProcessAdapter:
         ]
         logger.info("board delta: +%s -%s", added or "[]", removed or "[]")
 
-    def _promote_stuck_stone(self, detections, w: int, h: int, stable_board, masked) -> None:
+    def _active_expected_color(self, local_window: _LocalWindow | None = None) -> int | None:
+        window = local_window if local_window is not None else self._local_window
+        return window.expected_color if window is not None else self._expected_color
+
+    def _promote_stuck_stone(
+        self,
+        detections,
+        w: int,
+        h: int,
+        stable_board,
+        masked,
+        *,
+        expected_color: int | None = None,
+        _use_active: bool = True,
+    ) -> None:
         """Feed sub-add candidates to the promoter; emit ambiguous_stone on a hit.
 
         Candidates: highest detection per cell that is below the add threshold, on a
         cell empty in BOTH the stable and expected boards, and not an LED-masked cell."""
         if isinstance(self._move_detector, MoveDetector) and self._move_detector.in_conflict:
             return
+        active_color = self._active_expected_color() if _use_active and expected_color is None else expected_color
         top = self._active_extractor().cell_top(detections, img_w=w, img_h=h)
         candidates = filter_promoter_candidates(
             top,
@@ -1372,7 +1385,7 @@ class InProcessAdapter:
             stable_board=stable_board,
             expected_board=self._expected_np,
             masked=masked,
-            expected_color=self._expected_color,
+            expected_color=active_color,
             ref_disagree=self._ref_disagree,
         )
         hit = self._promoter.step(candidates)
@@ -1395,7 +1408,7 @@ class InProcessAdapter:
             return ""
         return f"bright={self._last_bstats.median:.0f}({self._ae.band_position(self._last_bstats)})"
 
-    def _run_ae(self, stats) -> None:
+    def _run_ae(self, stats, *, expected_color: int | None = None, _use_active: bool = True) -> None:
         """One software-AE step: seed, actuate, or fall back to advisory mode."""
         self._last_bstats = stats
         if self._ae_advisory:
@@ -1405,8 +1418,9 @@ class InProcessAdapter:
             logger.info("AE: exposure controls ineffective on this platform — advisory mode only")
             return
         md = self._move_detector
+        active_color = self._active_expected_color() if _use_active and expected_color is None else expected_color
         about_to_confirm = (
-            md.about_to_confirm_for(self._expected_color) if isinstance(md, MoveDetector) else md.about_to_confirm
+            md.about_to_confirm_for(active_color) if isinstance(md, MoveDetector) else md.about_to_confirm
         )
         if about_to_confirm:
             return  # never shift exposure on the frame that decides a confirmation
@@ -1824,8 +1838,6 @@ class InProcessAdapter:
                 motion_stable = self._motion_is_stable(frame)
             if frame is None or not motion_stable:
                 self._clear_reference_source()
-                self._recently_occluded = True
-                self._stable_clean_frames = 0
             if self._local_window is not None and (frame is None or not motion_stable):
                 self._local_window.reset_lighting()
             if (
@@ -1851,11 +1863,12 @@ class InProcessAdapter:
                 if found and warped is not None:
                     board_detected = True
                     h, w = warped.shape[:2]
+                    window = self._local_window if not self._hint_gate.holds_moves else None
+                    active_expected_color = window.expected_color if window is not None else self._expected_color
                     if self._ae is not None:
                         # Meter the raw warped frame (pre-average, pre-CLAHE) — the reading
                         # must reflect the actual sensor exposure, not our processing.
-                        self._run_ae(meter_brightness(warped))
-                    window = self._local_window if not self._hint_gate.holds_moves else None
+                        self._run_ae(meter_brightness(warped), expected_color=active_expected_color, _use_active=False)
                     if window is not None and local_inference:
                         _ok, light_reason, light_stats = check_frame_exposure(warped)
                         # Real camera owners use None while runtime controls are unknown/pending.
@@ -2061,6 +2074,9 @@ class InProcessAdapter:
                         if self._reference is not None:
                             self._local_bootstrap_state = "ready"
                     local_window = window
+                    active_expected_color = (
+                        local_window.expected_color if local_window is not None else self._expected_color
+                    )
                     if local_window is not None:
                         local_window.raw_voted = denied_stable.copy()
                         local_window.raw_observed = denied_observation.copy()
@@ -2070,9 +2086,6 @@ class InProcessAdapter:
                     if tr:
                         tr.mark("refchk")
                     self._observation_seq += 1
-                    self._stable_clean_frames += 1
-                    if self._stable_clean_frames >= 10:
-                        self._recently_occluded = False
                     if emit:
                         self._observer_last = loop_start
                         kept = {id(d) for d in detections}
@@ -2130,7 +2143,7 @@ class InProcessAdapter:
                                 for r, c in zip(*np.where((self._expected_np == EMPTY) & (observed_board != EMPTY)))
                             ]
                             if isinstance(md, MoveDetector):
-                                pm = md.leader_for(self._expected_color)
+                                pm = md.leader_for(active_expected_color)
                                 if pm is not None and pm not in cand_cells:
                                     cand_cells.append(pm)
                             if 0 < len(cand_cells) < DISRUPTION_THRESHOLD:
@@ -2162,7 +2175,7 @@ class InProcessAdapter:
                         else 0
                     )
                     is_real_md_diag = isinstance(self._move_detector, MoveDetector)
-                    diag_pending = self._move_detector.leader_for(self._expected_color) if is_real_md_diag else None
+                    diag_pending = self._move_detector.leader_for(active_expected_color) if is_real_md_diag else None
                     record_diag_frame(
                         self._diag_ring,
                         observation_seq=self._observation_seq,
@@ -2204,7 +2217,7 @@ class InProcessAdapter:
                         is_real_md = isinstance(self._move_detector, MoveDetector)
                         is_real_peak = isinstance(self._conf_peak, PendingConfidencePeak)
                         pending_before = (
-                            self._move_detector.leader_for(self._expected_color)
+                            self._move_detector.leader_for(active_expected_color)
                             if is_real_md
                             else self._move_detector.pending_move
                         )
@@ -2212,7 +2225,7 @@ class InProcessAdapter:
                         pending_peak = self._conf_peak.peak_for(pending_before)
                         fast = pending_peak is not None and pending_peak >= self._fast_confirm_confidence
                         candidate_sightings = (
-                            self._move_detector.count_for(self._expected_color)
+                            self._move_detector.count_for(active_expected_color)
                             if is_real_md
                             else self._move_detector.count
                         )
@@ -2229,7 +2242,7 @@ class InProcessAdapter:
                                 observed_board,
                                 ignore_cells=masked,
                                 required_frames=self._fast_confirm_frames if fast else None,
-                                expected_color=self._expected_color,
+                                expected_color=active_expected_color,
                                 unvoted_veto_cells=unvoted_veto or None,
                                 spill_cells=spill_cells or None,
                             )
@@ -2276,7 +2289,7 @@ class InProcessAdapter:
                                 self._active_conflict_id = None
                         if tr:
                             tr_pending = (
-                                self._move_detector.leader_for(self._expected_color)
+                                self._move_detector.leader_for(active_expected_color)
                                 if is_real_md
                                 else self._move_detector.pending_move
                             )
@@ -2507,7 +2520,7 @@ class InProcessAdapter:
                                                     )
                         else:
                             pending_after = (
-                                self._move_detector.leader_for(self._expected_color)
+                                self._move_detector.leader_for(active_expected_color)
                                 if is_real_md
                                 else self._move_detector.pending_move
                             )
@@ -2524,12 +2537,20 @@ class InProcessAdapter:
                         self._prev_color_conf_map = color_conf_map
 
                         about_to_confirm = (
-                            self._move_detector.about_to_confirm_for(self._expected_color)
+                            self._move_detector.about_to_confirm_for(active_expected_color)
                             if is_real_md
                             else self._move_detector.about_to_confirm
                         )
                         if move_result is None and not about_to_confirm:
-                            self._promote_stuck_stone(detections, w, h, observed_board, masked)
+                            self._promote_stuck_stone(
+                                detections,
+                                w,
+                                h,
+                                observed_board,
+                                masked,
+                                expected_color=active_expected_color,
+                                _use_active=False,
+                            )
 
                     for evt in pending_sync_events:
                         if should_suppress_same_frame_illegal_change(evt.type.value, evt.data, claimed_this_frame):
@@ -2553,6 +2574,11 @@ class InProcessAdapter:
                             and int(observed_board[candidate.row, candidate.col]) != candidate.color
                         ):
                             local_window.candidate = None
+                        local_pending = (
+                            self._move_detector.leader_for(active_expected_color)
+                            if isinstance(self._move_detector, MoveDetector)
+                            else self._move_detector.pending_move
+                        )
                         self._emit_event(
                             LocalWindowObservation(
                                 token=local_window.token,
@@ -2562,7 +2588,7 @@ class InProcessAdapter:
                                 camera_ts=float(camera_ts),
                                 candidate=local_window.candidate,
                                 pending=bool(
-                                    self._move_detector.pending_move is not None
+                                    local_pending is not None
                                     or local_window.ambiguous_points
                                     or self._promoter._streaks
                                 ),
@@ -2914,16 +2940,20 @@ class InProcessAdapter:
                 ):
                     continue
                 expected = np.array(cmd.data["expected_board"], dtype=int)
+                window_expected_color = int(cmd.data["expected_color"])
+                window_expected_node_id = cmd.data.get("expected_node_id")
                 self._expected_np = expected
-                self._sync.set_expected_board(expected, expected_node_id=cmd.data.get("expected_node_id"))
+                self._expected_node_id = window_expected_node_id
+                self._expected_color = window_expected_color
+                self._sync.set_expected_board(expected, expected_node_id=window_expected_node_id)
                 self._move_detector.force_sync(expected)
                 self._reset_local_accumulators()
                 self._local_window = _LocalWindow(
                     token=cmd.data["token"],
                     opened_monotonic=cmd.data["opened_monotonic"],
                     deadline_monotonic=cmd.data["deadline_monotonic"],
-                    expected_node_id=cmd.data.get("expected_node_id"),
-                    expected_color=int(cmd.data["expected_color"]),
+                    expected_node_id=window_expected_node_id,
+                    expected_color=window_expected_color,
                     geometry=self._geometry,
                     last_camera_seq=self._local_last_camera_seq,
                     last_camera_ts=cmd.data["opened_monotonic"],
@@ -3202,7 +3232,7 @@ class InProcessAdapter:
                     and self._expected_np is not None
                     and not self._sync.has_confirmed_move
                     and (
-                        self._move_detector.leader_for(self._expected_color) is None
+                        self._move_detector.leader_for(self._active_expected_color()) is None
                         if isinstance(self._move_detector, MoveDetector)
                         else self._move_detector.pending_move is None
                     )

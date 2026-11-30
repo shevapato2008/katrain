@@ -1632,6 +1632,30 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
             await _finish_ended_game(session, app, current_user, end)
             state = session.katrain.get_state()
         session.last_state = state
+        if accepted:
+            vision = getattr(app.state, "vision", None)
+            orchestrator = getattr(app.state, "physical_play", None)
+            orch_source = getattr(orchestrator, "binding_source", None) if orchestrator is not None else None
+            orch_session_id = (
+                getattr(orch_source, "session_id", getattr(orchestrator, "_session_id", request.session_id))
+                if orch_source is not None
+                else None
+            )
+            if (
+                vision is not None
+                and getattr(vision, "bound_session_id", None) == request.session_id
+                and not (orch_source is not None and orch_session_id == request.session_id)
+                and (
+                    callable(getattr(vision, "publish_expected_from_stones", None))
+                    or callable(getattr(vision, "set_expected_from_stones", None))
+                )
+            ):
+                publish_current_expected(
+                    vision,
+                    request.session_id,
+                    session,
+                    capture_vision_source(vision, request.session_id, session),
+                )
         return {"session_id": session.session_id, "accepted": accepted, "state": state}
 
     @app.post("/api/move")
@@ -1648,7 +1672,7 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
 
         def _check_physical_or_node_guard(coords_list, *, is_pvp_lobby=False):
             if not (is_vision_request or has_node_guard):
-                return
+                return request.expected_node_id, request.expected_color
             is_platform_or_engine = bool(
                 gateway and (gateway.is_platform_game(request.session_id) or is_platform_engine_session(session))
             )
@@ -1680,6 +1704,9 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                 )
                 if not res.ok:
                     raise HTTPException(status_code=409, detail=res.detail)
+                effective_node_id = request.expected_node_id if request.expected_node_id is not None else res.node_id
+                effective_color = request.expected_color or move_player
+                return effective_node_id, effective_color
             elif has_node_guard or request.expected_color is not None:
                 session_lock = getattr(session, "lock", None)
                 lock = session_lock if session_lock is not None else nullcontext()
@@ -1698,6 +1725,8 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                         and live_turn != request.expected_color
                     ):
                         raise HTTPException(status_code=409, detail="Move color does not match current turn")
+                return request.expected_node_id, request.expected_color
+            return request.expected_node_id, request.expected_color
 
         bridge = getattr(app.state, "pvp_box_bridge", None)
         if bridge is not None and getattr(session, "game_type", None) == "pvp_lobby":
@@ -1764,7 +1793,7 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
         if coords is None and not request.pass_move:
             raise HTTPException(status_code=400, detail="coords required unless pass_move is true")
 
-        _check_physical_or_node_guard(coords, is_pvp_lobby=False)
+        effective_node_id, effective_color = _check_physical_or_node_guard(coords, is_pvp_lobby=False)
 
         # Route through platform gateway for cross-platform games
         # The active context is removed at engine-game termination, but this
@@ -1778,8 +1807,8 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                             gateway,
                             request.session_id,
                             user_id,
-                            expected_node_id=request.expected_node_id,
-                            expected_color=request.expected_color,
+                            expected_node_id=effective_node_id,
+                            expected_color=effective_color,
                         )
                     else:
                         await _call_gateway_play(
@@ -1788,8 +1817,8 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                             coords[0],
                             coords[1],
                             user_id,
-                            expected_node_id=request.expected_node_id,
-                            expected_color=request.expected_color,
+                            expected_node_id=effective_node_id,
+                            expected_color=effective_color,
                         )
                     state = session.katrain.get_state()
                     session.last_state = state
@@ -1812,18 +1841,14 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
         with analysis_context:
             with session.lock:
                 guard_ai_ladder_ranked_human_action(session, current_user, "play-move")
-                if has_node_guard or request.expected_color is not None:
+                if effective_node_id is not None or effective_color is not None:
                     with getattr(session.katrain, "ai_ladder_commit_lock", nullcontext()):
                         live_node_id, live_turn = _read_live_node_and_turn(session)
-                        if request.expected_node_id is not None and (
-                            live_node_id is None or live_node_id != request.expected_node_id
+                        if effective_node_id is not None and (
+                            live_node_id is None or live_node_id != effective_node_id
                         ):
                             raise HTTPException(status_code=409, detail="Game position changed; move is stale")
-                        if (
-                            request.expected_color is not None
-                            and live_turn in ("B", "W")
-                            and live_turn != request.expected_color
-                        ):
+                        if effective_color is not None and live_turn in ("B", "W") and live_turn != effective_color:
                             raise HTTPException(status_code=409, detail="Move color does not match current turn")
                 bot_player = None
                 if getattr(session, "bot_game", False) is True:
@@ -5813,7 +5838,7 @@ def _is_two_human_local_session(session, *, fail_closed: bool) -> bool:
     for bw in ("B", "W"):
         seat = players_info[bw]
         if isinstance(seat, dict):
-            if seat.get("player_type") != "player:human":
+            if seat.get("player_type") != "player:human" or seat.get("ai") is True or seat.get("human") is False:
                 return False
         elif (
             not bool(getattr(seat, "human", False))

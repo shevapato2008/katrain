@@ -337,6 +337,9 @@ class MoveDetector:
                     return False
 
             if self._in_conflict:
+                if self._conflict_frames == 0:
+                    self._reset_conflict_state()
+                    return False
                 surviving = next(iter(same_color_active))
                 if surviving in active_current:
                     self._candidates[surviving] = {"count": 1, "misses": 0, "first_seen": self._frame_index}

@@ -791,3 +791,134 @@ def test_review_confirm_free_ai_mode_disallows_opposite_extra():
     assert r.status_code == 409
     assert "extra_unrelated" in r.json()["detail"]
     assert session.katrain.game.current_node.depth == 2
+
+
+def test_local_confirm_pass_without_orchestrator_publishes_next_expected_player():
+    from katrain.vision.ipc import CommandType
+    from katrain.web.core.local_confirmation import local_confirmation_for
+
+    app, session, svc, _ = _make_review_app()
+    session.game_type = "pvp_local"
+    session.katrain.game_type = "pvp_local"
+    session.katrain.game.terminal = False
+    session.katrain.local_geometry_paused = False
+    session.katrain.local_confirmation_in_progress = False
+    session.katrain.local_confirmation_state = {"status": "idle", "reason": None, "points": []}
+    session.katrain.clock_exhausted = lambda: False
+    session.katrain.start_clock = lambda: True
+    session.katrain.update_timer = lambda: None
+    session.katrain.update_state = lambda: None
+    app.state.physical_play = None  # No orchestrator
+
+    # Re-bind as pvp_local and publish initial expected_player="B"
+    svc.bind_session("s1", session=session)
+    source = svc.capture_binding_source("s1", session)
+    svc.publish_expected_from_stones(
+        source,
+        session.katrain.get_state()["stones"],
+        expected_node_id=id(session.katrain.game.current_node),
+        expected_player="B",
+    )
+    svc._worker.commands.clear()
+
+    local_confirmation_for(session).ready(session.katrain.game.game_id, "screen", svc)
+    node_before = id(session.katrain.game.current_node)
+
+    r = TestClient(app).post(
+        "/api/local/confirm",
+        json={
+            "session_id": "s1",
+            "expected_game_id": session.katrain.game.game_id,
+            "expected_node_id": node_before,
+            "color": "B",
+            "request_id": "pass-req-1",
+            "input": "screen",
+            "action": "pass",
+        },
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["accepted"] is True
+
+    set_cmds = [c for c in svc._worker.commands if c.action == CommandType.SET_EXPECTED_BOARD]
+    assert set_cmds, "Expected SET_EXPECTED_BOARD after pass in pvp_local without orchestrator"
+    assert set_cmds[-1].data["expected_player"] == "W"
+    assert set_cmds[-1].data["expected_node_id"] == id(session.katrain.game.current_node)
+
+
+def test_api_move_vision_source_omitting_expected_node_and_color_pins_validated_node_against_race():
+    from katrain.core.sgf_parser import Move
+    from katrain.web import server as web_server
+
+    # 1) Local session race: board advances between _validate_physical_submission and local commit lock
+    app, session, svc, _ = _make_review_app()
+    orig_validate = web_server._validate_physical_submission
+
+    def racing_validate(*args, **kwargs):
+        res = orig_validate(*args, **kwargs)
+        assert res.ok
+        # Simulate another move committing concurrently right after guard validation
+        session.katrain.game.play(Move(coords=(15, 3), player="B"))
+        return res
+
+    web_server._validate_physical_submission = racing_validate
+    try:
+        r = TestClient(app).post(
+            "/api/move",
+            json={
+                "session_id": "s1",
+                "coords": [3, 15],
+                "source": "vision_confirm",
+                # Intentionally omit expected_node_id and expected_color
+            },
+        )
+    finally:
+        web_server._validate_physical_submission = orig_validate
+
+    assert r.status_code == 409, r.text
+    assert "stale" in r.json()["detail"].lower() or "turn" in r.json()["detail"].lower()
+    assert session.katrain.game.current_node.depth == 3  # Only the racing move, NOT the stale vision move
+
+    # 2) Platform/gateway session: pinned expected_node_id and expected_color forwarded to gateway
+    app_p, session_p, svc_p, gateway_calls = _make_review_app(is_platform=True)
+    node_id = id(session_p.katrain.game.current_node)
+    r_p = TestClient(app_p).post(
+        "/api/move",
+        json={
+            "session_id": "s1",
+            "coords": [3, 15],
+            "source": "vision_confirm",
+            # Intentionally omit expected_node_id and expected_color
+        },
+    )
+    assert r_p.status_code == 200, r_p.text
+    assert gateway_calls == [(3, 15, {"expected_node_id": node_id, "expected_color": "B"})]
+
+
+def test_is_two_human_local_session_dict_fallback_rejects_synthetic_ai_or_non_human():
+    from types import SimpleNamespace
+    from katrain.web.server import _is_two_human_local_session
+
+    def _sess(players_info):
+        return SimpleNamespace(
+            game_type="free",
+            player_b_id=None,
+            player_w_id=None,
+            last_state={"players_info": players_info},
+            katrain=SimpleNamespace(game_type="free", platform_engine_color=None, players_info=players_info),
+        )
+
+    # Real WebKaTrain.get_state() dicts (only have player_type) remain accepted
+    assert _is_two_human_local_session(
+        _sess({"B": {"player_type": "player:human"}, "W": {"player_type": "player:human"}}),
+        fail_closed=False,
+    )
+    # Synthetic dict with ai=True is rejected
+    assert not _is_two_human_local_session(
+        _sess({"B": {"player_type": "player:human"}, "W": {"player_type": "player:human", "ai": True}}),
+        fail_closed=False,
+    )
+    # Synthetic dict with human=False is rejected
+    assert not _is_two_human_local_session(
+        _sess({"B": {"player_type": "player:human", "human": False}, "W": {"player_type": "player:human"}}),
+        fail_closed=False,
+    )

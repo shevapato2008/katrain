@@ -327,8 +327,6 @@ class _VisionWorkerLoop:
             if frame is not None and camera_seq is not None:
                 identity = (int(stream_generation), int(camera_seq))
                 if identity == getattr(self, "_last_camera_identity", None):
-                    self._frame_usable = False
-                    self._maybe_publish_status()
                     time.sleep(0.01)
                     continue
                 self._last_camera_identity = identity
@@ -700,12 +698,6 @@ class _VisionWorkerLoop:
                                         and isinstance(self._averager, FrameAverager)
                                         and self._averager.n > 1
                                         and len(self._averager._frames) > 1
-                                        and (
-                                            offset > 0.22
-                                            or getattr(self, "_recently_occluded", False)
-                                            or conf < 0.85
-                                            or True
-                                        )
                                     )
                                     if should_witness:
                                         witness_ok, witness_conf = self._witness_cell_unaveraged(
@@ -959,6 +951,14 @@ class _VisionWorkerLoop:
                 event["sessionless"] = True
         self._event_queue.put(event)
 
+    def _clear_conflict_state(self) -> None:
+        self._active_conflict_id = None
+        self._active_conflict_candidates = ()
+
+    def _clear_conf_maps(self) -> None:
+        self._prev_conf_map = {}
+        self._prev_color_conf_map = {}
+
     def _process_commands(self) -> None:
         """Drain the command queue (non-blocking)."""
         while True:
@@ -974,6 +974,9 @@ class _VisionWorkerLoop:
             elif cmd.action == CommandType.BIND:
                 self._binding_epoch = int(cmd.data.get("binding_epoch", 0))
                 self._expected_revision = 0
+                self._expected_node_id = None
+                self._expected_color = None
+                self._clear_conflict_state()
                 self._sync.invalidate_confirmed_move()
                 self._game_over = False
                 self._bound = True
@@ -984,16 +987,14 @@ class _VisionWorkerLoop:
                 self._expected_revision = 0
                 self._expected_node_id = None
                 self._expected_color = None
-                self._active_conflict_id = None
-                self._active_conflict_candidates = ()
+                self._clear_conflict_state()
                 self._game_over = False
                 self._bound = False
                 self._sync = SyncStateMachine()  # Reset
                 self._reset_motion_region()
                 self._prev_observed_board = None  # drop voting state across sessions (parity
                 self._last_stable_board = None  # with worker_inprocess — review M2)
-                self._prev_conf_map = {}
-                self._prev_color_conf_map = {}
+                self._clear_conf_maps()
                 self._ambig_last_emit = {}
                 self._averager.reset()
                 self._promoter.reset()
@@ -1014,6 +1015,7 @@ class _VisionWorkerLoop:
                     continue
                 prev_revision = getattr(self, "_expected_revision", 0)
                 prev_node_id = getattr(self, "_expected_node_id", None)
+                prev_expected_color = getattr(self, "_expected_color", None)
                 new_node_id = cmd.data.get("expected_node_id")
                 expected_player = cmd.data.get("expected_player")
                 if revision and revision != prev_revision:
@@ -1033,12 +1035,12 @@ class _VisionWorkerLoop:
                 )
                 node_changed = new_node_id is not None and new_node_id != prev_node_id
                 rev_changed = bool(revision and revision != prev_revision)
-                if node_changed or rev_changed:
+                color_changed = prev_expected_color != self._expected_color
+                if node_changed or rev_changed or color_changed:
                     self._move_detector.clear_candidates()
                     if getattr(self, "_conf_peak", None) is not None:
                         self._conf_peak.observe(None, {})
-                    self._active_conflict_id = None
-                    self._active_conflict_candidates = ()
+                    self._clear_conflict_state()
                 if not (unchanged and baseline_ok):
                     self._move_detector.force_sync(board)
                     self._expected_np = board
@@ -1051,19 +1053,16 @@ class _VisionWorkerLoop:
             elif cmd.action == CommandType.RESAMPLE_CONFLICT:
                 self._averager.reset()
                 self._prev_observed_board = None
-                self._prev_conf_map = {}
-                self._prev_color_conf_map = {}
+                self._clear_conf_maps()
                 self._move_detector.clear_candidates()
                 if getattr(self, "_conf_peak", None) is not None:
                     self._conf_peak.observe(None, {})
-                self._active_conflict_id = None
-                self._active_conflict_candidates = ()
+                self._clear_conflict_state()
             elif cmd.action == CommandType.ENTER_SETUP_MODE:
                 target = np.array(cmd.data["target_board"], dtype=int)
                 self._expected_node_id = None
                 self._expected_color = None
-                self._active_conflict_id = None
-                self._active_conflict_candidates = ()
+                self._clear_conflict_state()
                 self._sync.enter_setup_mode(target, setup_id=cmd.data.get("setup_id"))
             elif cmd.action == CommandType.RESET_SYNC:
                 self._sync.invalidate_confirmed_move()
@@ -1090,7 +1089,10 @@ class _VisionWorkerLoop:
                         # "Ignore/reset = accept the physical board as baseline": adopt it in
                         # the move detector too, or the ignored stone re-confirms immediately.
                         self._move_detector.force_sync(self._last_stable_board)
-                self._prev_conf_map = {}
+                self._clear_conf_maps()
+                if getattr(self, "_conf_peak", None) is not None:
+                    self._conf_peak.observe(None, {})
+                self._clear_conflict_state()
                 self._ambig_last_emit = {}
                 self._averager.reset()
                 self._promoter.reset()  # declined ambiguous prompt resets sync — don't re-fire
@@ -1106,8 +1108,7 @@ class _VisionWorkerLoop:
                     self._move_armed = False
                     self._expected_node_id = None
                     self._expected_color = None
-                    self._active_conflict_id = None
-                    self._active_conflict_candidates = ()
+                    self._clear_conflict_state()
             elif cmd.action == CommandType.SET_PAUSED:
                 self._paused = cmd.data.get("paused", False)
             elif cmd.action == CommandType.SET_MOVE_ARMED:
@@ -1123,7 +1124,10 @@ class _VisionWorkerLoop:
                     else:
                         self._move_detector.reset_suspicion()
                     self._prev_observed_board = None
-                    self._prev_conf_map = {}
+                    self._clear_conf_maps()
+                    if getattr(self, "_conf_peak", None) is not None:
+                        self._conf_peak.observe(None, {})
+                    self._clear_conflict_state()
                     self._ambig_last_emit = {}
                     self._averager.reset()
                     self._promoter.reset()
@@ -1147,8 +1151,10 @@ class _VisionWorkerLoop:
                 if self._hint_gate.finish(cmd.data["token"], shown_at=cmd.data["shown_at"], dark=cmd.data["dark"]):
                     self._averager.reset()
                     self._prev_observed_board = self._last_stable_board = self._last_detected_board = None
-                    self._prev_conf_map = {}
-                    self._conf_peak.observe(None, {})
+                    self._clear_conf_maps()
+                    self._clear_conflict_state()
+                    if getattr(self, "_conf_peak", None) is not None:
+                        self._conf_peak.observe(None, {})
                     self._ambig_last_emit.clear()
                     self._promoter.reset()
                     if self._expected_np is not None:

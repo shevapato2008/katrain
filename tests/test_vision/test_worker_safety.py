@@ -380,6 +380,8 @@ def test_empty_center_hover_with_5x5_neighbor_zncc_anomalies_routes_to_review_no
 
 
 def test_unaveraged_single_frame_witness_blocks_averager_ghost_after_hand_leaves():
+    from katrain.vision.temporal import FrameAverager
+
     stone_img = _board_frame([(5, 5, BLACK)])
     empty_img = _board_frame()
     entries = [(stone_img, 1, i + 1, float(i + 2)) for i in range(2)] + [
@@ -390,10 +392,11 @@ def test_unaveraged_single_frame_witness_blocks_averager_ghost_after_hand_leaves
     worker._warp_frame = lambda img: (img, True)
 
     # Averaged frame still has dark residual at (5,5) on frame 3, whereas raw unaveraged frame is empty!
+    # Use conf=0.92 (>= 0.85) to prove witness runs unconditionally whenever multi-frame averaging is active.
     x, y = _cell_centre(5, 5)
 
     def detect(image):
-        return [_det(5, 5, 0, conf=0.80)] if float(image[y - 10 : y + 10, x - 10 : x + 10, 0].mean()) < 110 else []
+        return [_det(5, 5, 0, conf=0.92)] if float(image[y - 10 : y + 10, x - 10 : x + 10, 0].mean()) < 110 else []
 
     worker._detector.detect.side_effect = detect
     worker._running = True
@@ -401,6 +404,16 @@ def test_unaveraged_single_frame_witness_blocks_averager_ghost_after_hand_leaves
 
     evts = _events(worker)
     assert not any(isinstance(e, ConfirmedMove) for e in evts)
+
+    sub_cam = _DuplicateIdentifiedCamera([(stone_img, i + 1, float(i + 2)) for i in range(2)] + [(empty_img, 3, 4.0)])
+    sub = _make_subprocess(sub_cam, consistency_frames=3)
+    sub._averager = FrameAverager(8)
+    sub._board_finder.find_focus.side_effect = lambda frame, **_kw: (frame, True)
+    sub._detector.detect.side_effect = detect
+    sub._running = True
+    sub._processing_loop()
+
+    assert not any(isinstance(e, ConfirmedMove) for e in _events(sub))
 
 
 def test_claim_confirmed_move_failure_prevents_emit_and_force_sync():
@@ -646,3 +659,223 @@ def test_diag_ring_records_last_10_frames():
     assert w._diag_ring[-1]["stream_generation"] == 1
     assert w._diag_ring[-1]["exposure_ok"] is True
     assert w._diag_ring[-1]["motion_still"] is True
+
+
+def test_duplicate_camera_seq_preserves_detected_board_and_frame_usable():
+    frame = _board_frame([(3, 3, BLACK)])
+    camera_inproc = _DuplicateMetadataCamera([(frame, 1, 42, float(i + 1)) for i in range(4)])
+    worker = _make_inprocess(camera_inproc)
+    worker._warp_frame = lambda img: (img, True)
+    worker._detector.detect.return_value = [_det(3, 3, 0)]
+    worker._running = True
+    worker._loop()
+
+    status = worker.get_status()
+    assert status is not None
+    assert status.frame_usable is True
+    assert status.detected_board is not None
+    assert status.detected_board[3][3] == BLACK
+
+    class _SubDupCam(_DuplicateIdentifiedCamera):
+        def read_frame_identified(self):
+            if len(self._entries) < 4 and self.worker is not None:
+                self.worker._last_status_time = 0.0
+            return super().read_frame_identified()
+
+    camera_sub = _SubDupCam([(frame, 42, float(i + 1)) for i in range(4)])
+    sub = _make_subprocess(camera_sub)
+    sub._maybe_publish_status = _VisionWorkerLoop._maybe_publish_status.__get__(sub, _VisionWorkerLoop)
+    sub._board_finder.find_focus.return_value = (frame, True)
+    sub._detector.detect.return_value = [_det(3, 3, 0)]
+    sub._running = True
+    sub._processing_loop()
+
+    assert sub._frame_usable is True
+    sub_status = _pop_q(sub._status_queue)
+    assert sub_status is not None
+    assert sub_status.frame_usable is True
+    assert sub_status.detected_board is not None
+    assert sub_status.detected_board[3][3] == BLACK
+
+
+def test_stale_reference_after_capture_does_not_false_trigger_neighborhood_changed():
+    ref_board = _empty()
+    ref_board[8, 8] = WHITE
+    ref_board[8, 9] = WHITE
+    ref_frame = _board_frame([(8, 8, WHITE), (8, 9, WHITE)])
+    play_frame = _board_frame([(9, 9, BLACK)])
+    cam = _DuplicateMetadataCamera([(play_frame, 1, i + 1, float(i + 2)) for i in range(3)])
+    worker = _make_inprocess(cam, ref_mode="on", averager_n=1, consistency_frames=3)
+    worker._warp_frame = lambda img: (img, True)
+    worker._detector.detect.return_value = [_det(9, 9, 0, conf=0.92)]
+
+    sampler = build_sampler(SIZE, SIZE, CONFIG)
+    worker._ref_sampler = sampler
+    worker._reference = ReferenceFrame(sampler, to_gray(ref_frame), ref_board)
+    worker._ref_stale = True
+    worker._reference_target = worker._reference_position = None
+    meta = FrameMetadata(1, 1, 1.0, 1, 1, True, 0.0, True)
+    worker._reference_origin = (meta, None, worker._geometry)
+    worker._reference_live = lambda: True
+
+    orig_unchanged = ReferenceFrame.unchanged
+
+    def capture_unchanged(self, gray, threshold):
+        mask, sim = orig_unchanged(self, gray, threshold)
+        sim[8, 8] = 0.40
+        sim[8, 9] = 0.35
+        mask[8, 8] = False
+        mask[8, 9] = False
+        return mask, sim
+
+    with patch.object(ReferenceFrame, "unchanged", capture_unchanged):
+        worker._running = True
+        worker._loop()
+
+    evts = _events(worker)
+    assert not any(
+        isinstance(e, dict) and e.get("type") == "ambiguous_stone" and e["data"].get("reason") == "neighborhood_changed"
+        for e in evts
+    )
+    confirmed = [e for e in evts if isinstance(e, ConfirmedMove)]
+    assert len(confirmed) == 1
+    assert (confirmed[0].row, confirmed[0].col, confirmed[0].color) == (9, 9, BLACK)
+
+
+def test_vision_service_resets_published_expected_player_on_none_and_resends_same_player():
+    svc = VisionService(VisionServiceConfig())
+    worker = MagicMock()
+    svc._worker = worker
+    session = SimpleNamespace(katrain=SimpleNamespace(game=object()))
+    svc.bind_session("s", session=session)
+    source = svc.capture_binding_source("s", session)
+
+    assert svc.publish_expected_from_stones(source, [], expected_node_id=10, expected_player="W")
+    move = ConfirmedMove(3, 3, BLACK, 1, source.binding_epoch, svc.expected_revision)
+    baseline = svc.capture_reference_baseline(source, move)
+    assert baseline is not None
+
+    board_after = _empty()
+    board_after[3, 3] = BLACK
+    assert svc.publish_accepted_reference(source, move, baseline, 11, 10, board_after)
+    assert svc._published_expected_player is None
+
+    worker.send_command.reset_mock()
+    # Same board and same node_id=11, now explicitly publishing expected_player="W" again
+    svc.publish_expected_from_stones(source, [["B", [3, 15]]], expected_node_id=11, expected_player="W")
+    set_cmds = [
+        call.args[0]
+        for call in worker.send_command.call_args_list
+        if call.args[0].action == CommandType.SET_EXPECTED_BOARD
+    ]
+    assert len(set_cmds) == 1
+    assert set_cmds[0].data["expected_player"] == "W"
+
+    # Also verify complete_local_window clears _published_expected_player so re-sending "W" works
+    import time
+
+    worker.supports_local_confirmation = True
+    assert svc.set_local_confirmation_mode(True, session_id="s", game_id=None)
+    worker.get_status.return_value = WorkerStatus(
+        local_confirmation_session_id="s",
+        local_confirmation_game_id=None,
+        local_confirmation_mode_generation=svc._local_mode_generation,
+        local_confirmation_ready=True,
+    )
+    assert svc.open_local_window(
+        "tok-1",
+        board_after,
+        expected_node_id=11,
+        expected_color=WHITE,
+        deadline_monotonic=time.monotonic() + 10.0,
+    )
+    board_local = board_after.copy()
+    board_local[4, 4] = WHITE
+    assert svc.complete_local_window("tok-1", board_local, expected_node_id=12)
+    assert svc._published_expected_player is None
+    worker.send_command.reset_mock()
+    svc.publish_expected_from_stones(source, [["B", [3, 15]], ["W", [4, 14]]], expected_node_id=12, expected_player="W")
+    set_cmds_local = [
+        call.args[0]
+        for call in worker.send_command.call_args_list
+        if call.args[0].action == CommandType.SET_EXPECTED_BOARD
+    ]
+    assert len(set_cmds_local) == 1
+    assert set_cmds_local[0].data["expected_player"] == "W"
+
+
+@pytest.mark.parametrize("kind", ["inprocess", "subprocess"])
+def test_command_handlers_reset_conflict_expected_and_conf_maps(kind):
+    if kind == "inprocess":
+        with patch("katrain.vision.worker_inprocess.StoneDetector"):
+            w = InProcessAdapter({"board_size": 19}, camera=None)
+        drain = w._drain_commands
+    else:
+        w = _VisionWorkerLoop(queue.Queue(), queue.Queue(), queue.Queue(), queue.Queue(), {})
+        w._board_finder = MagicMock()
+        drain = w._process_commands
+
+    board = _empty()
+    # 1) expected_player-only change on identical board/node/revision clears candidates, peak, and conflict
+    w._cmd_queue.put(
+        WorkerCommand(
+            CommandType.SET_EXPECTED_BOARD,
+            {"board": board.tolist(), "expected_node_id": 10, "expected_player": "B"},
+        )
+    )
+    drain()
+    cand_board = board.copy()
+    cand_board[4, 4] = BLACK
+    w._move_detector.detect_new_move(cand_board, expected_color=BLACK)
+    w._conf_peak.observe((4, 4, BLACK), {(4, 4, BLACK): 0.85})
+    w._active_conflict_id = "cid-1"
+    w._active_conflict_candidates = ((4, 4, BLACK), (5, 5, BLACK))
+
+    w._cmd_queue.put(
+        WorkerCommand(
+            CommandType.SET_EXPECTED_BOARD,
+            {"board": board.tolist(), "expected_node_id": 10, "expected_player": "W"},
+        )
+    )
+    drain()
+    assert w._expected_color == WHITE
+    assert w._move_detector.pending_move is None
+    assert w._conf_peak.peak_for((4, 4, BLACK)) is None
+    assert w._active_conflict_id is None
+    assert w._active_conflict_candidates == ()
+
+    # 2) RESET_SYNC clears conflict state and both conf maps
+    w._active_conflict_id = "cid-2"
+    w._active_conflict_candidates = ((3, 3, BLACK), (4, 4, BLACK))
+    w._prev_conf_map = {(3, 3): 0.8}
+    w._prev_color_conf_map = {(3, 3, BLACK): 0.8}
+    w._cmd_queue.put(WorkerCommand(CommandType.RESET_SYNC))
+    drain()
+    assert w._active_conflict_id is None
+    assert w._active_conflict_candidates == ()
+    assert w._prev_conf_map == {}
+    assert w._prev_color_conf_map == {}
+
+    # 3) BIND resets _expected_node_id, _expected_color, and active conflict state
+    w._expected_node_id = 99
+    w._expected_color = WHITE
+    w._active_conflict_id = "cid-3"
+    w._active_conflict_candidates = ((2, 2, WHITE), (3, 3, WHITE))
+    w._cmd_queue.put(WorkerCommand(CommandType.BIND, {"binding_epoch": 5}))
+    drain()
+    assert w._expected_node_id is None
+    assert w._expected_color is None
+    assert w._active_conflict_id is None
+    assert w._active_conflict_candidates == ()
+
+    # 4) SET_GAME_OVER(ended=True) clears conflict state and both conf maps
+    w._active_conflict_id = "cid-4"
+    w._active_conflict_candidates = ((1, 1, BLACK), (2, 2, BLACK))
+    w._prev_conf_map = {(1, 1): 0.7}
+    w._prev_color_conf_map = {(1, 1, BLACK): 0.7}
+    w._cmd_queue.put(WorkerCommand(CommandType.SET_GAME_OVER, {"ended": True, "binding_epoch": 5}))
+    drain()
+    assert w._active_conflict_id is None
+    assert w._active_conflict_candidates == ()
+    assert w._prev_conf_map == {}
+    assert w._prev_color_conf_map == {}

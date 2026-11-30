@@ -975,7 +975,7 @@ class InProcessAdapter:
                 # and final owner gate. Always outside the LED lock; cooldown has no sleep.
                 logger.info("reference witness %s elapsed_ms=%.1f", kind, (time.perf_counter() - started) * 1000)
 
-    def _witness_reference(self, source, target, on_start=None):
+    def _witness_reference(self, source, target, on_start=None, *, detections: list | None = None):
         if source is None or not self._origin_current(source.metadata, source.lighting, source.geometry):
             return None
         if target != self._reference_target:
@@ -984,8 +984,11 @@ class InProcessAdapter:
             self._reference_witness_started_at = time.perf_counter()
             if on_start is not None:
                 on_start()
-            image = enhance_for_inference(source.bgr.copy(), self._enhance_mode)
-            detections = self._detector.detect(image)
+            if detections is None:
+                image = enhance_for_inference(source.bgr.copy(), self._enhance_mode)
+                detections = self._detector.detect(image)
+            else:
+                image = source.bgr
             if any(d.class_id not in (0, 1) for d in detections):
                 return None
             active = self._active_extractor()
@@ -1021,10 +1024,10 @@ class InProcessAdapter:
             self._ref_evidence[:] = 0
             self._reference_conflict_attempted.clear()
 
-    def _witness_cell_unaveraged(
+    def _witness_cell_unaveraged_detections(
         self, raw_warped: np.ndarray, row: int, col: int, color: int, *, min_conf: float
-    ) -> tuple[bool, float]:
-        """Verify on a single unaveraged frame that `(row, col)` holds a stone of `color`."""
+    ) -> tuple[bool, float, list | None]:
+        """Verify on a single unaveraged frame that `(row, col)` holds `color`, returning detections too."""
         try:
             h, w = raw_warped.shape[:2]
             image = enhance_for_inference(raw_warped.copy(), self._enhance_mode)
@@ -1034,10 +1037,17 @@ class InProcessAdapter:
             filtered = [d for d in detections if d.confidence >= min_conf]
             color_confs = extractor.cell_color_confidences(filtered, img_w=w, img_h=h)
             conf = float(color_confs.get((row, col, color), 0.0))
-            return conf >= min_conf, conf
+            return conf >= min_conf, conf, detections
         except Exception:
             logger.warning("unaveraged cell witness failed", exc_info=True)
-            return False, 0.0
+            return False, 0.0, None
+
+    def _witness_cell_unaveraged(
+        self, raw_warped: np.ndarray, row: int, col: int, color: int, *, min_conf: float
+    ) -> tuple[bool, float]:
+        """Verify on a single unaveraged frame that `(row, col)` holds a stone of `color`."""
+        ok, conf, _ = self._witness_cell_unaveraged_detections(raw_warped, row, col, color, min_conf=min_conf)
+        return ok, conf
 
     def _maybe_capture_reference(self, board, observed, gray):
         expected, target, source = self._expected_np, self._reference_target, self._reference_source
@@ -1133,7 +1143,7 @@ class InProcessAdapter:
             self._reference_reason = "refresh preparation failed"
             logger.warning("optional reference refresh preparation failed", exc_info=True)
 
-    def _stage_reference_candidate(self, move, board, observed, gray):
+    def _stage_reference_candidate(self, move, board, observed, gray, *, raw_detections: list | None = None):
         target, source = self._reference_target, self._reference_source
         if (
             target is None
@@ -1155,7 +1165,13 @@ class InProcessAdapter:
 
         try:
             with self._time_reference_witness("candidate"):
-                witnessed = self._witness_reference(source, target, started)
+                if (
+                    raw_detections is not None
+                    and getattr(self._witness_reference, "__func__", None) is InProcessAdapter._witness_reference
+                ):
+                    witnessed = self._witness_reference(source, target, started, detections=raw_detections)
+                else:
+                    witnessed = self._witness_reference(source, target, started)
                 if witnessed is None or not np.array_equal(witnessed, board):
                     return
                 reference = ReferenceFrame(self._sampler_for(source.gray), source.gray, board)
@@ -1489,18 +1505,24 @@ class InProcessAdapter:
     def is_alive(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
+    def _clear_conflict_state(self) -> None:
+        self._active_conflict_id = None
+        self._active_conflict_candidates = ()
+
+    def _clear_conf_maps(self) -> None:
+        self._prev_conf_map = {}
+        self._prev_color_conf_map = {}
+
     def _reset_local_accumulators(self, *, reset_motion=True) -> None:
         self._averager.reset()
         if reset_motion:
             self._motion_filter.reset()
         self._prev_observed_board = None
         self._last_stable_board = None
-        self._prev_conf_map = {}
-        self._prev_color_conf_map = {}
+        self._clear_conf_maps()
         self._conf_peak.observe(None, {})
         self._ambig_last_emit.clear()
-        self._active_conflict_id = None
-        self._active_conflict_candidates = ()
+        self._clear_conflict_state()
         self._promoter.reset()
         for extractor in (self._state_extractor, self._state_extractor_locked):
             extractor._color_flip_streak.clear()
@@ -1576,8 +1598,6 @@ class InProcessAdapter:
                 if identity == self._last_camera_identity:
                     if self._local_window is not None:
                         self._local_window.reset_lighting()
-                    self._frame_usable = False
-                    self._publish_status(None)
                     time.sleep(0.01)
                     continue
                 self._last_camera_identity = identity
@@ -2102,6 +2122,7 @@ class InProcessAdapter:
                                         row,
                                         col,
                                         lit_points=self._lit_points,
+                                        reference_board=self._reference.board,
                                         zncc_threshold=REFERENCE_ZNCC,
                                     )
                                     if (
@@ -2167,22 +2188,18 @@ class InProcessAdapter:
                                         )
                                 else:
                                     witness_ok = True
+                                    raw_witness_detections = None
                                     should_witness = (
                                         raw_warped is not None
                                         and isinstance(self._averager, FrameAverager)
                                         and self._averager.n > 1
                                         and len(self._averager._frames) > 1
-                                        and (
-                                            offset > 0.22
-                                            or self._recently_occluded
-                                            or bool(self._ref_disputed[row, col])
-                                            or conf < 0.85
-                                            or local_window is None
-                                        )
                                     )
                                     if should_witness:
-                                        witness_ok, witness_conf = self._witness_cell_unaveraged(
-                                            raw_warped, row, col, color, min_conf=self._add_threshold
+                                        witness_ok, witness_conf, raw_witness_detections = (
+                                            self._witness_cell_unaveraged_detections(
+                                                raw_warped, row, col, color, min_conf=self._add_threshold
+                                            )
                                         )
                                         if not witness_ok:
                                             logger.info(
@@ -2221,7 +2238,11 @@ class InProcessAdapter:
                                         )
                                         if local_window is not None:
                                             self._stage_reference_candidate(
-                                                confirmed, denied_stable, denied_observation, ref_gray
+                                                confirmed,
+                                                denied_stable,
+                                                denied_observation,
+                                                ref_gray,
+                                                raw_detections=raw_witness_detections,
                                             )
                                             if local_window.candidate is None:
                                                 local_window.candidate = confirmed
@@ -2238,7 +2259,11 @@ class InProcessAdapter:
                                                 )
                                             else:
                                                 self._stage_reference_candidate(
-                                                    confirmed, denied_stable, denied_observation, ref_gray
+                                                    confirmed,
+                                                    denied_stable,
+                                                    denied_observation,
+                                                    ref_gray,
+                                                    raw_detections=raw_witness_detections,
                                                 )
                                                 self._emit_event(confirmed)
                                                 self._move_detector.force_sync(observed_board)
@@ -2531,6 +2556,9 @@ class InProcessAdapter:
                 self._clear_reference_source()
                 self._binding_epoch = int(cmd.data.get("binding_epoch", 0))
                 self._expected_revision = 0
+                self._expected_node_id = None
+                self._expected_color = None
+                self._clear_conflict_state()
                 self._sync.invalidate_confirmed_move()
                 self._game_over = False
                 self._bound = True
@@ -2551,8 +2579,7 @@ class InProcessAdapter:
                 self._expected_revision = 0
                 self._expected_node_id = None
                 self._expected_color = None
-                self._active_conflict_id = None
-                self._active_conflict_candidates = ()
+                self._clear_conflict_state()
                 self._local_confirmation_mode = False
                 self._local_confirmation_session_id = None
                 self._local_confirmation_game_id = None
@@ -2564,8 +2591,7 @@ class InProcessAdapter:
                 self._motion_filter.reset()
                 self._prev_observed_board = None  # drop voting state across sessions
                 self._last_stable_board = None
-                self._prev_conf_map = {}
-                self._prev_color_conf_map = {}
+                self._clear_conf_maps()
                 self._ambig_last_emit = {}
                 self._averager.reset()
                 self._promoter.reset()
@@ -2768,6 +2794,7 @@ class InProcessAdapter:
                     )
                 prev_revision = getattr(self, "_expected_revision", 0)
                 prev_node_id = getattr(self, "_expected_node_id", None)
+                prev_expected_color = getattr(self, "_expected_color", None)
                 new_node_id = cmd.data.get("expected_node_id")
                 expected_player = cmd.data.get("expected_player")
                 self._reference_rebind_attempt = False
@@ -2804,11 +2831,11 @@ class InProcessAdapter:
                 )
                 node_changed = new_node_id is not None and new_node_id != prev_node_id
                 rev_changed = bool(revision and revision != prev_revision)
-                if node_changed or rev_changed:
+                color_changed = prev_expected_color != self._expected_color
+                if node_changed or rev_changed or color_changed:
                     self._move_detector.clear_candidates()
                     self._conf_peak.observe(None, {})
-                    self._active_conflict_id = None
-                    self._active_conflict_candidates = ()
+                    self._clear_conflict_state()
                 if not (unchanged and baseline_ok):
                     self._move_detector.force_sync(board)
                     self._expected_np = board
@@ -2821,18 +2848,15 @@ class InProcessAdapter:
             elif cmd.action == CommandType.RESAMPLE_CONFLICT:
                 self._averager.reset()
                 self._prev_observed_board = None
-                self._prev_conf_map = {}
-                self._prev_color_conf_map = {}
+                self._clear_conf_maps()
                 self._move_detector.clear_candidates()
                 self._conf_peak.observe(None, {})
-                self._active_conflict_id = None
-                self._active_conflict_candidates = ()
+                self._clear_conflict_state()
             elif cmd.action == CommandType.ENTER_SETUP_MODE:
                 target = np.array(cmd.data["target_board"], dtype=int)
                 self._expected_node_id = None
                 self._expected_color = None
-                self._active_conflict_id = None
-                self._active_conflict_candidates = ()
+                self._clear_conflict_state()
                 self._sync.enter_setup_mode(target, setup_id=cmd.data.get("setup_id"))
                 self._invalidate_reference("setup mode")
                 if self._monitor and not self._game_active:
@@ -2867,7 +2891,9 @@ class InProcessAdapter:
                 # visible so the LED planner keeps its "remove" lamp burning (removal guidance
                 # survives recovery); the durable `masked` skip in detect_new_move — not a
                 # transient baseline — is what stops it re-injecting as a move (review wzceinjdc).
-                self._prev_conf_map = {}
+                self._clear_conf_maps()
+                self._conf_peak.observe(None, {})
+                self._clear_conflict_state()
                 self._ambig_last_emit = {}
                 self._averager.reset()
                 self._promoter.reset()  # declined ambiguous prompt resets sync — don't re-fire
@@ -2890,8 +2916,7 @@ class InProcessAdapter:
                     self._expected_np = None
                     self._expected_node_id = None
                     self._expected_color = None
-                    self._active_conflict_id = None
-                    self._active_conflict_candidates = ()
+                    self._clear_conflict_state()
                     self._invalidate_reference("monitor stopped")
             elif cmd.action == CommandType.SET_PAUSED:
                 self._paused = cmd.data.get("paused", False)
@@ -2908,7 +2933,9 @@ class InProcessAdapter:
                     else:
                         self._move_detector.reset_suspicion()
                     self._prev_observed_board = None
-                    self._prev_conf_map = {}
+                    self._clear_conf_maps()
+                    self._conf_peak.observe(None, {})
+                    self._clear_conflict_state()
                     self._ambig_last_emit = {}
                     self._averager.reset()
                     self._promoter.reset()

@@ -168,6 +168,7 @@ def count_neighborhood_zncc_anomalies(
     col: int,
     *,
     lit_points: set[tuple[int, int]] | None = None,
+    reference_board: np.ndarray | None = None,
     zncc_threshold: float = 0.90,
     radius: int = 2,
 ) -> int:
@@ -182,6 +183,8 @@ def count_neighborhood_zncc_anomalies(
             if (nr, nc) == (row, col) or (nr, nc) in lit:
                 continue
             if int(expected_board[nr, nc]) != 0 or int(observed_board[nr, nc]) != 0:
+                continue
+            if reference_board is not None and int(reference_board[nr, nc]) != 0:
                 continue
             val = float(sim[nr, nc])
             if math.isnan(val) or val < zncc_threshold:

@@ -373,8 +373,7 @@ class VisionService:
                 expected_node_id,
                 hashlib.sha256(board.tobytes()).hexdigest(),
             )
-        if expected_player is not None:
-            self._published_expected_player = expected_player
+        self._published_expected_player = expected_player
         recovery = self._expected_recovery
         recovery_data = {}
         if recovery is not None and recovery.source == source:

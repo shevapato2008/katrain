@@ -81,6 +81,11 @@ SUSPECT_CONFIDENCE_BONUS = 0.25  # extra the ambiguous gate demands from a suspe
 # entering its game.
 DISRUPTION_THRESHOLD = 4
 
+# Maximum consecutive frames an unvoted raw candidate of the expected color can
+# veto confirmation of a single voted candidate before expiring if it never enters
+# the voted board.
+UNVOTED_VETO_MAX_FRAMES = 2
+
 
 class MoveDetector:
     """Detects new moves by comparing board states across frames.
@@ -117,15 +122,43 @@ class MoveDetector:
         self._candidates: dict[tuple[int, int, int], dict[str, int]] = {}
         self._suspicion: dict[tuple[int, int], int] = {}
         self._frame_index = 0
+        self._conflict_candidates: tuple[tuple[int, int, int], ...] = ()
+        self._in_conflict: bool = False
+        self._conflict_frames: int = 0
+        self._unvoted_veto_streak: int = 0
 
-    def _leader(self) -> tuple[int, int, int] | None:
+    def _leader(self, expected_color: int | None = None) -> tuple[int, int, int] | None:
         """Candidate closest to confirming: longest streak, oldest first-seen breaks ties."""
-        if not self._candidates:
+        candidates = (
+            self._candidates if expected_color is None else [k for k in self._candidates if k[2] == expected_color]
+        )
+        if not candidates:
             return None
         return min(
-            self._candidates,
+            candidates,
             key=lambda k: (-self._candidates[k]["count"], self._candidates[k]["first_seen"]),
         )
+
+    @property
+    def conflict_candidates(self) -> tuple[tuple[int, int, int], ...]:
+        """Sorted competing same-color candidates once conflict persists for consistency_frames."""
+        return self._conflict_candidates
+
+    @property
+    def in_conflict(self) -> bool:
+        """True while same-color competition or an active unvoted veto is blocking confirmation."""
+        return self._in_conflict
+
+    def _reset_conflict_state(self) -> None:
+        self._in_conflict = False
+        self._conflict_frames = 0
+        self._conflict_candidates = ()
+        self._unvoted_veto_streak = 0
+
+    def clear_candidates(self) -> None:
+        """Clear candidate streaks and conflict state without clearing cell suspicion."""
+        self._candidates.clear()
+        self._reset_conflict_state()
 
     @property
     def pending_move(self) -> tuple[int, int, int] | None:
@@ -250,8 +283,71 @@ class MoveDetector:
         """
         self._suspicion.clear()
 
+    def _resolve_turn_conflict(
+        self,
+        expected_color: int,
+        active_current: set[tuple[int, int, int]],
+        ignore_cells: set | None,
+        unvoted_veto_cells: set[tuple[int, int, int]] | None,
+    ) -> bool:
+        """Enforce same-color turn competition and unvoted raw veto.
+
+        Returns True when confirmation must pause on this frame.
+        """
+        same_color_active = {k for k in self._candidates if k[2] == expected_color}
+        if len(same_color_active) >= 2:
+            self._in_conflict = True
+            self._conflict_frames += 1
+            self._unvoted_veto_streak = 0
+            if self._conflict_frames >= self.consistency_frames:
+                self._conflict_candidates = tuple(sorted(same_color_active))
+            return True
+
+        if len(same_color_active) == 1:
+            has_unvoted_veto = bool(
+                unvoted_veto_cells
+                and any(
+                    clr == expected_color
+                    and (r, c, clr) not in same_color_active
+                    and (not ignore_cells or (r, c) not in ignore_cells)
+                    for (r, c, clr) in unvoted_veto_cells
+                )
+            )
+            if has_unvoted_veto:
+                self._unvoted_veto_streak += 1
+                if self._unvoted_veto_streak <= UNVOTED_VETO_MAX_FRAMES:
+                    self._in_conflict = True
+                    return True
+                if self._conflict_frames == 0:
+                    self._in_conflict = False
+                    self._conflict_candidates = ()
+                    return False
+
+            if self._in_conflict:
+                surviving = next(iter(same_color_active))
+                if surviving in active_current:
+                    self._candidates[surviving] = {"count": 1, "misses": 0, "first_seen": self._frame_index}
+                else:
+                    self._candidates[surviving]["count"] = 0
+                    self._candidates[surviving]["first_seen"] = self._frame_index
+                self._reset_conflict_state()
+                return True
+
+            self._unvoted_veto_streak = 0
+            return False
+
+        self._reset_conflict_state()
+        return False
+
     def detect_new_move(
-        self, board: np.ndarray, ignore_cells: set | None = None, *, required_frames: int | None = None
+        self,
+        board: np.ndarray,
+        ignore_cells: set | None = None,
+        *,
+        required_frames: int | None = None,
+        expected_color: int | None = None,
+        unvoted_veto_cells: set[tuple[int, int, int]] | None = None,
+        spill_cells: set[tuple[int, int]] | None = None,
     ) -> tuple[int, int, int] | None:
         """
         Compare current board with previous accepted state.
@@ -272,6 +368,16 @@ class MoveDetector:
         the captured point. The mask is re-derived every frame, so it protects durably even
         after the streaming SET_EXPECTED_BOARD force-syncs ``prev_board`` back to the bare
         digital board (which would otherwise resurrect the leftover as an EMPTY→stone diff).
+
+        ``expected_color``: when provided, restricts confirmation and same-color competition
+        tracking to stones matching ``expected_color``. Multiple competing candidates of
+        ``expected_color`` block confirmation until convergence, then force a fresh recount.
+
+        ``unvoted_veto_cells``: raw unvoted ``(row, col, color)`` cells that can briefly veto
+        a single candidate's premature confirmation for up to ``UNVOTED_VETO_MAX_FRAMES``.
+
+        ``spill_cells``: ``(row, col)`` cells that must not use the ``required_frames`` fast
+        shortcut and always require full ``consistency_frames``.
 
         Returns:
             (row, col, color) if a single new stone is confirmed, None otherwise.
@@ -297,7 +403,7 @@ class MoveDetector:
         if len(diff_positions) >= self.disruption_threshold:
             # Scene disruption: abandon everything, and charge nobody — this is not
             # any one cell's fault.
-            self._candidates.clear()
+            self.clear_candidates()
             return None
 
         # `required_frames` is evidence about ONE stone: the caller measured the
@@ -329,15 +435,16 @@ class MoveDetector:
         # fast-path allowance that was measured on a different stone entirely. See
         # test_fast_path_not_lent_to_a_miss_graced_leaders_neighbor, which reproduces
         # this with the plain constants (no suspicion involved).
-        fast_cell = self._leader()
+        fast_cell = self._leader(expected_color)
 
         current = {(r, c, clr) for r, c, clr in diff_positions}
+        active_current = current if expected_color is None else {k for k in current if k[2] == expected_color}
 
         # Age out candidates that are not visible this frame. A marginal stone blinks,
         # so a short absence only freezes the streak (miss_grace); a longer one
         # abandons the candidate and charges that cell a point of suspicion.
         for key in list(self._candidates):
-            if key in current:
+            if key in active_current:
                 continue
             cand = self._candidates[key]
             cand["misses"] += 1
@@ -345,7 +452,7 @@ class MoveDetector:
                 self._penalize((key[0], key[1]), SUSPICION_ABANDON)
                 del self._candidates[key]
 
-        for key in current:
+        for key in active_current:
             cand = self._candidates.get(key)
             if cand is None:
                 self._candidates[key] = {"count": 1, "misses": 0, "first_seen": self._frame_index}
@@ -353,12 +460,17 @@ class MoveDetector:
                 cand["count"] += 1
                 cand["misses"] = 0
 
-        if not current:
+        if expected_color is None:
+            self._reset_conflict_state()
+        elif self._resolve_turn_conflict(expected_color, active_current, ignore_cells, unvoted_veto_cells):
+            return None
+
+        if not active_current:
             return None
 
         fast_needed = self.consistency_frames if required_frames is None else max(1, int(required_frames))
         ready = []
-        for key in current:
+        for key in active_current:
             # Fix round 1 (Task 3) removed the suspect frame-count multiplier: it gated
             # detect_new_move's return, which sits upstream of BOTH auto-play and the
             # ambiguous card, so a suspect cell that could not assemble enough sightings
@@ -367,7 +479,8 @@ class MoveDetector:
             # one; only the workers' post-confirmation ambiguous-routing gate (raised by
             # SUSPECT_CONFIDENCE_BONUS) decides auto-play vs. card. Do not reintroduce an
             # `is_suspect` check here.
-            needed = fast_needed if key == fast_cell else self.consistency_frames
+            is_spilled = spill_cells is not None and (key[0], key[1]) in spill_cells
+            needed = fast_needed if (key == fast_cell and not is_spilled) else self.consistency_frames
             if self._candidates[key]["count"] >= needed:
                 ready.append(key)
         if not ready:
@@ -398,7 +511,7 @@ class MoveDetector:
         # account would silently lose a real move, which is F2 and strictly worse than
         # the ambiguity this rule guards against.
         lead = self._candidates[move]
-        for key in current:
+        for key in active_current:
             if key == move:
                 continue
             cand = self._candidates[key]
@@ -408,6 +521,7 @@ class MoveDetector:
         # Baseline deliberately NOT advanced (see class docstring): the caller
         # force_syncs once the move is actually accepted downstream.
         del self._candidates[move]
+        self._reset_conflict_state()
         return move
 
     def force_sync(self, board: np.ndarray) -> None:
@@ -418,7 +532,7 @@ class MoveDetector:
         reset_suspicion() for that.
         """
         self.prev_board = board.copy()
-        self._candidates.clear()
+        self.clear_candidates()
 
 
 class PendingConfidencePeak:
@@ -438,39 +552,63 @@ class PendingConfidencePeak:
     """
 
     def __init__(self) -> None:
-        self._cell: tuple[int, int] | None = None
+        self._key: tuple[int, int] | tuple[int, int, int] | None = None
         self._peak: float = 0.0
 
-    def observe(self, pending: tuple | None, conf_map: dict) -> None:
-        """Feed one frame: the current pending move (before detect_new_move) + cell confidences."""
+    @staticmethod
+    def _normalize_key(pending: tuple | None) -> tuple[int, int] | tuple[int, int, int] | None:
         if pending is None:
-            self._cell = None
+            return None
+        if len(pending) >= 3:
+            return (int(pending[0]), int(pending[1]), int(pending[2]))
+        return (int(pending[0]), int(pending[1]))
+
+    def observe(self, pending: tuple[int, int, int] | tuple[int, int] | None, conf_map: dict) -> None:
+        """Feed one frame: the current pending move (before detect_new_move) + cell confidences."""
+        key = self._normalize_key(pending)
+        if key is None:
+            self._key = None
             self._peak = 0.0
             return
-        cell = (pending[0], pending[1])
-        if cell != self._cell:
-            self._cell = cell
+        if key != self._key:
+            self._key = key
             self._peak = 0.0
-        conf = conf_map.get(cell, 0.0)
+        if len(key) == 3:
+            conf = conf_map.get(key)
+            if conf is None:
+                conf = conf_map.get((key[0], key[1]), 0.0)
+        else:
+            conf = conf_map.get(key, 0.0)
         if conf > self._peak:
             self._peak = conf
 
-    def gate_confidence(self, row: int, col: int, instant_conf: float) -> float:
+    def gate_confidence(self, row: int, col: int, instant_conf: float, color: int | None = None) -> float:
         """Confidence to compare against the ambiguous gate: max(instant, window peak)."""
-        if self._cell == (row, col):
+        if self._key is None:
+            return instant_conf
+        if color is not None and len(self._key) == 3:
+            matches = self._key == (row, col, color)
+        else:
+            matches = (self._key[0], self._key[1]) == (row, col)
+        if matches:
             return max(instant_conf, self._peak)
         return instant_conf
 
-    def peak_for(self, pending: tuple | None) -> float | None:
+    def peak_for(self, pending: tuple[int, int, int] | tuple[int, int] | None) -> float | None:
         """Window peak for ``pending``, or None when this window is about someone else.
 
         None means "no reading", which callers must treat as "not confident" rather than
         as a zero — the confidence-adaptive confirmation gate relies on that distinction
         to keep an unmeasured stone on the slow path.
         """
-        if pending is None or self._cell != (pending[0], pending[1]):
+        key = self._normalize_key(pending)
+        if key is None or self._key is None:
             return None
-        return self._peak
+        if len(key) == 3 and len(self._key) == 3:
+            matches = key == self._key
+        else:
+            matches = (key[0], key[1]) == (self._key[0], self._key[1])
+        return self._peak if matches else None
 
 
 class AmbiguousPromoter:

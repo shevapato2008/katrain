@@ -1033,3 +1033,122 @@ class TestCellReputation:
 
         assert d.suspicion_of(18, 13) == SUSPICION_THRESHOLD
         assert d.is_suspect(18, 13)
+
+
+def test_e11_o17_staggered_same_color_competition_blocks_fast_confirm_then_recounts_o17():
+    det = MoveDetector(consistency_frames=5, miss_grace=2)
+    board = np.zeros((19, 19), dtype=int)
+    det.detect_new_move(board, expected_color=1)
+    # Frame 1: E11 (8,4) arrives alone
+    board[8, 4] = 1
+    assert det.detect_new_move(board, expected_color=1, required_frames=3) is None
+    # Frame 2: O17 (2,13) also arrives -> same-color competition must block E11
+    board[2, 13] = 1
+    assert det.detect_new_move(board, expected_color=1, required_frames=3) is None
+    # Frame 3: both still present -> still blocked (not E11!)
+    assert det.detect_new_move(board, expected_color=1, required_frames=3) is None
+    # E11 disappears; O17 must recount cleanly from frame 1 (miss_grace expires E11 after >2 misses or O17 waits)
+    board[8, 4] = 0
+    # While E11 is still inside miss_grace, competition still holds; once E11 ages out, O17 resets to count=1 and needs fresh frames
+    results = []
+    for _ in range(7):
+        results.append(det.detect_new_move(board, expected_color=1, required_frames=3))
+    assert results[:3] == [None, None, None]
+    assert (2, 13, 1) in results
+
+
+def test_e5_f3_one_frame_lead_blocks_e5_and_confirms_f3_after_fresh_recount():
+    det = MoveDetector(consistency_frames=5, miss_grace=1)
+    board = np.zeros((19, 19), dtype=int)
+    det.detect_new_move(board, expected_color=2)
+    b = board.copy()
+    b[14, 4] = 2  # E5
+    assert det.detect_new_move(b, expected_color=2) is None
+    b[16, 5] = 2  # F3 arrives 1 frame later
+    for _ in range(5):
+        assert det.detect_new_move(b, expected_color=2) is None
+    assert (16, 5, 2) in det.conflict_candidates and (14, 4, 2) in det.conflict_candidates
+    # E5 disappears, F3 converges and must recount fresh frames (not confirm on frame 1 after convergence)
+    b[14, 4] = 0
+    assert det.detect_new_move(b, expected_color=2) is None  # E5 miss 1
+    assert det.detect_new_move(b, expected_color=2) is None  # E5 miss 2 -> dropped, F3 resets to count=1
+    for _ in range(3):
+        assert det.detect_new_move(b, expected_color=2) is None
+    assert det.detect_new_move(b, expected_color=2) == (16, 5, 2)
+
+
+def test_unvoted_credible_same_color_evidence_vetoes_premature_confirm_briefly():
+    from katrain.vision.move_detector import UNVOTED_VETO_MAX_FRAMES
+
+    assert UNVOTED_VETO_MAX_FRAMES == 2
+    det = MoveDetector(consistency_frames=3, miss_grace=2)
+    board = np.zeros((19, 19), dtype=int)
+    det.detect_new_move(board, expected_color=1)
+    board[8, 4] = 1
+    assert det.detect_new_move(board, expected_color=1) is None
+    assert det.detect_new_move(board, expected_color=1) is None
+    # On frame 3, O17 (2,13,1) appears in unvoted raw evidence -> blocks premature confirm for up to UNVOTED_VETO_MAX_FRAMES
+    assert det.detect_new_move(board, expected_color=1, unvoted_veto_cells={(2, 13, 1)}) is None
+    assert det.in_conflict is True
+    assert det.conflict_candidates == ()
+    assert det.detect_new_move(board, expected_color=1, unvoted_veto_cells={(2, 13, 1)}) is None
+    # Brief unvoted veto expires after 2 frames if O17 never enters voted board
+    assert det.detect_new_move(board, expected_color=1, unvoted_veto_cells={(2, 13, 1)}) == (8, 4, 1)
+    assert det.in_conflict is False
+
+
+def test_persistent_two_same_color_candidates_exposes_conflict_candidates():
+    det = MoveDetector(consistency_frames=3, miss_grace=2)
+    board = np.zeros((19, 19), dtype=int)
+    det.detect_new_move(board, expected_color=1)
+    board[8, 4] = 1
+    board[2, 13] = 1
+    for _ in range(3):
+        assert det.detect_new_move(board, expected_color=1) is None
+    assert det.in_conflict is True
+    assert set(det.conflict_candidates) == {(2, 13, 1), (8, 4, 1)}
+
+
+def test_rapid_local_black_and_white_only_confirms_expected_color_first():
+    det = MoveDetector(consistency_frames=3, miss_grace=2)
+    board = np.zeros((19, 19), dtype=int)
+    det.detect_new_move(board, expected_color=1)
+    board[3, 3] = 1  # Black
+    board[4, 4] = 2  # White placed rapidly
+    assert det.detect_new_move(board, expected_color=1) is None
+    assert det.detect_new_move(board, expected_color=1) is None
+    assert det.detect_new_move(board, expected_color=1) == (3, 3, 1)
+
+
+def test_pending_confidence_peak_does_not_leak_across_colors_on_same_cell():
+    peak = PendingConfidencePeak()
+    peak.observe((5, 5, 1), {(5, 5, 1): 0.35, (5, 5, 2): 0.90})
+    assert peak.peak_for((5, 5, 1)) == pytest.approx(0.35)
+    assert peak.peak_for((5, 5, 2)) is None
+    assert peak.gate_confidence(5, 5, 0.30, color=1) == pytest.approx(0.35)
+    assert peak.gate_confidence(5, 5, 0.30, color=2) == pytest.approx(0.30)
+
+
+def test_clear_candidates_resets_streaks_without_clearing_suspicion():
+    det = MoveDetector(consistency_frames=3, miss_grace=0)
+    board = np.zeros((19, 19), dtype=int)
+    det.detect_new_move(board)
+    det.charge_carded_confirmation(1, 1)
+    det.charge_carded_confirmation(1, 1)
+    det.charge_carded_confirmation(1, 1)
+    b = board.copy()
+    b[2, 2] = 1
+    det.detect_new_move(b)
+    det.clear_candidates()
+    assert det.pending_move is None
+    assert det.is_suspect(1, 1) is True
+
+
+def test_spill_cell_does_not_use_fast_confirm_shortcut():
+    det = MoveDetector(consistency_frames=5, miss_grace=2)
+    board = np.zeros((19, 19), dtype=int)
+    det.detect_new_move(board, expected_color=1)
+    board[8, 4] = 1
+    for _ in range(4):
+        assert det.detect_new_move(board, expected_color=1, required_frames=3, spill_cells={(8, 4)}) is None
+    assert det.detect_new_move(board, expected_color=1, required_frames=3, spill_cells={(8, 4)}) == (8, 4, 1)

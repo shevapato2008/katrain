@@ -90,6 +90,7 @@ class VisionService:
         self._binding_epoch = 0
         self._expected_revision = 0
         self._published_expected = None
+        self._published_expected_player: str | None = None
         self._expected_recovery: ExpectedRecovery | None = None
         self._metadata_lock = RLock()
         self._event_callbacks: list[Callable] = []
@@ -331,7 +332,14 @@ class VisionService:
             )
 
     def publish_expected_from_stones(
-        self, source: VisionBindingSource, stones, board_size=19, *, expected_node_id=None, force_rearm=False
+        self,
+        source: VisionBindingSource,
+        stones,
+        board_size=19,
+        *,
+        expected_node_id=None,
+        expected_player: str | None = None,
+        force_rearm=False,
     ) -> bool:
         # Callers hold the game's commit lock from snapshot read until queue insertion.
         # This lock only protects service metadata: never acquire a game lock inside it.
@@ -340,13 +348,18 @@ class VisionService:
         with self._metadata_lock:
             if not self._source_is_current_locked(source, identity):
                 return False
-            return self._publish_expected_locked(source, board, expected_node_id, force_rearm=force_rearm)
+            return self._publish_expected_locked(
+                source, board, expected_node_id, expected_player=expected_player, force_rearm=force_rearm
+            )
 
-    def _publish_expected_locked(self, source, board, expected_node_id, *, force_rearm=False) -> bool:
+    def _publish_expected_locked(
+        self, source, board, expected_node_id, *, expected_player: str | None = None, force_rearm=False
+    ) -> bool:
         board = np.asarray(board, dtype=np.int8, order="C")
         key = (expected_node_id, board.shape, board.tobytes())
         changed = key != self._published_expected
-        if not changed and not force_rearm:
+        player_changed = expected_player is not None and expected_player != self._published_expected_player
+        if not changed and not player_changed and not force_rearm:
             return False
         if changed:
             self._expected_revision += 1
@@ -360,6 +373,8 @@ class VisionService:
                 expected_node_id,
                 hashlib.sha256(board.tobytes()).hexdigest(),
             )
+        if expected_player is not None:
+            self._published_expected_player = expected_player
         recovery = self._expected_recovery
         recovery_data = {}
         if recovery is not None and recovery.source == source:
@@ -367,6 +382,8 @@ class VisionService:
             self._wake_expected_recovery(recovery)
         if force_rearm:
             recovery_data["force_rearm"] = True
+        if expected_player is not None:
+            recovery_data["expected_player"] = expected_player
         if self._worker:
             self._worker.send_command(
                 WorkerCommand(
@@ -470,7 +487,9 @@ class VisionService:
             if self._worker:
                 self._worker.send_command(WorkerCommand(CommandType.RELEASE_CONFIRMED_MOVE, {"token": move.token}))
 
-    def set_expected_board(self, board: np.ndarray, *, expected_node_id: int | None = None) -> None:
+    def set_expected_board(
+        self, board: np.ndarray, *, expected_node_id: int | None = None, expected_player: str | None = None
+    ) -> None:
         """Update expected board for sync comparison."""
         if self._bound_session is not None:
             return
@@ -478,14 +497,21 @@ class VisionService:
             data = {"board": board.tolist()}
             if expected_node_id is not None:
                 data["expected_node_id"] = expected_node_id
+            if expected_player is not None:
+                data["expected_player"] = expected_player
             self._worker.send_command(WorkerCommand(action=CommandType.SET_EXPECTED_BOARD, data=data))
 
     def set_expected_from_stones(
-        self, stones: list[list], board_size: int = 19, *, expected_node_id: int | None = None
+        self,
+        stones: list[list],
+        board_size: int = 19,
+        *,
+        expected_node_id: int | None = None,
+        expected_player: str | None = None,
     ) -> None:
         """Convert GameState.stones to board matrix and set as expected."""
         board = game_state_stones_to_board(stones, board_size)
-        self.set_expected_board(board, expected_node_id=expected_node_id)
+        self.set_expected_board(board, expected_node_id=expected_node_id, expected_player=expected_player)
 
     def enter_setup_mode(self, target_board: np.ndarray, setup_id: str | None = None) -> None:
         """Enter tsumego setup mode with target position."""
@@ -555,6 +581,7 @@ class VisionService:
             self._binding_epoch += 1
             self._expected_revision = 0
             self._published_expected = None
+            self._published_expected_player = None
             self._reference_target = self._previous_reference_target = None
             self._game_over = False
             game = getattr(getattr(session, "katrain", None), "game", None)
@@ -594,6 +621,7 @@ class VisionService:
             self._binding_epoch += 1
             self._expected_revision = 0
             self._published_expected = None
+            self._published_expected_player = None
             self._source_nonce = uuid.uuid4().hex
             self._reference_target = self._previous_reference_target = None
             self._bound_worker = self._bound_mode = None
@@ -977,6 +1005,11 @@ class VisionService:
         self.refresh_status()
         return self._latest_status.detected_board
 
+    def resample_conflict(self) -> None:
+        """Clear active move-conflict state and resample from fresh frames."""
+        if self._worker:
+            self._worker.send_command(WorkerCommand(action=CommandType.RESAMPLE_CONFLICT))
+
     def get_board_observation(self) -> tuple[list[list[int]] | None, int]:
         """The latest board reading together with the observation it came from.
 
@@ -989,6 +1022,36 @@ class VisionService:
             return None, 0
         self.refresh_status()
         return self._latest_status.detected_board, int(self._latest_status.observation_seq)
+
+    def get_board_observation_details(self) -> dict[str, Any]:
+        """Return latest board observation along with frame identity and sync metadata."""
+        if self.usb_business_blocked:
+            return {
+                "board": None,
+                "observation_seq": 0,
+                "camera_stream_generation": 0,
+                "camera_frame_seq": 0,
+                "camera_frame_ts": 0.0,
+                "frame_usable": False,
+                "binding_epoch": self._binding_epoch,
+                "expected_revision": self._expected_revision,
+                "expected_node_id": None,
+                "sync_state": "unbound",
+            }
+        self.refresh_status()
+        status = self._latest_status
+        return {
+            "board": status.detected_board,
+            "observation_seq": int(status.observation_seq),
+            "camera_stream_generation": int(getattr(status, "camera_stream_generation", 0)),
+            "camera_frame_seq": int(getattr(status, "camera_frame_seq", 0)),
+            "camera_frame_ts": float(getattr(status, "camera_frame_ts", 0.0)),
+            "frame_usable": bool(getattr(status, "frame_usable", False)),
+            "binding_epoch": self._binding_epoch,
+            "expected_revision": self._expected_revision,
+            "expected_node_id": getattr(status, "expected_node_id", None),
+            "sync_state": status.sync_state,
+        }
 
     def get_preview_jpeg(self) -> bytes | None:
         """Get latest JPEG preview frame from worker."""

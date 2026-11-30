@@ -12,7 +12,10 @@ the game poller; monitor moves -> dict event fanned out over /ws/vision (Task 5 
 
 from __future__ import annotations
 
-from typing import Sequence
+import math
+from typing import Any, Sequence
+
+import numpy as np
 
 from katrain.vision.ipc import ConfirmedMove
 
@@ -107,7 +110,7 @@ def should_detect_moves(bound: bool, monitor: bool, paused: bool, move_armed: bo
     if paused:
         return False
     if bound:
-        return True
+        return sync_state not in ("board_lost", "degraded", "calibrating", "setup_in_progress")
     # move_armed already means "轮到用户落子", so the MoveDetector (which only reacts to a stone
     # ADDED vs its setup baseline) is the authority. A placed stone flips sync synced ->
     # mismatch_warning, and a noisy reading (a real-board stone flickering as "missing") drops it
@@ -116,6 +119,142 @@ def should_detect_moves(bound: bool, monitor: bool, paused: bool, move_armed: bo
     # detecting across those readable states; only board_lost/degraded/setup (unusable, or not the
     # user's turn) stay blocked.
     return monitor and move_armed and sync_state in ("synced", "mismatch_warning", "capture_pending")
+
+
+def _has_usable_camera_method(camera: Any, name: str) -> bool:
+    fn = getattr(camera, name, None)
+    if not callable(fn):
+        return False
+    if hasattr(fn, "_mock_return_value"):
+        from unittest.mock import DEFAULT
+
+        return getattr(fn, "side_effect", None) is not None or getattr(fn, "_mock_return_value", DEFAULT) is not DEFAULT
+    return True
+
+
+def read_camera_frame(camera: Any) -> tuple[np.ndarray | None, int | None, float | None, int, Any]:
+    """Read the latest frame and its identity `(frame, seq, ts, stream_generation, metadata)`."""
+    if _has_usable_camera_method(camera, "read_frame_with_metadata"):
+        frame, metadata = camera.read_frame_with_metadata()
+        camera_seq = metadata.frame_seq if metadata is not None else None
+        camera_ts = metadata.camera_read_monotonic if metadata is not None else None
+        stream_generation = int(metadata.stream_generation) if metadata is not None else 0
+        return frame, camera_seq, camera_ts, stream_generation, metadata
+    if _has_usable_camera_method(camera, "read_frame_identified"):
+        frame, camera_seq, camera_ts = camera.read_frame_identified()
+        return frame, camera_seq, camera_ts, 0, None
+    return camera.read_frame(), None, None, 0, None
+
+
+def compute_unvoted_veto_cells(
+    raw_observed: np.ndarray | None,
+    stable_observed: np.ndarray | None,
+    prev_board: np.ndarray | None,
+) -> set[tuple[int, int, int]]:
+    """Cells present in raw pre-vote observations that have not yet cleared 2-frame voting."""
+    if raw_observed is None or stable_observed is None:
+        return set()
+    mask = (raw_observed != 0) & (stable_observed == 0)
+    if prev_board is not None:
+        mask = mask & (prev_board == 0)
+    return {(int(r), int(c), int(raw_observed[r, c])) for r, c in zip(*np.where(mask))}
+
+
+def count_neighborhood_zncc_anomalies(
+    sim: np.ndarray | None,
+    expected_board: np.ndarray | None,
+    observed_board: np.ndarray,
+    row: int,
+    col: int,
+    *,
+    lit_points: set[tuple[int, int]] | None = None,
+    zncc_threshold: float = 0.90,
+    radius: int = 2,
+) -> int:
+    """Count empty non-lit cells in the (2*radius+1)x(2*radius+1) neighborhood whose ZNCC dropped/NaN."""
+    if sim is None or expected_board is None:
+        return 0
+    gs = int(expected_board.shape[0])
+    lit = lit_points or set()
+    anomalies = 0
+    for nr in range(max(0, row - radius), min(gs, row + radius + 1)):
+        for nc in range(max(0, col - radius), min(gs, col + radius + 1)):
+            if (nr, nc) == (row, col) or (nr, nc) in lit:
+                continue
+            if int(expected_board[nr, nc]) != 0 or int(observed_board[nr, nc]) != 0:
+                continue
+            val = float(sim[nr, nc])
+            if math.isnan(val) or val < zncc_threshold:
+                anomalies += 1
+    return anomalies
+
+
+def build_move_conflict_event(
+    conflict_id: str,
+    conflict_candidates: Sequence[tuple[int, int, int]],
+    *,
+    expected_node_id: int | None,
+    binding_epoch: int,
+    expected_revision: int,
+    observation_seq: int,
+) -> dict[str, Any]:
+    """Build the standardized move_conflict event payload."""
+    return {
+        "type": "move_conflict",
+        "data": {
+            "conflict_id": conflict_id,
+            "candidates": [[int(r), int(c), int(clr)] for r, c, clr in conflict_candidates],
+            "color": int(conflict_candidates[0][2]),
+            "expected_node_id": expected_node_id,
+            "binding_epoch": int(binding_epoch),
+            "expected_revision": int(expected_revision),
+            "observation_seq": int(observation_seq),
+        },
+    }
+
+
+def should_suppress_same_frame_illegal_change(
+    event_type_value: str,
+    event_data: dict[str, Any],
+    claimed_move: tuple[int, int, int] | None,
+) -> bool:
+    """Suppress ILLEGAL_CHANGE emitted earlier in the same frame solely for a move claimed on this frame."""
+    if claimed_move is None or event_type_value != "illegal_change":
+        return False
+    return event_data.get("positions") == [claimed_move] and not event_data.get("missing")
+
+
+def record_diag_frame(
+    diag_ring: Any,
+    *,
+    observation_seq: int,
+    stream_generation: int,
+    frame_seq: int | None,
+    exposure_ok: bool,
+    motion_still: bool,
+    delta_count: int,
+    pending_move: tuple[int, int, int] | None,
+) -> None:
+    """Append one compact frame summary to a bounded diagnostic ring buffer."""
+    if diag_ring is None:
+        return
+    diag_ring.append(
+        {
+            "observation_seq": int(observation_seq),
+            "stream_generation": int(stream_generation),
+            "frame_seq": int(frame_seq) if frame_seq is not None else None,
+            "exposure_ok": bool(exposure_ok),
+            "motion_still": bool(motion_still),
+            "delta_count": int(delta_count),
+            "pending_move": tuple(int(x) for x in pending_move) if pending_move is not None else None,
+        }
+    )
+
+
+def emit_diag_log(logger: Any, event_name: str, diag_ring: Any, **details: Any) -> None:
+    """Emit structured diagnostic context from the recent frame ring buffer."""
+    recent = list(diag_ring) if diag_ring is not None else []
+    logger.info("vision_diag event=%s details=%s recent_frames=%s", event_name, details, recent)
 
 
 def move_event(bound: bool, row: int, col: int, color: int):

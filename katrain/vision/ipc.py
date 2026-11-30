@@ -40,6 +40,7 @@ class CommandType(Enum):
     HINT_LIGHTING_SHOWN = "hint_lighting_shown"
     FINISH_HINT_LIGHTING = "finish_hint_lighting"
     DENY_STONE = "deny_stone"  # 用户在弹窗上按了「不是落子」
+    RESAMPLE_CONFLICT = "resample_conflict"
     SHUTDOWN = "shutdown"
 
 
@@ -96,6 +97,13 @@ class WorkerStatus:
     local_confirmation_ready: bool = False
     local_confirmation_bootstrap_state: str = "idle"
     frame_demand: bool | None = None  # subprocess reports whether any consumer needs processing
+    camera_stream_generation: int = 0
+    camera_frame_seq: int = 0
+    camera_frame_ts: float = 0.0
+    frame_usable: bool = False
+    expected_node_id: int | None = None
+    conflict_id: str | None = None
+    conflict_candidates: list[list[int]] = field(default_factory=list)
 
 
 @dataclass
@@ -108,6 +116,10 @@ class ConfirmedMove:
     observation_seq: int = 0  # the observation this confirmation was made on
     binding_epoch: int = 0
     expected_revision: int = 0
+    expected_node_id: int | None = field(default=None, compare=False)
+    camera_stream_generation: int = field(default=0, compare=False)
+    camera_frame_seq: int = field(default=0, compare=False)
+    conflict_id: str | None = field(default=None, compare=False)
 
     @property
     def token(self) -> tuple[int, int, int]:

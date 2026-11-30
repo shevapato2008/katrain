@@ -8,7 +8,8 @@ Compares the observed board (from camera/YOLO) with the expected board
 from __future__ import annotations
 
 import time
-from collections.abc import Set as AbstractSet
+from collections import deque
+from collections.abc import Iterable, Set as AbstractSet
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -631,6 +632,55 @@ class SyncStateMachine:
             events.append(synced_event)
 
         return events
+
+
+def candidate_capture_exempt_cells(
+    expected_board: np.ndarray | None,
+    observed_board: np.ndarray | None,
+    candidate_cells: Iterable[tuple[int, ...]] | None,
+) -> set[tuple[int, int]]:
+    """Return opposite-color expected cells that lose all liberties if candidate move(s) are played."""
+    if expected_board is None or observed_board is None or not candidate_cells:
+        return set()
+    gs = int(expected_board.shape[0])
+    exempt: set[tuple[int, int]] = set()
+    for entry in candidate_cells:
+        if len(entry) < 2:
+            continue
+        r, c = int(entry[0]), int(entry[1])
+        if not (0 <= r < gs and 0 <= c < gs):
+            continue
+        clr = int(entry[2]) if len(entry) >= 3 else int(observed_board[r, c])
+        if clr not in (BLACK, WHITE) or int(expected_board[r, c]) != EMPTY:
+            continue
+        hyp = expected_board.copy()
+        hyp[r, c] = clr
+        opp = WHITE if clr == BLACK else BLACK
+        visited: set[tuple[int, int]] = set()
+        for nr, nc in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)):
+            if not (0 <= nr < gs and 0 <= nc < gs) or (nr, nc) in visited or int(hyp[nr, nc]) != opp:
+                continue
+            group: list[tuple[int, int]] = []
+            has_liberty = False
+            q = deque([(nr, nc)])
+            visited.add((nr, nc))
+            while q:
+                gr, gc = q.popleft()
+                group.append((gr, gc))
+                for ar, ac in ((gr - 1, gc), (gr + 1, gc), (gr, gc - 1), (gr, gc + 1)):
+                    if not (0 <= ar < gs and 0 <= ac < gs):
+                        continue
+                    val = int(hyp[ar, ac])
+                    if val == EMPTY:
+                        has_liberty = True
+                    elif val == opp and (ar, ac) not in visited:
+                        visited.add((ar, ac))
+                        q.append((ar, ac))
+            if not has_liberty:
+                for gr, gc in group:
+                    if int(observed_board[gr, gc]) == EMPTY:
+                        exempt.add((gr, gc))
+    return exempt
 
 
 # ---------------------------------------------------------------------------

@@ -56,6 +56,7 @@ def publish_current_expected(vision, session_id, session, source, *, force_rearm
                 state["stones"],
                 state.get("board_size", [19, 19])[0],
                 expected_node_id=state.get("current_node_id"),
+                expected_player=state.get("player_to_move"),
                 force_rearm=force_rearm,
             )
         vision.set_expected_from_stones(state["stones"], expected_node_id=state.get("current_node_id"))
@@ -269,6 +270,7 @@ class PhysicalPlayOrchestrator:
                         state["stones"],
                         state["board_size"][0],
                         expected_node_id=state.get("current_node_id"),
+                        expected_player=state.get("player_to_move"),
                         force_rearm=force_rearm,
                     )
                 else:
@@ -432,6 +434,7 @@ class PhysicalPlayOrchestrator:
                             state["stones"],
                             state["board_size"][0],
                             expected_node_id=state.get("current_node_id"),
+                            expected_player=state.get("player_to_move"),
                             force_rearm=True,
                         )
                         self._planner.reconcile(expected)

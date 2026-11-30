@@ -1415,11 +1415,11 @@ def test_redundant_bind_keeps_photo_permissions_and_exact_retry_budget():
     _capture(worker, 2)
     original, attempt = worker._reference, worker._reference_attempt
     worker._ref_released[2, 2] = worker._ref_disputed[2, 2] = True
-    worker._reference_conflict_attempted = True
+    worker._reference_conflict_attempted = {(2, 2)}
     _target(worker, _empty_board(), 1, 10, bind=True, epoch=2)
     assert worker._reference is original and worker._reference_attempt is attempt
     assert worker._reference_position == worker._reference_target
-    assert worker._ref_released[2, 2] and worker._ref_disputed[2, 2] and worker._reference_conflict_attempted
+    assert worker._ref_released[2, 2] and worker._ref_disputed[2, 2] and (2, 2) in worker._reference_conflict_attempted
     assert attempt.spent == 1
 
 

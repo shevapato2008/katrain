@@ -46,9 +46,13 @@ class TestShouldFeedSyncFrame:
 
 
 class TestShouldDetectMoves:
-    def test_bound_detects_regardless_of_state(self):
-        # 保持既有对弈行为：bound 时不看 sync_state 也不看 move_armed
-        assert should_detect_moves(True, False, False, False, "capture_pending")
+    def test_bound_detects_in_readable_states_regardless_of_move_armed(self):
+        for state in ("synced", "mismatch_warning", "capture_pending"):
+            assert should_detect_moves(True, False, False, False, state)
+
+    def test_bound_blocks_board_lost_degraded_calibrating_and_setup(self):
+        for state in ("board_lost", "degraded", "calibrating", "setup_in_progress"):
+            assert not should_detect_moves(True, False, False, False, state)
 
     def test_monitor_requires_armed_and_synced(self):
         assert should_detect_moves(False, True, False, True, "synced")

@@ -729,7 +729,7 @@ export const API = {
   confirmLocalMove: (request: LocalConfirmRequest, token?: string): Promise<SessionResponse & { accepted: boolean }> =>
     apiPost('/api/local/confirm', request, token, { timeoutMs: 15_000 }),
   readyLocalGame: (session_id: string, expected_game_id: string, input: 'screen' | 'physical', token?: string): Promise<SessionResponse> =>
-    apiPost('/api/local/ready', { session_id, expected_game_id, input }, token),
+    apiPost('/api/local/ready', { session_id, expected_game_id, input }, token, { timeoutMs: 15_000 }),
   undo: (sessionId: string, nTimes: number | string = 1): Promise<SessionResponse> =>
     apiPost("/api/undo", { session_id: sessionId, n_times: nTimes }),
   redo: (sessionId: string, nTimes: number = 1): Promise<SessionResponse> =>
@@ -778,7 +778,7 @@ export const API = {
   }): Promise<EndGameResponse> =>
     apiPost("/api/timeout", { session_id: sessionId, ...expect }, token, { timeoutMs: 15_000 }),
   requestCount: (sessionId: string, token?: string): Promise<any> =>
-    apiPost("/api/count/request", { session_id: sessionId }, token),
+    apiPost("/api/count/request", { session_id: sessionId }, token, { timeoutMs: 15_000 }),
   lobbyTerritory: (sessionId: string, token?: string): Promise<LobbyTerritoryResult> =>
     apiPost("/api/pvp/territory", { session_id: sessionId }, token),
   respondCount: (sessionId: string, accept: boolean, token?: string): Promise<any> =>

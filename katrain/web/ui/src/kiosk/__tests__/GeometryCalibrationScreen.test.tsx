@@ -766,4 +766,34 @@ describe('shared translator seam', () => {
     fireEvent.click(fallbackBtn);
     expect(onBack).toHaveBeenCalledTimes(1);
   });
+
+  it('provides an immediate onBack escape on calib-light-scrim without waiting for cancelCalibration', () => {
+    const onBack = vi.fn();
+    status = {
+      ...status,
+      phase: 'lighting_paused',
+      pause_reason: 'frame_overexposed',
+    };
+    cancelCalibration.mockImplementation(() => new Promise(() => {}));
+    render(
+      <ThemeProvider theme={kioskTheme}>
+        <MemoryRouter>
+          <GeometryCalibrationScreen
+            backLabel="返回原局"
+            onBack={onBack}
+            title="棋盘标定"
+            sub="先把棋盘清空 · 四角和天元共 5 个定位点"
+          />
+        </MemoryRouter>
+      </ThemeProvider>,
+    );
+    const dialog = screen.getByRole('dialog');
+    // Immediately available before cancelCalibration is clicked or finishes
+    const backBtn = within(dialog).getByRole('button', { name: '返回原局' });
+    expect(backBtn).toBeEnabled();
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消标定' }));
+    expect(backBtn).toBeEnabled();
+    fireEvent.click(backBtn);
+    expect(onBack).toHaveBeenCalledTimes(1);
+  });
 });

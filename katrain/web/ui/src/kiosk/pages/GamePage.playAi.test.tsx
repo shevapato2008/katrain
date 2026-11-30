@@ -181,8 +181,8 @@ it('cancels an active ConsumptionQuoteDialog when the game ends and suppresses i
   fireEvent.click(screen.getByRole('button', { name: 'MOCK_HINT' }));
   expect(await screen.findByTestId('consumption-quote')).toBeInTheDocument();
 
-  // Exit confirm suppresses quote dialog
-  fireEvent.click(screen.getByRole('button', { name: '退出对局' }));
+  // Exit confirm suppresses quote dialog (via the dialog's own 退出对局 escape)
+  fireEvent.click(within(screen.getByTestId('consumption-quote')).getByRole('button', { name: '退出对局' }));
   expect(screen.queryByTestId('consumption-quote')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: '取消' }));
   expect(await screen.findByTestId('consumption-quote')).toBeInTheDocument();

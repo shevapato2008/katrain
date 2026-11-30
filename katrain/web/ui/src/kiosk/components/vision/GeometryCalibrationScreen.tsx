@@ -171,7 +171,6 @@ export function GeometryCalibrationScreen({
   const [relocating, setRelocating] = useState(false);
   const [relocateError, setRelocateError] = useState<'no_board' | 'failed' | null>(null);
   const [lightError, setLightError] = useState<string | null>(null);
-  const [cancelFailed, setCancelFailed] = useState(false);
   const [rechecking, setRechecking] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
 
@@ -335,19 +334,17 @@ export function GeometryCalibrationScreen({
     setActionError(null);
     try {
       await cancelCalibration();
-      setCancelFailed(false);
     } catch (error) {
       const message = error instanceof Error ? error.message : '取消标定失败';
       if (fromLightingScrim) {
         setLightError(message);
-        setCancelFailed(true);
       } else {
         setActionError(message);
       }
     }
   };
 
-  useEffect(() => { setRelocateError(null); setCancelFailed(false); }, [phase]);
+  useEffect(() => { setRelocateError(null); }, [phase]);
 
   // ── 四步的状态 ─────────────────────────────────────────────────────────────
   //
@@ -747,7 +744,7 @@ export function GeometryCalibrationScreen({
               <button type="button" className="kiosk-btn kiosk-btn--secondary is-danger" onClick={() => void handleCancelCalibration(true)}>
                 {t('vision:cancel_calibration', '取消标定')}
               </button>
-              {cancelFailed && (
+              {onBack && (
                 <button type="button" className="kiosk-btn kiosk-btn--secondary" onClick={onBack}>
                   {backLabel || t('local:return_original_game', '返回原局')}
                 </button>

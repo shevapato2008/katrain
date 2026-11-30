@@ -695,6 +695,64 @@ describe('VisionSyncOverlay recovery presentation', () => {
     await waitFor(() => expect(mocks.playMove).toHaveBeenCalledWith('session-1', { x: 3, y: 15 }));
     unmount();
   });
+
+  it('scopes mismatch checkState to reviewScopeKey so node advance or not-stone never sticks pending or leaks error', async () => {
+    let resolveAdopt!: (value: { ok: boolean }) => void;
+    mocks.visionConfirmReviewMove.mockReturnValueOnce(new Promise<{ ok: boolean }>(resolve => { resolveAdopt = resolve; }));
+
+    const firstMismatch = event(1, 'illegal_change', { positions: [[15, 15, 1]], missing: [] });
+    const { rerender } = render(<VisionSyncOverlay {...props} currentNodeId={10} syncEvents={[firstMismatch]} />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /采纳为我的落子/ }));
+    expect(screen.getByRole('button', { name: '正在核对盘面…' })).toBeDisabled();
+
+    // Node advances while adopt is still in flight -> mismatch clears and next mismatch is NOT stuck pending
+    rerender(<VisionSyncOverlay {...props} currentNodeId={11} syncEvents={[firstMismatch]} />);
+    await waitFor(() => expect(screen.queryByText('盘面与对局不一致')).toBeNull());
+
+    const secondMismatch = event(2, 'illegal_change', { positions: [[14, 14, 1]], missing: [] });
+    rerender(<VisionSyncOverlay {...props} currentNodeId={11} syncEvents={[firstMismatch, secondMismatch]} />);
+    expect(await screen.findByText('盘面与对局不一致')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '已按提示调整' })).toBeEnabled();
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // Late resolution of the stale adopt has no effect on the new mismatch
+    await act(async () => { resolveAdopt({ ok: true }); });
+    expect(screen.getByText('盘面与对局不一致')).toBeInTheDocument();
+
+    // Failing adopt sets error; clicking 不是落子 clears it so a subsequent mismatch has no leaked error
+    mocks.visionConfirmReviewMove.mockRejectedValueOnce(new Error('409 conflict'));
+    fireEvent.click(screen.getByRole('button', { name: /采纳为我的落子/ }));
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '不是落子' }));
+    await waitFor(() => expect(screen.queryByText('盘面与对局不一致')).toBeNull());
+
+    const thirdMismatch = event(3, 'illegal_change', { positions: [[13, 13, 1]], missing: [] });
+    rerender(<VisionSyncOverlay {...props} currentNodeId={11} syncEvents={[firstMismatch, secondMismatch, thirdMismatch]} />);
+    expect(await screen.findByText('盘面与对局不一致')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('button', { name: '已按提示调整' })).toBeEnabled();
+  });
+
+  it('falls back to currentNodeId when move_conflict has expected_node_id: null', async () => {
+    const conflictEvt = event(1, 'move_conflict', {
+      conflict_id: 'cf-null-node',
+      candidates: [[8, 4, 1], [2, 13, 1]],
+      color: 1,
+      expected_node_id: null,
+    });
+    render(<VisionSyncOverlay {...props} currentNodeId={10} syncEvents={[conflictEvt]} />);
+    fireEvent.click(await screen.findByRole('button', { name: /E11/ }));
+    fireEvent.click(screen.getByRole('button', { name: '确认落子' }));
+    await waitFor(() => expect(mocks.visionConfirmReviewMove).toHaveBeenCalledWith({
+      session_id: 'session-1',
+      coords: [4, 10],
+      expected_node_id: 10,
+      expected_color: 'B',
+      source: 'vision_conflict_select',
+      conflict_id: 'cf-null-node',
+    }));
+  });
 });
 
 

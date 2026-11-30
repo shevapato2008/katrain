@@ -110,6 +110,31 @@ export interface GeometryStatus {
   };
 }
 
+const CANCEL_TIMEOUT_MS = 10_000;
+
+async function withBoundedTimeout<T>(
+  timeoutMs: number,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const operation = run(controller.signal);
+  operation.catch(() => undefined);
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error('geometry request timed out'));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 const json = async <T>(res: Response): Promise<T> => {
   if (!res.ok) throw new Error(`geometry request failed ${res.status}`);
   return res.json();
@@ -147,7 +172,10 @@ export const GeometryAPI = {
     body: JSON.stringify({ trigger, empty_confirmed: true }),
   })),
   confirmExisting: async (): Promise<GeometryStatus> => json(await fetch(`${API_BASE}/confirm-existing`, { method: 'POST' })),
-  cancel: async (): Promise<GeometryStatus> => json(await fetch(`${API_BASE}/cancel`, { method: 'POST' })),
+  cancel: async (): Promise<GeometryStatus> => withBoundedTimeout(
+    CANCEL_TIMEOUT_MS,
+    async (signal) => json(await fetch(`${API_BASE}/cancel`, { method: 'POST', signal })),
+  ),
   recheckLighting: async (): Promise<GeometryStatus> => json(await fetch(`${API_BASE}/recheck-lighting`, { method: 'POST' })),
   layout: async (): Promise<GeometryLayout> => json(await fetch(`${API_BASE}/layout`)),
   // 自己读 detail:共享的 json() 失败时只给状态码,而屏上要靠 detail 分辨「找不到外框」与其它失败。

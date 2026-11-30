@@ -50,6 +50,18 @@ describe('ConsumptionQuoteDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: '取消' }));
     expect(cancel).toHaveBeenCalledOnce();
   });
+
+  it.each([false, true])('renders an always-enabled 退出对局 button while busy is true when onExit is provided (kiosk=%s)', kiosk => {
+    const onExit = vi.fn();
+    const quote = { kind: 'position', profile: 'normal', source: 'wallet', wallet_max_display_points: '0.01' } as BillingQuote;
+    render(<ConsumptionQuoteDialog kiosk={kiosk} quote={quote} busy onConfirm={vi.fn()} onCancel={vi.fn()} onExit={onExit} />);
+    expect(screen.getByRole('button', { name: '取消' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '处理中…' })).toBeDisabled();
+    const exitBtn = screen.getByRole('button', { name: '退出对局' });
+    expect(exitBtn).toBeEnabled();
+    fireEvent.click(exitBtn);
+    expect(onExit).toHaveBeenCalledOnce();
+  });
 });
 
 describe('consumption quote copy', () => {

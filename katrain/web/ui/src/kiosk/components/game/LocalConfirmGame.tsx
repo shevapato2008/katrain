@@ -33,6 +33,7 @@ interface Props {
   onPaintedNode: (nodeId: number) => void;
   onExpired: () => void;
   blocked?: boolean;
+  suppressDialogs?: boolean;
   physicalPreparation?: 'preparing' | 'ready' | 'error';
   onRetryPreparation?: () => void;
 }
@@ -43,7 +44,7 @@ const clockText = (seconds: number) => {
 };
 
 export default function LocalConfirmGame({ gameState, playerRanks, input, point, busy, failed, analysisToggles,
-  onToggle, onSelect, onConfirm, onPass, onCount, onResign, onAbandon, onExit, onPaintedNode, onExpired, blocked = false, physicalPreparation, onRetryPreparation }: Props) {
+  onToggle, onSelect, onConfirm, onPass, onCount, onResign, onAbandon, onExit, onPaintedNode, onExpired, blocked = false, suppressDialogs = false, physicalPreparation, onRetryPreparation }: Props) {
   const { t } = useTranslation();
   const { speak, stop } = useVoice();
   const physicalNotReady = input === 'physical' && physicalPreparation !== undefined && physicalPreparation !== 'ready';
@@ -182,7 +183,7 @@ export default function LocalConfirmGame({ gameState, playerRanks, input, point,
   };
 
   return <>
-    <LightingWarningDialog t={t} {...lightingWarning} />
+    <LightingWarningDialog t={t} {...lightingWarning} reason={suppressDialogs ? null : lightingWarning.reason} />
     {headerSlot ? createPortal(header, headerSlot) : null}
     <div className="lc-arena" data-testid="local-confirm-game">
       {seat('B')}
@@ -201,7 +202,7 @@ export default function LocalConfirmGame({ gameState, playerRanks, input, point,
       </div>
       {seat('W')}
     </div>
-    <Dialog open={dialog !== null} onClose={busy || abandoning ? undefined : closeDialog} className="kiosk-local-dialog">
+    <Dialog open={dialog !== null && !suppressDialogs} onClose={dialog === 'abandon' && abandoning ? undefined : closeDialog} className="kiosk-local-dialog">
       <DialogTitle>{dialog === 'guide' ? t('game:local_guide', '落子说明') : dialog === 'pass' ? t('game:local_pass_confirm', '确认停一手？') : dialog === 'abandon' ? t('game:local_abandon_confirm', '确认弃局？') : t('game:local_side_resigns', '{side}认输？').replace('{side}', dialog === 'B' ? t('game:black_side', '黑方') : t('game:white_side', '白方'))}</DialogTitle>
       <DialogContent>
         <p>{dialog === 'guide' ? guidance : dialog === 'pass' ? point ? t('game:local_pass_discard', '停一手会放弃当前预选位置。') : input === 'physical' ? t('game:local_pass_physical', '请确认实体盘没有尚未确认的落子。') : t('game:local_pass_body', '停一手后将轮到对方。') : dialog === 'abandon' ? t('game:local_abandon_body', '弃局后不保留任何对局记录，也不会出现在复盘页面。') : t('game:resign_local_body', '对方记中盘胜，这局会存进历史对局。')}</p>
@@ -211,7 +212,7 @@ export default function LocalConfirmGame({ gameState, playerRanks, input, point,
         </>}
       </DialogContent>
       <DialogActions>
-        <Button onClick={closeDialog} disabled={busy || abandoning}>{dialog === 'guide' ? t('game:local_got_it', '知道了') : t('Cancel', '取消')}</Button>
+        <Button onClick={closeDialog} disabled={dialog === 'abandon' && abandoning}>{dialog === 'guide' ? t('game:local_got_it', '知道了') : t('Cancel', '取消')}</Button>
         {dialog === 'guide' ? <Button disabled={physicalNotReady} onClick={() => speak(input === 'physical' ? 'local_confirm_physical' : 'local_confirm_screen')}>{t('game:local_play_guide', '播放说明')}</Button>
           : dialog === 'abandon' ? <Button variant="contained" color="error" disabled={busy || abandoning} onClick={() => { void confirmAbandon(); }}>{abandoning ? t('game:local_abandoning', '正在弃局…') : t('game:local_abandon_accept', '确认弃局')}</Button>
           : <Button variant="contained" color={dialog === 'pass' ? 'primary' : 'error'} disabled={busy || blocked} onClick={() => {

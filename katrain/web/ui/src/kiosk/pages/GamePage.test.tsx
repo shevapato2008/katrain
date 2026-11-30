@@ -1951,5 +1951,54 @@ describe('GamePage', () => {
       fireEvent.click(leaveKeepBtn);
       expect(await screen.findByText('PLAY_PAGE')).toBeInTheDocument();
     });
+
+    it('localGame showResignConfirm guards side resign buttons while pending, shows inline resignError, and keeps cancel and leave enabled', async () => {
+      let rejectResign!: (err: Error) => void;
+      mockHandleAction.mockImplementationOnce(() => new Promise((_res, rej) => { rejectResign = rej; }));
+      mockGameState = makeGameState({
+        game_type: 'pvp_local',
+        players_info: {
+          B: { ...basePlayer, player_type: 'player:human', name: '黑' },
+          W: { ...basePlayer, player_type: 'player:human', name: '白' },
+        },
+      });
+      renderPage();
+      fireEvent.click(screen.getByText('MOCK_RESIGN'));
+      const dialog = await screen.findByRole('dialog', { name: '哪一方认输？' });
+      const blackBtn = within(dialog).getByRole('button', { name: '黑方认输' });
+      const whiteBtn = within(dialog).getByRole('button', { name: '白方认输' });
+      const cancelBtn = within(dialog).getByRole('button', { name: '取消' });
+      const leaveBtn = within(dialog).getByRole('button', { name: '先离开，不认输' });
+
+      fireEvent.click(blackBtn);
+      await waitFor(() => {
+        expect(blackBtn).toBeDisabled();
+        expect(whiteBtn).toBeDisabled();
+      });
+      expect(cancelBtn).toBeEnabled();
+      expect(leaveBtn).toBeEnabled();
+
+      await act(async () => { rejectResign(new Error('network fail')); });
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent('认输没成');
+      expect(blackBtn).toBeEnabled();
+      expect(whiteBtn).toBeEnabled();
+      fireEvent.click(leaveBtn);
+      expect(await screen.findByText('PLAY_PAGE')).toBeInTheDocument();
+    });
+
+    it('clears resignError when closing showExitConfirm via 取消', async () => {
+      mockGameState = makeGameState({ players_info: aiVsHuman, end_result: null });
+      mockHandleAction.mockRejectedValueOnce(new Error('resign down'));
+      renderPage();
+      fireEvent.click(screen.getByText('退出对局'));
+      const exitDialog = await screen.findByRole('dialog', { name: /认输并退出/ });
+      fireEvent.click(within(exitDialog).getByRole('button', { name: '认输并退出' }));
+      expect(await within(exitDialog).findByRole('alert')).toHaveTextContent('认输没成');
+
+      fireEvent.click(within(exitDialog).getByRole('button', { name: '取消' }));
+      await waitFor(() => expect(screen.queryByRole('dialog', { name: /认输并退出/ })).toBeNull());
+      // Must NOT flash a lingering Snackbar alert after cancelling showExitConfirm
+      expect(screen.queryByRole('alert')).toBeNull();
+    });
   });
 });

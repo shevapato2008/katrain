@@ -1253,11 +1253,16 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
   };
 
   const handleLocalResign = async (color: 'B' | 'W') => {
+    if (resigningConfirm) return;
+    setResigningConfirm(true);
+    setResignError(null);
     try {
       await session.handleAction('resign', { color });
       setShowResignConfirm(false);
     } catch (error) {
       setResignError(requestFailureKind(error));
+    } finally {
+      setResigningConfirm(false);
     }
   };
 
@@ -1672,6 +1677,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
           onResign={(color) => { void handleLocalResign(color); }} onAbandon={handleAbandonLocalGame} onExit={handleExit}
           onPaintedNode={session.acknowledgePaintedNode} onExpired={() => { void handleTimeExpired(); }}
           blocked={!!session.connectionLost || counting || (physicalPlay && (!visionStatus.cameraConnected || !visionStatus.poseLocked || localRecoveryBlocked))}
+          suppressDialogs={showExitConfirm || showResignConfirm || sessionGone}
         />
       ) : <div className="kiosk-layout-a">
         <div className="kiosk-board" data-testid="game-board">
@@ -1869,17 +1875,27 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
         /* 本地对局:两个人都在屏前,「认输」不能默认判轮到走的那一方(P5)—— 先问谁认输。 */
         <Dialog open={showResignConfirm && !showExitConfirm && !sessionGone} onClose={() => { setShowResignConfirm(false); setResignError(null); }} className="kiosk-game-side-dialog">
           <DialogTitle sx={{ color: 'text.primary' }}>{t('game:which_side_resigns', '哪一方认输？')}</DialogTitle>
-          <DialogContent><Typography>{t('game:resign_local_body', '对方记中盘胜，这局会存进历史对局。')}</Typography></DialogContent>
+          <DialogContent>
+            <Typography>{t('game:resign_local_body', '对方记中盘胜，这局会存进历史对局。')}</Typography>
+            {resignError && <Alert severity="error" sx={{ mt: 1.5 }}>{resignError}</Alert>}
+          </DialogContent>
           <DialogActions disableSpacing sx={{ flexDirection: 'column', alignItems: 'stretch', gap: 1 }}>
             <Box sx={{ display: 'flex', gap: 1 }}>
-              <Button variant="contained" color="error" sx={{ flex: 1 }} startIcon={<span className="disc b" />} onClick={() => { void handleLocalResign('B'); }}>
+              <Button variant="contained" color="error" sx={{ flex: 1 }} disabled={resigningConfirm} startIcon={<span className="disc b" />} onClick={() => { void handleLocalResign('B'); }}>
                 {t('game:black_resigns', '黑方认输')}
               </Button>
-              <Button variant="contained" color="error" sx={{ flex: 1 }} startIcon={<span className="disc w" />} onClick={() => { void handleLocalResign('W'); }}>
+              <Button variant="contained" color="error" sx={{ flex: 1 }} disabled={resigningConfirm} startIcon={<span className="disc w" />} onClick={() => { void handleLocalResign('W'); }}>
                 {t('game:white_resigns', '白方认输')}
               </Button>
             </Box>
             <Button variant="outlined" fullWidth onClick={() => { setShowResignConfirm(false); setResignError(null); }}>{t('Cancel', '取消')}</Button>
+            <Button variant="outlined" fullWidth onClick={() => {
+              setShowResignConfirm(false);
+              setResignError(null);
+              navigate('/kiosk/play');
+            }}>
+              {t('game:leave_keep_game', '先离开，不认输')}
+            </Button>
           </DialogActions>
         </Dialog>
       ) : (
@@ -1938,13 +1954,14 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
           </DialogActions>
         </Dialog>
       ) : (
-        <Dialog open={showExitConfirm && !sessionGone} onClose={() => setShowExitConfirm(false)} className="kiosk-game-side-dialog">
+        <Dialog open={showExitConfirm && !sessionGone} onClose={() => { setShowExitConfirm(false); setResignError(null); }} className="kiosk-game-side-dialog">
           <DialogTitle>{exitResignTitle}</DialogTitle>
           {resignError && <DialogContent><Alert severity="error">{resignError}</Alert></DialogContent>}
           <DialogActions>
-            <Button onClick={() => setShowExitConfirm(false)}>{t('Cancel', '取消')}</Button>
+            <Button onClick={() => { setShowExitConfirm(false); setResignError(null); }}>{t('Cancel', '取消')}</Button>
             <Button data-testid="exit-leave-keep" onClick={() => {
               setShowExitConfirm(false);
+              setResignError(null);
               navigate(onlineGame ? onlineHome : '/kiosk/play');
             }}>
               {t('game:leave_keep_game', '先离开，不认输')}
@@ -2069,6 +2086,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
         error={paid.error}
         onConfirm={() => void paid.confirm()}
         onCancel={paid.cancel}
+        onExit={handleExit}
       />
       <Snackbar className="kiosk-game-toast" open={!!paid.error && !paid.pendingQuote} anchorOrigin={{ vertical: 'top', horizontal: 'center' }} message={paid.error} />
       <Snackbar className="kiosk-game-toast" open={!!hintError} autoHideDuration={5000} onClose={() => setHintError(null)}

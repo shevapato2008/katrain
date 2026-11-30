@@ -20,4 +20,25 @@ describe('API.timeout request binding', () => {
       method: 'POST', body: JSON.stringify({ session_id: 's' }),
     }));
   });
+
+  it('bounds readyLocalGame and requestCount with an AbortSignal timeout', async () => {
+    vi.useFakeTimers();
+    const signals: Array<AbortSignal | undefined> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+      signals.push(init?.signal as AbortSignal | undefined);
+      return new Promise(() => {});
+    });
+    try {
+      const readyCaught = API.readyLocalGame('s', 'g', 'screen').catch((e: unknown) => e);
+      const countCaught = API.requestCount('s').catch((e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(await readyCaught).toBeInstanceOf(Error);
+      expect(await countCaught).toBeInstanceOf(Error);
+      expect(signals).toHaveLength(2);
+      expect(signals[0]?.aborted).toBe(true);
+      expect(signals[1]?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

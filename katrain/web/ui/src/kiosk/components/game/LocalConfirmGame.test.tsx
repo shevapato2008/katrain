@@ -239,4 +239,36 @@ describe('local confirmation panels', () => {
     fireEvent.click(exitBtn);
     expect(p.onExit).toHaveBeenCalledTimes(1);
   });
+  it('keeps the guide dialog closable via 知道了 and Escape even while busy is true, and suppresses dialogs when requested', async () => {
+    const p = props();
+    const { rerender } = render(
+      <>
+        <div id="kiosk-topbar-actions" />
+        <LocalConfirmGame {...p} input="physical" busy point={null} />
+      </>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '落子说明' }));
+    const dialog = screen.getByRole('dialog');
+    const gotItBtn = within(dialog).getByRole('button', { name: '知道了' });
+    expect(gotItBtn).toBeEnabled();
+    fireEvent.click(gotItBtn);
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    // Reopen while busy and close via Escape (onClose)
+    fireEvent.click(screen.getByRole('button', { name: '落子说明' }));
+    const dialogAgain = screen.getByRole('dialog');
+    fireEvent.keyDown(dialogAgain, { key: 'Escape', code: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    // Reopen and suppress when parent exit confirm / sessionGone opens
+    fireEvent.click(screen.getByRole('button', { name: '落子说明' }));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    rerender(
+      <>
+        <div id="kiosk-topbar-actions" />
+        <LocalConfirmGame {...p} input="physical" busy point={null} suppressDialogs />
+      </>,
+    );
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+  });
 });

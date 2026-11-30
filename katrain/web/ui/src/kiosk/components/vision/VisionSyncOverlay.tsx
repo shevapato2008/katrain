@@ -88,6 +88,21 @@ function colorToLetter(color: number | null | undefined, playerToMove: string | 
   return undefined;
 }
 
+function buildReviewScopeKey(
+  bindingKey: string,
+  currentNodeId: number | null,
+  blocking: RecoveryState['blocking'],
+): string {
+  const blockingKey = blocking?.kind === 'conflict'
+    ? `conflict:${blocking.conflictId}`
+    : blocking?.kind === 'stone'
+      ? `stone:${blocking.row}:${blocking.col}`
+      : blocking?.kind === 'mismatch'
+        ? `mismatch:${JSON.stringify([blocking.positions, blocking.missing])}`
+        : null;
+  return JSON.stringify([bindingKey, currentNodeId, blockingKey]);
+}
+
 // ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
@@ -107,7 +122,7 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen
     recoveryRef.current = next;
     commitRecovery(next);
   }, []);
-  const [checkState, setCheckState] = useState<{ pending: boolean; error: string | null }>({ pending: false, error: null });
+  const [checkState, setCheckState] = useState<{ scope: string; pending: boolean; error: string | null } | null>(null);
   const [conflictPick, setConflictPick] = useState<{ scope: string; cell: [number, number] } | null>(null);
   const [reviewAction, setReviewAction] = useState<{ scope: string; pending: boolean; error: string | null } | null>(null);
   const reviewPendingRef = useRef<string | null>(null);
@@ -116,29 +131,26 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen
   bindingRef.current = { key: bindingKey, sessionId, gameId, onRefreshState, onStateUpdate };
   const previousBindingRef = useRef(bindingKey);
   const mountedRef = useRef(true);
-  const activeCheckRef = useRef<{ binding: string; mismatch: string } | null>(null);
+  const activeCheckRef = useRef<{ binding: string; mismatch: string; scope: string } | null>(null);
   const automaticCheckRef = useRef<string | null>(null);
   const resolvedMismatchRef = useRef<{ key: string; until: number } | null>(null);
   const spokenRecoveryRef = useRef<string | null>(null);
   const deniedMismatchRef = useRef<{ key: string; until: number } | null>(null);
   const stoneRecovery = recovery.blocking?.kind === 'stone' ? recovery.blocking : null;
   const mismatchRecovery = recovery.blocking?.kind === 'mismatch' ? recovery.blocking : null;
-  const conflictRecovery = recovery.blocking?.kind === 'conflict' ? recovery.blocking : null;
-  const reviewScopeKey = JSON.stringify([
-    bindingKey,
-    currentNodeId,
-    conflictRecovery ? `conflict:${conflictRecovery.conflictId}`
-      : stoneRecovery ? `stone:${stoneRecovery.row}:${stoneRecovery.col}`
-        : mismatchRecovery ? `mismatch:${JSON.stringify([mismatchRecovery.positions, mismatchRecovery.missing])}`
-          : null,
-  ]);
+  const reviewScopeKey = buildReviewScopeKey(bindingKey, currentNodeId, recovery.blocking);
   const reviewScopeRef = useRef(reviewScopeKey);
   useEffect(() => {
     reviewScopeRef.current = reviewScopeKey;
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- clear stale mismatch check state when review scope changes
+    setCheckState((prev) => (prev && prev.scope !== reviewScopeKey ? null : prev));
   }, [reviewScopeKey]);
   const conflictSelection = conflictPick?.scope === reviewScopeKey ? conflictPick.cell : null;
   const reviewState = reviewAction?.scope === reviewScopeKey
     ? { pending: reviewAction.pending, error: reviewAction.error }
+    : { pending: false, error: null };
+  const activeCheckState = checkState?.scope === reviewScopeKey
+    ? { pending: checkState.pending, error: checkState.error }
     : { pending: false, error: null };
   const recoveryVoiceName: VoiceName | null = stoneRecovery
     ? stoneRecovery.unbacked ? 'stone_offcenter' : 'suspected_move'
@@ -188,7 +200,7 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen
     const observedColor = mismatch?.kind === 'mismatch' ? mismatch.positions[0]?.[2] : undefined;
     const expectedColor = colorToLetter(observedColor, playerToMove);
     reviewPendingRef.current = attemptScope;
-    setCheckState({ pending: true, error: null });
+    setCheckState({ scope: attemptScope, pending: true, error: null });
     try {
       const res = await API.visionConfirmReviewMove({
         session_id: sessionId,
@@ -199,11 +211,12 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen
       });
       if (!mountedRef.current || reviewScopeRef.current !== attemptScope) return;
       if (res?.state) bindingRef.current.onStateUpdate?.(res.state);
-      setCheckState({ pending: false, error: null });
+      setCheckState(null);
       setRecovery((state) => ({ ...state, blocking: null }));
     } catch {
       if (!mountedRef.current || reviewScopeRef.current !== attemptScope) return;
       setCheckState({
+        scope: attemptScope,
         pending: false,
         error: t('vision:review_confirm_failed', '落子确认未通过，请重新核对或重新识别'),
       });
@@ -217,18 +230,20 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen
     if (mismatch?.kind !== 'mismatch') return;
     const key = JSON.stringify([mismatch.positions, mismatch.missing]);
     const binding = bindingRef.current;
+    const attemptScope = buildReviewScopeKey(binding.key, currentNodeIdRef.current, mismatch);
     const automaticKey = `${binding.key}:${key}`;
-    if (activeCheckRef.current?.binding === binding.key && activeCheckRef.current.mismatch === key) return;
+    if (activeCheckRef.current?.binding === binding.key && activeCheckRef.current.mismatch === key && activeCheckRef.current.scope === attemptScope) return;
     if (automatic && automaticCheckRef.current === automaticKey) return;
     automaticCheckRef.current = automaticKey;
-    const attempt = { binding: binding.key, mismatch: key };
+    const attempt = { binding: binding.key, mismatch: key, scope: attemptScope };
     activeCheckRef.current = attempt;
     const isCurrent = () => {
       const current = recoveryRef.current.blocking;
       return mountedRef.current && activeCheckRef.current === attempt && bindingRef.current.key === attempt.binding
-        && current?.kind === 'mismatch' && JSON.stringify([current.positions, current.missing]) === key;
+        && current?.kind === 'mismatch'
+        && buildReviewScopeKey(bindingRef.current.key, currentNodeIdRef.current, current) === attempt.scope;
     };
-    setCheckState({ pending: true, error: null });
+    setCheckState({ scope: attemptScope, pending: true, error: null });
     try {
       if (!binding.sessionId || !binding.gameId || !binding.onRefreshState) throw new Error('Unavailable recovery scope');
       const verified = await API.visionVerifySync(binding.sessionId, binding.gameId);
@@ -243,17 +258,17 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen
       if (!isCurrent()) return;
       if (result !== 'applied' && result !== 'already-current') {
         activeCheckRef.current = null;
-        setCheckState({ pending: false, error: t('game:recovery_position_changed', '对局位置已变化，请重试核对盘面') });
+        setCheckState({ scope: attemptScope, pending: false, error: t('game:recovery_position_changed', '对局位置已变化，请重试核对盘面') });
         return;
       }
       resolvedMismatchRef.current = { key, until: Date.now() + RESOLVED_MISMATCH_GRACE_MS };
       activeCheckRef.current = null;
-      setCheckState({ pending: false, error: null });
+      setCheckState(null);
       setRecovery(state => ({ ...state, blocking: null }));
     } catch (error) {
       if (!isCurrent()) return;
       activeCheckRef.current = null;
-      setCheckState({ pending: false, error: error instanceof Error && error.message.includes('超时')
+      setCheckState({ scope: attemptScope, pending: false, error: error instanceof Error && error.message.includes('超时')
         ? t('game:recovery_timeout', '盘面核对超时，请重试')
         : t('game:recovery_failed', '盘面核对失败，请重试') });
     }
@@ -266,9 +281,11 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen
         until: Date.now() + 10_000,
       };
     }
+    activeCheckRef.current = null;
+    setCheckState(null);
     API.visionDenyStone(row, col).catch(() => undefined);
     setRecovery((state) => ({ ...state, blocking: null }));
-  }, [mismatchRecovery]);
+  }, [mismatchRecovery, setRecovery]);
 
   // -- Ambiguous move & conflict callbacks -----------------------------------
   const handleAmbiguousConfirm = useCallback(async (x: number, y: number) => {
@@ -321,15 +338,14 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen
     if (!sessionId || conflict?.kind !== 'conflict' || !conflictSelection || reviewPendingRef.current === attemptScope) return;
     const { x, y } = rcToXy(conflictSelection[0], conflictSelection[1], boardSize);
     const expectedColor = colorToLetter(conflict.color, playerToMove);
+    const expectedNodeId = conflict.expectedNodeId ?? currentNodeId;
     reviewPendingRef.current = attemptScope;
     setReviewAction({ scope: attemptScope, pending: true, error: null });
     try {
       const res = await API.visionConfirmReviewMove({
         session_id: sessionId,
         coords: [x, y],
-        ...(conflict.expectedNodeId !== undefined
-          ? { expected_node_id: conflict.expectedNodeId }
-          : currentNodeId !== null ? { expected_node_id: currentNodeId } : {}),
+        ...(expectedNodeId !== null ? { expected_node_id: expectedNodeId } : {}),
         ...(expectedColor ? { expected_color: expectedColor } : {}),
         source: 'vision_conflict_select',
         conflict_id: conflict.conflictId,
@@ -410,16 +426,18 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen
     deniedMismatchRef.current = null;
     // Ignore the old binding's retained event history.
     lastProcessedSeqRef.current = Math.max(-1, ...syncEvents.map(event => event.seq));
-    setCheckState({ pending: false, error: null });
+    setCheckState(null);
     setRecovery(initialRecoveryState);
   }, [bindingKey, syncEvents, setRecovery]);
 
   useEffect(() => {
     if (currentNodeIdRef.current === currentNodeId) return;
     currentNodeIdRef.current = currentNodeId;
+    activeCheckRef.current = null;
     // eslint-disable-next-line react-hooks/set-state-in-effect -- node change clears an in-flight recognition candidate
+    setCheckState(null);
     setRecovery((state) => reduceRecoveryState(state, { kind: 'node_advanced' }));
-  }, [currentNodeId]);
+  }, [currentNodeId, setRecovery]);
 
   useEffect(() => {
     if (recoveryVoiceIdentity === null || recoveryVoiceName === null) {
@@ -474,7 +492,7 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen
     if (active && (nextRecovery.blocking?.kind !== 'mismatch'
       || JSON.stringify([nextRecovery.blocking.positions, nextRecovery.blocking.missing]) !== active.mismatch)) {
       activeCheckRef.current = null;
-      setCheckState({ pending: false, error: null });
+      setCheckState(null);
     }
     if (shouldVerify) void handleMismatchRestored(true);
 
@@ -585,8 +603,8 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen
           playerToMove={playerToMove}
           onAdoptObserved={(x, y) => void handleAdoptObserved(x, y)}
           onRestored={() => void handleMismatchRestored()}
-          pending={checkState.pending}
-          error={checkState.error}
+          pending={activeCheckState.pending}
+          error={activeCheckState.error}
           onNotStone={handleMismatchNotStone}
           onExit={onExit}
         />

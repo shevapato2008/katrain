@@ -81,4 +81,23 @@ describe('GeometryAPI', () => {
     await expect(GeometryAPI.recheckLighting()).resolves.toMatchObject({ phase: 'lighting_rechecking' });
     expect(fetchMock).toHaveBeenCalledWith('/api/v1/geometry/recheck-lighting', { method: 'POST' });
   });
+
+  it('aborts and rejects GeometryAPI.cancel when the request exceeds its bounded timeout', async () => {
+    vi.useFakeTimers();
+    let capturedSignal: AbortSignal | undefined;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+      capturedSignal = init?.signal as AbortSignal | undefined;
+      return new Promise(() => {});
+    });
+    try {
+      const promise = GeometryAPI.cancel();
+      const caught = promise.catch((err: unknown) => err);
+      await vi.advanceTimersByTimeAsync(10_000);
+      const err = await caught;
+      expect(err).toBeInstanceOf(Error);
+      expect(capturedSignal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -238,8 +238,17 @@ class PlatformCommandGateway:
         return game, current_node, move_player
 
     @staticmethod
-    def _snapshot_proves_not_landed_and_live(snapshot, pre_send_move_number: int) -> bool:
+    def _snapshot_proves_not_landed_and_live(
+        snapshot, pre_send_move_number: int, expected_game_id: Optional[str] = None
+    ) -> bool:
         if snapshot is None:
+            return False
+        snapshot_game_id = snapshot.get("game_id") if isinstance(snapshot, dict) else getattr(snapshot, "game_id", None)
+        if (
+            expected_game_id is not None
+            and snapshot_game_id is not None
+            and str(snapshot_game_id) != str(expected_game_id)
+        ):
             return False
         if isinstance(snapshot, dict):
             phase = snapshot.get("phase")
@@ -295,6 +304,9 @@ class PlatformCommandGateway:
     ) -> dict:
         session = self._sm.get_session(session_id)
         action = "pass" if coords is None else "move"
+        adapter = self._pm.get_adapter(ctx.platform)
+        if adapter is None:
+            raise PlatformMoveRejectedError(f"No adapter available for platform {ctx.platform}", reason="no_adapter")
         with self._session_lock(session):
             submitted_game, submitted_node, _ = self._validate_position_and_turn(
                 session,
@@ -308,7 +320,6 @@ class PlatformCommandGateway:
         if coords is not None:
             self._broadcast_pending(session_id, coords[0], coords[1])
 
-        adapter = self._pm.get_adapter(ctx.platform)
         fetch_snapshot = getattr(adapter, "fetch_game_snapshot", None)
         try:
             if coords is None:
@@ -331,7 +342,9 @@ class PlatformCommandGateway:
             if callable(fetch_snapshot):
                 try:
                     snapshot = await fetch_snapshot(ctx.remote_game_id)
-                    safe_non_landing = self._snapshot_proves_not_landed_and_live(snapshot, pre_send_move_number)
+                    safe_non_landing = self._snapshot_proves_not_landed_and_live(
+                        snapshot, pre_send_move_number, ctx.remote_game_id
+                    )
                 except Exception as snap_err:
                     logger.warning("Platform %s snapshot reconciliation failed: %s", action, snap_err)
                     safe_non_landing = False
@@ -454,7 +467,7 @@ class PlatformCommandGateway:
             )
 
         def locally_confirmed() -> bool:
-            with session.lock:
+            with self._session_lock(session):
                 return (
                     ctx.last_confirmed_move >= expected_number
                     and session.katrain.game.current_node is not submitted_node
@@ -522,6 +535,9 @@ class PlatformCommandGateway:
         from katrain.web.platforms.golaxy.adapter import GolaxyEngineTerminal
 
         session = self._sm.get_session(session_id)
+        adapter = self._pm.get_adapter(ctx.platform)
+        if adapter is None:
+            raise PlatformMoveRejectedError(f"No adapter available for platform {ctx.platform}", reason="no_adapter")
 
         # B1: pre-validate the human's move locally (occupied/ko/suicide) BEFORE
         # spending a ~180s tunnel call on a move that can never land. Also record
@@ -553,7 +569,6 @@ class PlatformCommandGateway:
             ctx.set_pending("pass" if human_coords is None else "move")
         if human_coords is not None:
             self._broadcast_pending(session_id, human_coords[0], human_coords[1])
-        adapter = self._pm.get_adapter(ctx.platform)
 
         try:
             if human_coords is None:
@@ -567,7 +582,7 @@ class PlatformCommandGateway:
             # Known pass/resign values have typed replies; this branch is reserved
             # for an unknown sentinel, so the local game ends Void.
             try:
-                with session.lock:
+                with self._session_lock(session):
                     status = _submitted_position_status(session, submitted_game, submitted_node)
                     if status == "live":
                         session.katrain("play", coords=human_coords)
@@ -593,7 +608,7 @@ class PlatformCommandGateway:
         except Exception as e:
             logger.error(f"Engine move failed: {e}")
             ctx.clear_pending()
-            with session.lock:
+            with self._session_lock(session):
                 status = _submitted_position_status(session, submitted_game, submitted_node)
             if status == "ended":
                 self._broadcast_rejected(session_id, "game_ended")
@@ -612,7 +627,7 @@ class PlatformCommandGateway:
         # single lock hold, gated on the submitted position.
         terminal_result = None
         try:
-            with session.lock:
+            with self._session_lock(session):
                 status = _submitted_position_status(session, submitted_game, submitted_node)
                 if status == "ended":
                     self._broadcast_rejected(session_id, "game_ended")

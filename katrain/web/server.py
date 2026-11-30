@@ -1653,10 +1653,7 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                 gateway and (gateway.is_platform_game(request.session_id) or is_platform_engine_session(session))
             )
             fail_closed = is_platform_or_engine or is_pvp_lobby or is_ai_ladder_ranked_session(session)
-            if coords_list is not None and (
-                is_vision_request
-                or (vision is not None and getattr(vision, "bound_session_id", None) == request.session_id)
-            ):
+            if coords_list is not None and is_vision_request:
                 board_size = _session_board_size(session)
                 col, gtp_row = int(coords_list[0]), int(coords_list[1])
                 if not (0 <= col < board_size and 0 <= gtp_row < board_size):
@@ -5840,11 +5837,6 @@ def _validate_physical_submission(
             actual_rev = getattr(vision, "expected_revision", None)
             if actual_rev is not None and actual_rev != expected_revision:
                 return _PhysicalValidationResult(False, "stale_revision", "Vision expected revision changed")
-        if conflict_id is not None:
-            status = getattr(vision, "_latest_status", None)
-            active_cid = getattr(status, "conflict_id", None)
-            if active_cid is not None and active_cid != conflict_id:
-                return _PhysicalValidationResult(False, "stale_conflict", "Conflict state has changed")
 
     orchestrator = getattr(app.state, "physical_play", None)
     if orchestrator is not None and (fail_closed or require_observed):
@@ -5868,6 +5860,21 @@ def _validate_physical_submission(
                 exc_info=obs_err,
             )
         details = None
+
+    if vision is not None and conflict_id is not None:
+        if not uses_details or details is None:
+            refresh_fn = getattr(vision, "refresh_status", None)
+            if callable(refresh_fn):
+                try:
+                    refresh_fn()
+                except Exception:
+                    pass
+        active_cid = details.get("conflict_id") if isinstance(details, dict) else None
+        if active_cid is None:
+            status = getattr(vision, "_latest_status", None)
+            active_cid = getattr(status, "conflict_id", None)
+        if active_cid is not None and active_cid != conflict_id:
+            return _PhysicalValidationResult(False, "stale_conflict", "Conflict state has changed")
 
     observed_raw = details.get("board") if details is not None else None
     observed_seq = int(details.get("observation_seq", 0) or 0) if details is not None else 0
@@ -6125,6 +6132,16 @@ async def submit_physical_review_move(
         manager.broadcast_to_session(session_id, {"type": "game_update", "state": state})
         return {"ok": True, "session_id": session_id, "state": state, "source": source}
 
+    def _flush_expected_and_conflict() -> None:
+        orchestrator = getattr(app.state, "physical_play", None)
+        if orchestrator is not None and hasattr(orchestrator, "binding_source"):
+            orchestrator.on_game_state(None, source=orchestrator.binding_source)
+        elif vision is not None and getattr(vision, "bound_session_id", None) == session_id:
+            publish_current_expected(vision, session_id, session, capture_vision_source(vision, session_id, session))
+            resample = getattr(vision, "resample_conflict", None)
+            if callable(resample):
+                resample()
+
     if is_platform_or_engine:
         effective_uid = current_user.id if current_user is not None else user_id
         try:
@@ -6142,6 +6159,7 @@ async def submit_physical_review_move(
             tracker = getattr(app.state, "engine_recovery", None)
             if tracker is not None:
                 tracker.on_success()
+            _flush_expected_and_conflict()
             return {"ok": True, "session_id": session_id, "state": state, "source": source}
         except PlatformMoveRejectedError as e:
             if e.reason != "game_ended":
@@ -6149,6 +6167,7 @@ async def submit_physical_review_move(
             state = session.katrain.get_state()
             session.last_state = state
             await _record_platform_engine_game_off_request(session, app)
+            _flush_expected_and_conflict()
             return {"ok": True, "session_id": session_id, "state": state, "source": source}
 
     session_lock = getattr(session, "lock", None)
@@ -6162,6 +6181,7 @@ async def submit_physical_review_move(
                 raise HTTPException(status_code=409, detail="Game position changed; confirmation is stale")
             if live_turn in ("B", "W") and live_turn != move_player:
                 raise HTTPException(status_code=409, detail=f"Out of turn (expects {live_turn})")
+            pre_node = getattr(getattr(session.katrain, "game", None), "current_node", None)
             before = _terminal_of(session)
             try:
                 session.katrain(
@@ -6172,6 +6192,9 @@ async def submit_physical_review_move(
                 )
             except EndgameConflict as exc:
                 raise HTTPException(status_code=409, detail=ENDGAME_CONFLICT_DETAIL.get(exc.reason, str(exc))) from exc
+            post_node = getattr(getattr(session.katrain, "game", None), "current_node", None)
+            if pre_node is not None and post_node is pre_node:
+                raise HTTPException(status_code=409, detail="Move was not applied")
             end = _new_terminal(session, before)
             state = session.katrain.get_state()
             session.last_state = state
@@ -6182,11 +6205,7 @@ async def submit_physical_review_move(
         state = session.katrain.get_state()
         session.last_state = state
 
-    orchestrator = getattr(app.state, "physical_play", None)
-    if orchestrator is not None and hasattr(orchestrator, "binding_source"):
-        orchestrator.on_game_state(None, source=orchestrator.binding_source)
-    elif vision is not None:
-        publish_current_expected(vision, session_id, session, capture_vision_source(vision, session_id, session))
+    _flush_expected_and_conflict()
     return {"ok": True, "session_id": session_id, "state": state, "source": source}
 
 
@@ -6329,6 +6348,8 @@ async def _submit_confirmed_move(
     fail_closed = is_ranked or is_pvp_lobby or is_platform_or_engine
     move_expected_node_id = getattr(move_data, "expected_node_id", None)
     move_seq = int(getattr(move_data, "observation_seq", 0))
+    move_binding_epoch = getattr(move_data, "binding_epoch", 0) or None
+    move_expected_revision = move_data.expected_revision if move_binding_epoch else None
 
     validation = _validate_physical_submission(
         app,
@@ -6341,8 +6362,8 @@ async def _submit_confirmed_move(
         expected_node_id=move_expected_node_id,
         expected_color=move_player,
         fail_closed=fail_closed,
-        binding_epoch=getattr(move_data, "binding_epoch", None),
-        expected_revision=getattr(move_data, "expected_revision", None),
+        binding_epoch=move_binding_epoch,
+        expected_revision=move_expected_revision,
         move_seq=move_seq,
         require_observed=False,
         source_current=current,

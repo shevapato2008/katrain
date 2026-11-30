@@ -511,3 +511,201 @@ def test_api_move_with_vision_source_shares_physical_guard():
     )
     assert r.status_code == 409
     assert session.katrain.game.current_node.depth == 2
+
+
+def test_review_confirm_refreshes_stale_conflict_id_before_validation():
+    from katrain.vision.ipc import WorkerStatus
+
+    app, session, svc, _ = _make_review_app()
+    node_id = id(session.katrain.game.current_node)
+    stale = WorkerStatus(
+        detected_board=svc._worker.get_status().detected_board,
+        observation_seq=15,
+        frame_usable=True,
+        expected_node_id=node_id,
+        conflict_id="old-cid",
+    )
+    live = WorkerStatus(
+        detected_board=svc._worker.get_status().detected_board,
+        observation_seq=16,
+        frame_usable=True,
+        expected_node_id=node_id,
+        conflict_id="live-cid",
+    )
+    svc._latest_status = stale
+    svc._worker.get_status = lambda: live
+
+    client = TestClient(app)
+    r_wrong = client.post(
+        "/api/v1/vision/review/confirm",
+        json={
+            "session_id": "s1",
+            "coords": [3, 15],
+            "expected_node_id": node_id,
+            "expected_color": "B",
+            "source": "vision_conflict_select",
+            "conflict_id": "wrong-cid",
+        },
+    )
+    assert r_wrong.status_code == 409
+    assert "Conflict" in r_wrong.json()["detail"]
+
+    svc._latest_status = stale
+    r_ok = client.post(
+        "/api/v1/vision/review/confirm",
+        json={
+            "session_id": "s1",
+            "coords": [3, 15],
+            "expected_node_id": node_id,
+            "expected_color": "B",
+            "source": "vision_conflict_select",
+            "conflict_id": "live-cid",
+        },
+    )
+    assert r_ok.status_code == 200, r_ok.text
+    assert svc._latest_status.conflict_id == "live-cid"
+
+
+def test_review_confirm_refreshes_conflict_id_via_refresh_status_on_observation_path():
+    from katrain.vision.ipc import WorkerStatus
+
+    app, session, svc, _ = _make_review_app()
+    node_id = id(session.katrain.game.current_node)
+    board = svc._worker.get_status().detected_board
+    stale = WorkerStatus(detected_board=board, observation_seq=15, frame_usable=True, conflict_id="old-cid")
+    live = WorkerStatus(detected_board=board, observation_seq=16, frame_usable=True, conflict_id="live-cid")
+    svc._latest_status = stale
+    svc.get_board_observation = lambda: (board, 16)
+    svc.refresh_status = lambda: setattr(svc, "_latest_status", live)
+
+    r_wrong = TestClient(app).post(
+        "/api/v1/vision/review/confirm",
+        json={
+            "session_id": "s1",
+            "coords": [3, 15],
+            "expected_node_id": node_id,
+            "expected_color": "B",
+            "source": "vision_conflict_select",
+            "conflict_id": "old-cid",
+        },
+    )
+    assert r_wrong.status_code == 409
+
+    svc._latest_status = stale
+    r_ok = TestClient(app).post(
+        "/api/v1/vision/review/confirm",
+        json={
+            "session_id": "s1",
+            "coords": [3, 15],
+            "expected_node_id": node_id,
+            "expected_color": "B",
+            "source": "vision_conflict_select",
+            "conflict_id": "live-cid",
+        },
+    )
+    assert r_ok.status_code == 200, r_ok.text
+    assert svc._latest_status.conflict_id == "live-cid"
+
+
+@pytest.mark.parametrize("has_orchestrator", [True, False])
+@pytest.mark.parametrize("outcome", ["ok", "game_ended"])
+def test_review_confirm_platform_game_flushes_orchestrator_or_vision_before_returning(has_orchestrator, outcome):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+    from katrain.vision.ipc import CommandType
+    from katrain.web.platforms.gateway import PlatformMoveRejectedError
+
+    app, session, svc, _ = _make_review_app(is_platform=True)
+    node_id = id(session.katrain.game.current_node)
+    if outcome == "game_ended":
+        app.state.platform_gateway.play_move = AsyncMock(
+            side_effect=PlatformMoveRejectedError("ended", reason="game_ended")
+        )
+    if has_orchestrator:
+        binding_source = object()
+        orch = SimpleNamespace(
+            board_caught_up=True,
+            binding_source=binding_source,
+            on_game_state=MagicMock(),
+        )
+        app.state.physical_play = orch
+    else:
+        orch = None
+        app.state.physical_play = None
+    svc._worker.commands.clear()
+
+    r = TestClient(app).post(
+        "/api/v1/vision/review/confirm",
+        json={
+            "session_id": "s1",
+            "coords": [3, 15],
+            "expected_node_id": node_id,
+            "expected_color": "B",
+            "source": "vision_conflict_select",
+            "conflict_id": "conf-1",
+        },
+    )
+    assert r.status_code == 200, r.text
+    if has_orchestrator:
+        orch.on_game_state.assert_called_once_with(None, source=orch.binding_source)
+    else:
+        actions = [cmd.action for cmd in svc._worker.commands]
+        assert CommandType.SET_EXPECTED_BOARD in actions
+        assert CommandType.RESAMPLE_CONFLICT in actions
+
+
+def test_api_move_non_vision_source_with_expected_node_id_skips_physical_stone_check():
+    app, session, svc, gateway_calls = _make_review_app(is_platform=True)
+    node_id = id(session.katrain.game.current_node)
+    svc._worker.get_status().detected_board[3][3] = 0  # not on physical camera board
+    client = TestClient(app)
+
+    r_stale = client.post(
+        "/api/move",
+        json={
+            "session_id": "s1",
+            "coords": [3, 15],
+            "expected_node_id": node_id + 999,
+            "expected_color": "B",
+            "source": "screen",
+        },
+    )
+    assert r_stale.status_code == 409
+    assert gateway_calls == []
+
+    r_ok = client.post(
+        "/api/move",
+        json={
+            "session_id": "s1",
+            "coords": [3, 15],
+            "expected_node_id": node_id,
+            "expected_color": "B",
+            "source": "screen",
+        },
+    )
+    assert r_ok.status_code == 200, r_ok.text
+    assert gateway_calls == [(3, 15, {"expected_node_id": node_id, "expected_color": "B"})]
+
+
+def test_review_confirm_local_noop_play_returns_409():
+    app, session, svc, _ = _make_review_app()
+    node_id = id(session.katrain.game.current_node)
+
+    class NoOpKatrain(type(session.katrain)):
+        def __call__(self, command, coords=None, **kwargs):
+            return None
+
+    session.katrain.__class__ = NoOpKatrain
+    r = TestClient(app).post(
+        "/api/v1/vision/review/confirm",
+        json={
+            "session_id": "s1",
+            "coords": [3, 15],
+            "expected_node_id": node_id,
+            "expected_color": "B",
+            "source": "vision_conflict_select",
+            "conflict_id": "conf-1",
+        },
+    )
+    assert r.status_code == 409
+    assert r.json()["detail"] == "Move was not applied"

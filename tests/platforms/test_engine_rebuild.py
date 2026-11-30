@@ -121,7 +121,7 @@ async def test_even_game_undo_then_play_rebuilds_full_history():
 
 
 # --------------------------------------------------------------------------- #
-# Case 2: handicap games — undo 1 after 2 exchanges, play again.              #
+# Case 2: handicap games — undo 2 after 2 exchanges, play again.              #
 # --------------------------------------------------------------------------- #
 
 

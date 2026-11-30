@@ -1264,3 +1264,26 @@ def test_poller_does_not_rearm_when_gateway_rejects_with_uncertain_or_needs_resy
 
     assert delay == 0.5
     assert vision.expected_pushes == []
+
+
+def test_unstamped_confirmed_move_passes_when_expected_revision_advanced():
+    from unittest.mock import MagicMock
+    from katrain.vision.config_service import VisionServiceConfig
+    from katrain.vision.service import VisionService
+
+    session = FakeSession(player_to_move="B")
+    sm = FakeSessionManager({"s1": session})
+    app = _app(sm)
+    vision = VisionService(VisionServiceConfig())
+    vision._worker = MagicMock()
+    vision.bind_session("s1", session=session)
+    source = vision.capture_binding_source("s1", session)
+    vision.publish_expected_from_stones(source, [], expected_node_id=5150)
+    assert vision.expected_revision >= 1
+    vision.get_board_observation = lambda: (None, 0)
+
+    unstamped = ConfirmedMove(col=3, row=3, color=BLACK, observation_seq=1, binding_epoch=0, expected_revision=0)
+    delay = asyncio.run(_handle_confirmed_move(app, vision, "s1", unstamped, log))
+
+    assert delay == 0.0
+    assert session.katrain.plays == [(3, 15)]

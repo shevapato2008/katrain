@@ -277,3 +277,42 @@ def test_drop_shadow_boxes_spatial_grid_matches_bruteforce_on_dense_100_stone_bo
         got = ex.drop_shadow_boxes(dets, IMG, IMG)
         expected = _brute_force_drop_shadow_boxes(ex, dets, IMG, IMG)
         assert got == expected, f"Mismatch on dense trial {trial}"
+
+
+def test_drop_shadow_boxes_half_cell_boundary_split_matches_bruteforce():
+    """Overlapping boxes straddling a .5 grid boundary (round(9.49)=9 vs round(10.51)=11) must still match
+    brute-force intersection checks."""
+    ex = BoardStateExtractor(CFG)
+
+    # Case 1: 1.0-cell stone at (9.0, 10.51) + 1.8-cell shadow at (9.3, 9.49)
+    stone_1 = _at(9.0, 10.51, BLACK - 1, 0.85, cells=1.0)
+    shadow_1 = _at(9.3, 9.49, BLACK - 1, 0.45, cells=1.8)
+    expected_1 = _brute_force_drop_shadow_boxes(ex, [stone_1, shadow_1], IMG, IMG)
+    assert expected_1 == [stone_1]  # precondition: brute force drops the shadow
+    assert ex.drop_shadow_boxes([stone_1, shadow_1], IMG, IMG) == expected_1
+
+    # Case 2: equal 1.5-cell boxes straddling 9.49 / 10.51
+    stone_2 = _at(9.0, 10.51, BLACK - 1, 0.85, cells=1.5)
+    shadow_2 = _at(9.2, 9.49, BLACK - 1, 0.45, cells=1.5)
+    expected_2 = _brute_force_drop_shadow_boxes(ex, [stone_2, shadow_2], IMG, IMG)
+    assert expected_2 == [stone_2]  # precondition: brute force drops the shadow
+    assert ex.drop_shadow_boxes([stone_2, shadow_2], IMG, IMG) == expected_2
+
+
+def test_drop_shadow_boxes_border_parallax_discontinuity_matches_bruteforce():
+    """Off-board shadow (on_board=False, raw col=-0.52) overlapping an on-board border stone (on_board=True,
+    raw col=-0.35 pulled inward by parallax) must still match brute-force even when corrected grid cells differ by 2."""
+    parallax = ParallaxParams(nadir_fx=19.6, nadir_fy=9.0, k=0.94)
+    ex = BoardStateExtractor(CFG, parallax=parallax)
+
+    border_stone = _at(9.0, -0.35, BLACK - 1, 0.85, cells=1.1)
+    off_board_shadow = _at(9.0, -0.52, BLACK - 1, 0.45, cells=1.1)
+
+    _, _, fx_s, _, on_s = ex._positions(border_stone, IMG, IMG)
+    _, _, fx_sh, _, on_sh = ex._positions(off_board_shadow, IMG, IMG)
+    assert on_s is True and on_sh is False
+    assert abs(round(fx_s) - round(fx_sh)) >= 2  # precondition: grid-cell buckets are >= 2 apart
+
+    expected = _brute_force_drop_shadow_boxes(ex, [border_stone, off_board_shadow], IMG, IMG)
+    assert expected == [border_stone]  # precondition: brute force drops the shadow
+    assert ex.drop_shadow_boxes([border_stone, off_board_shadow], IMG, IMG) == expected

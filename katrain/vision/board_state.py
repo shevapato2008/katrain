@@ -234,31 +234,47 @@ class BoardStateExtractor:
             if d.class_id in STONE_CLASS_IDS
             and math.isfinite(d.x_center)
             and math.isfinite(d.y_center)
+            and math.isfinite(d.bbox[0])
+            and math.isfinite(d.bbox[1])
+            and math.isfinite(d.bbox[2])
+            and math.isfinite(d.bbox[3])
             and d.bbox[2] - d.bbox[0] > 0
             and d.bbox[3] - d.bbox[1] > 0
         ]
+        if not stones:
+            return list(detections)
+        bucket_size = max(
+            1e-6,
+            max(
+                max(detections[i].bbox[2] - detections[i].bbox[0], detections[i].bbox[3] - detections[i].bbox[1])
+                for i in stones
+            ),
+        )
         offset: dict[int, float] = {}
         side: dict[int, float] = {}
-        cell_of: dict[int, tuple[int, int]] = {}
-        cell_buckets: dict[tuple[int, int], list[int]] = {}
+        bucket_of: dict[int, tuple[int, int]] = {}
+        buckets: dict[tuple[int, int], list[int]] = {}
         for i in stones:
             d = detections[i]
+            box = d.bbox
             _, _, fx, fy, _ = self._positions(d, img_w, img_h)
             offset[i] = math.hypot(fy - round(fy), fx - round(fx))
-            side[i] = (d.bbox[2] - d.bbox[0] + d.bbox[3] - d.bbox[1]) / 2.0
-            cell = (round(fy), round(fx))
-            cell_of[i] = cell
-            cell_buckets.setdefault(cell, []).append(i)
+            side[i] = (box[2] - box[0] + box[3] - box[1]) / 2.0
+            cx = 0.5 * (box[0] + box[2])
+            cy = 0.5 * (box[1] + box[3])
+            bucket = (int(math.floor(cx / bucket_size)), int(math.floor(cy / bucket_size)))
+            bucket_of[i] = bucket
+            buckets.setdefault(bucket, []).append(i)
         shadows = set()
         for i in stones:
             if offset[i] < SHADOW_MIN_OFFSET:
                 continue
             box, conf = detections[i].bbox, detections[i].confidence
-            cr, cc = cell_of[i]
+            bx, by = bucket_of[i]
             dropped = False
-            for dr in (-1, 0, 1):
-                for dc in (-1, 0, 1):
-                    for j in cell_buckets.get((cr + dr, cc + dc), ()):
+            for dbx in (-1, 0, 1):
+                for dby in (-1, 0, 1):
+                    for j in buckets.get((bx + dbx, by + dby), ()):
                         if j == i or offset[j] >= offset[i] or detections[j].confidence < conf:
                             continue
                         other = detections[j].bbox

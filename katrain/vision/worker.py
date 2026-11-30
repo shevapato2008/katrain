@@ -183,6 +183,7 @@ class _VisionWorkerLoop:
         self._prev_color_conf_map: dict[tuple[int, int, int], float] = {}
         self._conf_peak = PendingConfidencePeak()  # ambiguous gate uses the window peak, not one frame
         self._ambig_last_emit: dict = {}  # cell -> frame_count of last ambiguous prompt (cooldown)
+        self._suppressed_pending_illegal: set[tuple[int, int, int]] = set()
         self._active_conflict_id: str | None = None
         self._active_conflict_candidates: tuple[tuple[int, int, int], ...] = ()
         self._last_camera_identity: tuple[int, int] | None = None
@@ -460,6 +461,7 @@ class _VisionWorkerLoop:
                         self._last_stable_board = observed_board
                     self._prev_observed_board = observed_board
                     observed_board = self._last_stable_board
+                    self._prune_suppressed_pending_illegal(observed_board)
                     self._last_detected_board = self._last_stable_board.tolist()
                     self._observation_seq += 1
 
@@ -508,11 +510,14 @@ class _VisionWorkerLoop:
                             board_detected=board_detected,
                             legal_capture_exempt=exempt_cells or None,
                         )
+                        if any(evt.type == SyncEventType.SYNCED for evt in pending_sync_events):
+                            self._clear_suppressed_pending_illegal()
                         if any(evt.type == SyncEventType.SETUP_COMPLETE for evt in pending_sync_events):
                             # Rebase move detection on the freshly converged board so a later
                             # arm doesn't diff against a stale baseline.
                             if md is not None:
                                 md.force_sync(observed_board)
+                            self._clear_suppressed_pending_illegal()
 
                     sync_state_val = self._sync.state.value
                     self._frame_usable = bool(
@@ -642,6 +647,7 @@ class _VisionWorkerLoop:
                                     self._expected_np, observed_board, row, col, color
                                 )
                                 if missing_expected:
+                                    self._suppressed_pending_illegal_set().add((int(row), int(col), int(color)))
                                     logger.info(
                                         "deferring confirm at (%d,%d) while %d unrelated expected stone(s) are missing",
                                         row,
@@ -674,6 +680,7 @@ class _VisionWorkerLoop:
                                         ambig_reason = "low_confidence"
                                     if ambig_reason is not None:
                                         ambig_diverted_this_frame = (int(row), int(col), int(color))
+                                        self._suppressed_pending_illegal_set().add(ambig_diverted_this_frame)
                                         self._move_detector.charge_carded_confirmation(row, col)
                                         if (
                                             self._frame_count - self._ambig_last_emit.get((row, col), -(10**9))
@@ -726,6 +733,9 @@ class _VisionWorkerLoop:
                                                 raw_warped, row, col, color, min_conf=self._add_threshold
                                             )
                                             if not witness_ok:
+                                                self._suppressed_pending_illegal_set().add(
+                                                    (int(row), int(col), int(color))
+                                                )
                                                 logger.info(
                                                     "move at (%d,%d) color=%d rejected by unaveraged witness "
                                                     "(conf=%.2f < %.2f)",
@@ -819,10 +829,11 @@ class _VisionWorkerLoop:
 
                     raw_claimed = getattr(self._sync, "_claimed_points", ())
                     claimed_points = raw_claimed if isinstance(raw_claimed, (set, frozenset)) else ()
+                    suppressed_pending = self._suppressed_pending_illegal_set()
                     for evt in pending_sync_events:
-                        if should_suppress_same_frame_illegal_change(
-                            evt.type.value, evt.data, claimed_this_frame
-                        ) or should_suppress_pending_illegal_change(
+                        if should_suppress_same_frame_illegal_change(evt.type.value, evt.data, claimed_this_frame):
+                            continue
+                        if should_suppress_pending_illegal_change(
                             evt.type.value,
                             evt.data,
                             active_leader=active_pending_after,
@@ -830,7 +841,10 @@ class _VisionWorkerLoop:
                             claimed_points=claimed_points,
                             ambig_diverted=ambig_diverted_this_frame,
                         ):
-                            continue
+                            pos = tuple(int(x) for x in evt.data["positions"][0])
+                            if pos not in suppressed_pending:
+                                suppressed_pending.add(pos)
+                                continue
                         if evt.type in (SyncEventType.ILLEGAL_CHANGE, SyncEventType.BOARD_LOST):
                             emit_diag_log(logger, evt.type.value, diag_ring, data=evt.data)
                         self._emit_event(
@@ -1016,6 +1030,27 @@ class _VisionWorkerLoop:
         self._prev_conf_map = {}
         self._prev_color_conf_map = {}
 
+    def _suppressed_pending_illegal_set(self) -> set[tuple[int, int, int]]:
+        suppressed = getattr(self, "_suppressed_pending_illegal", None)
+        if suppressed is None:
+            suppressed = set()
+            self._suppressed_pending_illegal = suppressed
+        return suppressed
+
+    def _clear_suppressed_pending_illegal(self) -> None:
+        suppressed = getattr(self, "_suppressed_pending_illegal", None)
+        if suppressed is not None:
+            suppressed.clear()
+
+    def _prune_suppressed_pending_illegal(self, observed_board: np.ndarray | None) -> None:
+        if observed_board is None:
+            return
+        suppressed = getattr(self, "_suppressed_pending_illegal", None)
+        if suppressed:
+            suppressed.difference_update(
+                {cell for cell in suppressed if int(observed_board[cell[0], cell[1]]) != cell[2]}
+            )
+
     def _process_commands(self) -> None:
         """Drain the command queue (non-blocking)."""
         while True:
@@ -1034,6 +1069,7 @@ class _VisionWorkerLoop:
                 self._expected_node_id = None
                 self._expected_color = None
                 self._clear_conflict_state()
+                self._clear_suppressed_pending_illegal()
                 self._sync.invalidate_confirmed_move()
                 self._game_over = False
                 self._bound = True
@@ -1045,6 +1081,7 @@ class _VisionWorkerLoop:
                 self._expected_node_id = None
                 self._expected_color = None
                 self._clear_conflict_state()
+                self._clear_suppressed_pending_illegal()
                 self._game_over = False
                 self._bound = False
                 self._sync = SyncStateMachine()  # Reset
@@ -1100,6 +1137,8 @@ class _VisionWorkerLoop:
                     if getattr(self, "_conf_peak", None) is not None:
                         self._conf_peak.observe(None, {})
                     self._clear_conflict_state()
+                if node_changed or rev_changed or color_changed or force_rearm or not (unchanged and baseline_ok):
+                    self._clear_suppressed_pending_illegal()
                 if not (unchanged and baseline_ok):
                     self._move_detector.force_sync(board)
                     self._expected_np = board
@@ -1118,12 +1157,14 @@ class _VisionWorkerLoop:
                 if getattr(self, "_conf_peak", None) is not None:
                     self._conf_peak.observe(None, {})
                 self._clear_conflict_state()
+                self._clear_suppressed_pending_illegal()
                 self._maybe_publish_status(force=True)
             elif cmd.action == CommandType.ENTER_SETUP_MODE:
                 target = np.array(cmd.data["target_board"], dtype=int)
                 self._expected_node_id = None
                 self._expected_color = None
                 self._clear_conflict_state()
+                self._clear_suppressed_pending_illegal()
                 self._sync.enter_setup_mode(target, setup_id=cmd.data.get("setup_id"))
             elif cmd.action == CommandType.RESET_SYNC:
                 self._sync.invalidate_confirmed_move()
@@ -1154,6 +1195,7 @@ class _VisionWorkerLoop:
                 if getattr(self, "_conf_peak", None) is not None:
                     self._conf_peak.observe(None, {})
                 self._clear_conflict_state()
+                self._clear_suppressed_pending_illegal()
                 self._ambig_last_emit = {}
                 self._averager.reset()
                 self._promoter.reset()  # declined ambiguous prompt resets sync — don't re-fire
@@ -1170,6 +1212,7 @@ class _VisionWorkerLoop:
                     self._expected_node_id = None
                     self._expected_color = None
                     self._clear_conflict_state()
+                    self._clear_suppressed_pending_illegal()
             elif cmd.action == CommandType.SET_PAUSED:
                 self._paused = cmd.data.get("paused", False)
             elif cmd.action == CommandType.SET_MOVE_ARMED:
@@ -1189,6 +1232,7 @@ class _VisionWorkerLoop:
                     if getattr(self, "_conf_peak", None) is not None:
                         self._conf_peak.observe(None, {})
                     self._clear_conflict_state()
+                    self._clear_suppressed_pending_illegal()
                     self._ambig_last_emit = {}
                     self._averager.reset()
                     self._promoter.reset()
@@ -1218,6 +1262,7 @@ class _VisionWorkerLoop:
                     self._prev_observed_board = self._last_stable_board = self._last_detected_board = None
                     self._clear_conf_maps()
                     self._clear_conflict_state()
+                    self._clear_suppressed_pending_illegal()
                     if getattr(self, "_conf_peak", None) is not None:
                         self._conf_peak.observe(None, {})
                     self._ambig_last_emit.clear()

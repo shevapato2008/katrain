@@ -1555,3 +1555,134 @@ def test_bare_release_without_force_rearm_prevents_move_detector_spin(kind, capl
     assert "claim_confirmed_move rejected" not in caplog.text
     assert not any(isinstance(e, ConfirmedMove) for e in _events(w))
     assert w._move_detector.leader_for(BLACK) is None
+
+
+@pytest.mark.parametrize("kind", ["inprocess", "subprocess"])
+def test_pending_illegal_change_suppression_bounded_on_out_of_phase_witness_rejection(kind):
+    """Out-of-phase Sync (illegal_change_frames=4) + MoveDetector (consistency_frames=3) with witness_ok=False
+    must surface ILLEGAL_CHANGE instead of suppressing forever."""
+    from katrain.vision.temporal import FrameAverager
+
+    frame = _board_frame([(9, 9, BLACK)])
+    dets = [_det(9, 9, 0, conf=0.80)]
+
+    if kind == "inprocess":
+        cam = _DuplicateMetadataCamera([(frame, 1, i + 1, float(i + 2)) for i in range(10)])
+        w = _make_inprocess(cam, averager_n=8, consistency_frames=3)
+        w._warp_frame = lambda img: (img, True)
+        w._witness_cell_unaveraged_detections = MagicMock(return_value=(False, 0.0, []))
+        run_loop = w._loop
+    else:
+        cam = _DuplicateIdentifiedCamera([(frame, i + 1, float(i + 2)) for i in range(10)])
+        w = _make_subprocess(cam, consistency_frames=3)
+        w._averager = FrameAverager(8)
+        w._board_finder.find_focus.return_value = (frame, True)
+        w._witness_cell_unaveraged = MagicMock(return_value=(False, 0.0))
+        run_loop = w._processing_loop
+
+    w._expected_color = BLACK
+    w._sync = SyncStateMachine(illegal_change_frames=4)
+    w._sync.bind()
+    w._sync.confirm_pose_lock()
+    w._sync.set_expected_board(_empty(), expected_node_id=10)
+    w._detector.detect.return_value = dets
+    w._running = True
+    run_loop()
+
+    evts = _events(w)
+    assert not any(isinstance(e, ConfirmedMove) for e in evts)
+    illegal_evts = [e for e in evts if isinstance(e, dict) and e.get("type") == "illegal_change"]
+    assert len(illegal_evts) == 2, "Out-of-phase witness rejection must surface illegal_change on frames 4 and 8"
+
+
+@pytest.mark.parametrize("kind", ["inprocess", "subprocess"])
+def test_pending_illegal_change_suppression_bounded_on_repeated_missing_defer(kind):
+    """Out-of-phase Sync (illegal_change_frames=4) + MoveDetector (consistency_frames=3) with repeated
+    unrelated_missing_expected_cells deferral must surface ILLEGAL_CHANGE instead of suppressing forever."""
+    expected = _empty()
+    expected[3, 15] = WHITE
+    frame = _board_frame([(8, 6, BLACK)])
+    dets = [_det(8, 6, 0, conf=0.90)]
+
+    if kind == "inprocess":
+        cam = _DuplicateMetadataCamera([(frame, 1, i + 1, float(i + 2)) for i in range(10)])
+        w = _make_inprocess(cam, consistency_frames=3)
+        w._warp_frame = lambda img: (img, True)
+        run_loop = w._loop
+    else:
+        cam = _DuplicateIdentifiedCamera([(frame, i + 1, float(i + 2)) for i in range(10)])
+        w = _make_subprocess(cam, consistency_frames=3)
+        w._board_finder.find_focus.return_value = (frame, True)
+        run_loop = w._processing_loop
+
+    w._expected_np = expected.copy()
+    w._expected_color = BLACK
+    w._sync = SyncStateMachine(illegal_change_frames=4, missing_hold_seconds=60.0)
+    w._sync.reset(expected)
+    w._sync.set_expected_board(expected, expected_node_id=10)
+    w._move_detector.force_sync(expected)
+    w._detector.detect.return_value = dets
+    w._running = True
+    run_loop()
+
+    evts = _events(w)
+    assert not any(isinstance(e, ConfirmedMove) for e in evts)
+    illegal_evts = [e for e in evts if isinstance(e, dict) and e.get("type") == "illegal_change"]
+    assert len(illegal_evts) == 2, "Repeated missing-stone deferral must surface illegal_change on frames 4 and 8"
+
+
+@pytest.mark.parametrize("kind", ["inprocess", "subprocess"])
+def test_pending_illegal_change_suppression_allows_at_most_one_per_episode_and_resets_when_cleared(kind):
+    """Slow confirmation suppresses at most ONE premature illegal_change per episode; if the stone does not
+    confirm before a second Sync cycle, the 2nd illegal_change surfaces. Clearing the stone or resetting sync
+    starts a fresh episode."""
+    frame_99 = _board_frame([(9, 9, BLACK)])
+    dets_99 = [_det(9, 9, 0, conf=0.60)]
+
+    if kind == "inprocess":
+        cam = _DuplicateMetadataCamera([(frame_99, 1, i + 1, float(i + 2)) for i in range(7)])
+        w = _make_inprocess(cam, consistency_frames=8)
+        w._warp_frame = lambda img: (img, True)
+        run_loop = w._loop
+        drain = w._drain_commands
+    else:
+        cam = _DuplicateIdentifiedCamera([(frame_99, i + 1, float(i + 2)) for i in range(7)])
+        w = _make_subprocess(cam, consistency_frames=8)
+        w._board_finder.find_focus.return_value = (frame_99, True)
+        run_loop = w._processing_loop
+        drain = w._process_commands
+
+    w._expected_color = BLACK
+    w._fast_confirm_frames = 3
+    w._fast_confirm_confidence = 0.75
+    w._sync = SyncStateMachine(illegal_change_frames=3)
+    w._sync.bind()
+    w._sync.confirm_pose_lock()
+    w._sync.set_expected_board(_empty(), expected_node_id=10)
+    w._detector.detect.return_value = dets_99
+    w._running = True
+    run_loop()
+
+    evts = _events(w)
+    illegal_evts = [e for e in evts if isinstance(e, dict) and e.get("type") == "illegal_change"]
+    # Frame 3's illegal_change is suppressed once; frame 6's illegal_change MUST surface!
+    assert len(illegal_evts) == 1
+    assert (9, 9, BLACK) in w._suppressed_pending_illegal
+
+    # Pruning removes (9, 9, BLACK) once observed_board no longer shows that stone
+    w._prune_suppressed_pending_illegal(_empty())
+    assert w._suppressed_pending_illegal == set()
+
+    # RESET_SYNC, SET_EXPECTED_BOARD (changed node), and UNBIND all clear suppression memory
+    for cmd in (
+        WorkerCommand(CommandType.RESET_SYNC),
+        WorkerCommand(
+            CommandType.SET_EXPECTED_BOARD,
+            {"board": _empty().tolist(), "expected_node_id": 11, "expected_player": "W"},
+        ),
+        WorkerCommand(CommandType.UNBIND),
+    ):
+        w._suppressed_pending_illegal.add((9, 9, BLACK))
+        w._cmd_queue.put(cmd)
+        drain()
+        assert w._suppressed_pending_illegal == set()

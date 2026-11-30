@@ -1139,3 +1139,128 @@ def test_real_local_game_commit_hands_qualified_photo_to_real_worker(outcome):
     else:
         assert worker._reference is None
     assert worker._detector.detect.call_count == before_inferences
+
+
+@pytest.mark.parametrize("mode", ["unusable", "no_board", "wrong_color", "missing_unrelated", "not_caught_up"])
+def test_poller_fails_closed_when_observation_unusable_or_wrong_color_or_parent_invalid_on_platform_game(mode):
+    from katrain.core.game import BaseGame
+    from katrain.core.sgf_parser import Move
+    from katrain.vision.ipc import WorkerStatus
+    from katrain.vision.service import VisionService
+    from katrain.vision.config_service import VisionServiceConfig
+    from katrain.web.platforms.gateway import PlatformCommandGateway
+    from katrain.web.platforms.manager import PlatformManager
+    from katrain.web.platforms.models import PlatformGameContext
+
+    class RealKatrain:
+        def __init__(self):
+            self.ai_ladder_commit_lock = threading.RLock()
+            self.update_state_callback = None
+            self.game = BaseGame(self, game_properties={"SZ": 19, "RU": "japanese"}, bypass_config=True)
+            # Pre-play B(10,10) and W(11,11) so it is Black's turn and parent has stones.
+            self.game.play(Move((10, 10), player="B"))
+            self.game.play(Move((11, 11), player="W"))
+
+        def config(self, *_):
+            return None
+
+        def get_state(self):
+            return {
+                "game_id": self.game.game_id,
+                "current_node_id": id(self.game.current_node),
+                "board_size": [19, 19],
+                "player_to_move": self.game.current_node.next_player,
+                "end_result": self.game.end_result,
+                "stones": [[m.player, list(m.coords), None, i + 1] for i, m in enumerate(self.game.stones)],
+            }
+
+        def next_player_to_move(self):
+            return self.game.current_node.next_player
+
+        @property
+        def next_player_info(self):
+            return SimpleNamespace(player=self.game.current_node.next_player)
+
+    session = FakeSession(player_to_move="B")
+    session.katrain = RealKatrain()
+    session.last_state = session.katrain.get_state()
+    sm = FakeSessionManager({"s1": session})
+    pm = PlatformManager(sm)
+    adapter = SimpleNamespace(submit_engine_move=lambda *_: None, rebuild_engine_moves=lambda *_: None)
+    pm._adapters["golaxy"] = adapter
+    ctx = PlatformGameContext(session_id="s1", platform="golaxy", remote_game_id="g1", my_color="B", is_engine=True)
+    pm._active_games["g1"] = ctx
+    pm._session_to_game["s1"] = "g1"
+
+    gateway = PlatformCommandGateway(pm, sm)
+    gateway_calls = []
+
+    async def spy_play_move(sid, col, row, user_id=0, **kwargs):
+        gateway_calls.append((sid, col, row, kwargs))
+        return {"status": "ok"}
+
+    gateway.play_move = spy_play_move
+
+    board = _board_with({(18 - 10, 10): BLACK, (18 - 11, 11): WHITE, (3, 3): BLACK})
+    frame_usable = True
+    if mode == "unusable":
+        frame_usable = False
+    elif mode == "no_board":
+        board = None
+    elif mode == "wrong_color":
+        board[3][3] = WHITE
+    elif mode == "missing_unrelated":
+        board[18 - 10][10] = 0
+
+    status = WorkerStatus(
+        detected_board=board,
+        observation_seq=10,
+        camera_stream_generation=1,
+        camera_frame_seq=20,
+        camera_frame_ts=123.0,
+        frame_usable=frame_usable,
+        expected_node_id=id(session.katrain.game.current_node),
+    )
+
+    class DetailsWorker:
+        def send_command(self, _cmd):
+            pass
+
+        def get_status(self):
+            return status
+
+        def poll_events(self):
+            return []
+
+    vision = VisionService(VisionServiceConfig())
+    vision._worker = DetailsWorker()
+    vision.bind_session("s1", session=session)
+    orch = SimpleNamespace(board_caught_up=(mode != "not_caught_up"))
+    app = _app(sm, gateway=gateway, orchestrator=orch)
+    move = ConfirmedMove(
+        col=3,
+        row=3,
+        color=BLACK,
+        observation_seq=9,
+        binding_epoch=vision.binding_epoch,
+        expected_revision=vision.expected_revision,
+        expected_node_id=id(session.katrain.game.current_node),
+    )
+
+    delay = asyncio.run(_handle_confirmed_move(app, vision, "s1", move, log))
+
+    assert delay == 0.5
+    assert gateway_calls == []
+
+
+@pytest.mark.parametrize("reason", ["uncertain_submission", "needs_resync"])
+def test_poller_does_not_rearm_when_gateway_rejects_with_uncertain_or_needs_resync(reason):
+    sm = FakeSessionManager({"s1": FakeSession()})
+    gateway = FakeGateway(outcomes=[PlatformMoveRejectedError("uncertain", reason=reason)])
+    app = _app(sm, gateway=gateway)
+    vision = FakeVision()
+
+    delay = asyncio.run(_handle_confirmed_move(app, vision, "s1", _move(), log))
+
+    assert delay == 0.5
+    assert vision.expected_pushes == []

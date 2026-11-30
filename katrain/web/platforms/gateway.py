@@ -10,6 +10,7 @@ import asyncio
 import copy
 import logging
 import time
+from contextlib import nullcontext
 from typing import Optional
 
 from katrain.web.platforms.manager import PlatformManager
@@ -166,47 +167,222 @@ class PlatformCommandGateway:
         except KeyError:
             return False
 
-    async def play_move(self, session_id: str, col: int, row: int, user_id: int) -> dict:
+    @staticmethod
+    def _session_lock(session):
+        lock = getattr(session, "lock", None)
+        return lock if lock is not None else nullcontext()
+
+    @staticmethod
+    def _current_node_and_player(session) -> tuple[object | None, str | None]:
+        katrain = getattr(session, "katrain", None)
+        game = getattr(katrain, "game", None)
+        if game is None:
+            return None, None
+        node = getattr(game, "current_node", None)
+        player = getattr(node, "next_player", None)
+        if player not in ("B", "W"):
+            player = getattr(getattr(katrain, "next_player_info", None), "player", None)
+        return node, player
+
+    def _validate_position_and_turn(
+        self,
+        session,
+        ctx: PlatformGameContext,
+        coords: Optional[tuple[int, int]],
+        *,
+        expected_node_id: int | None = None,
+        expected_color: str | None = None,
+        check_legality: bool = True,
+        broadcast_on_reject: bool = True,
+    ) -> tuple[object | None, object | None, str]:
+        """Validate pending/resync/node/color/turn/legality while holding ``session.lock``."""
+        from katrain.core.game import IllegalMoveException
+        from katrain.core.sgf_parser import Move
+
+        if ctx.is_pending:
+            raise PlatformMoveRejectedError("Previous move still pending", reason="pending")
+        if ctx.needs_resync:
+            raise PlatformMoveRejectedError("Platform position requires reconciliation", reason="needs_resync")
+
+        game = getattr(getattr(session, "katrain", None), "game", None)
+        current_node, next_player = self._current_node_and_player(session)
+
+        if expected_node_id is not None and (current_node is None or id(current_node) != expected_node_id):
+            if broadcast_on_reject:
+                self._broadcast_rejected(ctx.session_id, "stale_node")
+            raise PlatformMoveRejectedError("Position node changed before submission", reason="stale_node")
+
+        if expected_color is not None:
+            actual_color = next_player if next_player in ("B", "W") else ctx.my_color
+            if actual_color != expected_color:
+                if broadcast_on_reject:
+                    self._broadcast_rejected(ctx.session_id, "wrong_color")
+                raise PlatformMoveRejectedError(
+                    f"Expected color {actual_color}, got {expected_color}", reason="wrong_color"
+                )
+
+        if next_player in ("B", "W") and next_player != ctx.my_color:
+            if broadcast_on_reject:
+                self._broadcast_rejected(ctx.session_id, "not_your_turn")
+            raise PlatformMoveRejectedError("Not your turn", reason="not_your_turn")
+
+        move_player = next_player if next_player in ("B", "W") else ctx.my_color
+        if check_legality and game is not None:
+            try:
+                _check_move_legal(game, Move(coords=coords, player=move_player))
+            except IllegalMoveException as e:
+                if broadcast_on_reject:
+                    self._broadcast_rejected(ctx.session_id, "illegal_move")
+                raise PlatformMoveRejectedError(str(e), reason="illegal_move") from e
+
+        return game, current_node, move_player
+
+    @staticmethod
+    def _snapshot_proves_not_landed_and_live(snapshot, pre_send_move_number: int) -> bool:
+        if snapshot is None:
+            return False
+        if isinstance(snapshot, dict):
+            phase = snapshot.get("phase")
+            is_live = phase == GamePhase.PLAYING if isinstance(phase, GamePhase) else phase == "playing"
+            if not is_live:
+                return False
+            if snapshot.get("move_number") is not None:
+                return int(snapshot["move_number"]) == pre_send_move_number
+            if isinstance(snapshot.get("moves"), (list, tuple)):
+                return len(snapshot["moves"]) == pre_send_move_number
+            return False
+        phase = getattr(snapshot, "phase", None)
+        move_number = getattr(snapshot, "move_number", None)
+        return phase == GamePhase.PLAYING and move_number == pre_send_move_number
+
+    async def play_move(
+        self,
+        session_id: str,
+        col: int,
+        row: int,
+        user_id: int,
+        *,
+        expected_node_id: int | None = None,
+        expected_color: str | None = None,
+    ) -> dict:
         ctx = self._pm.get_game_context(session_id)
         if ctx is None:
             if self._is_ended_engine_game(session_id) or self._is_unmapped_online_game(session_id):
                 raise PlatformMoveRejectedError("This engine game has already ended", reason="game_ended")
             return self._local_play(session_id, col, row)
 
-        if ctx.is_pending:
-            raise PlatformMoveRejectedError("Previous move still pending", reason="pending")
-
         if ctx.is_engine:
-            return await self._play_engine_move(session_id, ctx, col, row)
+            return await self._play_engine_turn(
+                session_id, ctx, (col, row), expected_node_id=expected_node_id, expected_color=expected_color
+            )
         if ctx.platform == "ogs":
-            return await self._play_ogs_action(session_id, ctx, (col, row), user_id)
+            return await self._play_ogs_action(
+                session_id, ctx, (col, row), user_id, expected_node_id=expected_node_id, expected_color=expected_color
+            )
 
-        # Platform game — remote first
-        ctx.set_pending("move")
-        self._broadcast_pending(session_id, col, row)
+        return await self._play_generic_action(
+            session_id, ctx, (col, row), expected_node_id=expected_node_id, expected_color=expected_color
+        )
+
+    async def _play_generic_action(
+        self,
+        session_id: str,
+        ctx: PlatformGameContext,
+        coords: Optional[tuple[int, int]],
+        *,
+        expected_node_id: int | None = None,
+        expected_color: str | None = None,
+    ) -> dict:
+        session = self._sm.get_session(session_id)
+        action = "pass" if coords is None else "move"
+        with self._session_lock(session):
+            submitted_game, submitted_node, _ = self._validate_position_and_turn(
+                session,
+                ctx,
+                coords,
+                expected_node_id=expected_node_id,
+                expected_color=expected_color,
+            )
+            pre_send_move_number = ctx.last_confirmed_move
+            ctx.set_pending(action)
+        if coords is not None:
+            self._broadcast_pending(session_id, coords[0], coords[1])
 
         adapter = self._pm.get_adapter(ctx.platform)
+        fetch_snapshot = getattr(adapter, "fetch_game_snapshot", None)
         try:
-            success = await adapter.submit_move(ctx.remote_game_id, col, row)
+            if coords is None:
+                success = await adapter.submit_pass(ctx.remote_game_id)
+            else:
+                success = await adapter.submit_move(ctx.remote_game_id, coords[0], coords[1])
         except Exception as e:
-            logger.error(f"Platform move submission failed: {e}")
-            ctx.clear_pending()
-            self._broadcast_rejected(session_id, str(e))
-            raise PlatformMoveRejectedError(str(e))
+            logger.error(f"Platform {action} submission failed: {e}")
+            if callable(fetch_snapshot):
+                try:
+                    await fetch_snapshot(ctx.remote_game_id)
+                except Exception as snap_err:
+                    logger.warning("Platform %s snapshot reconciliation failed: %s", action, snap_err)
+            ctx.needs_resync = True
+            self._broadcast_rejected(session_id, "uncertain_submission")
+            raise PlatformMoveRejectedError(str(e), reason="uncertain_submission") from e
 
-        if success:
+        if not success:
+            safe_non_landing = False
+            if callable(fetch_snapshot):
+                try:
+                    snapshot = await fetch_snapshot(ctx.remote_game_id)
+                    safe_non_landing = self._snapshot_proves_not_landed_and_live(snapshot, pre_send_move_number)
+                except Exception as snap_err:
+                    logger.warning("Platform %s snapshot reconciliation failed: %s", action, snap_err)
+                    safe_non_landing = False
+            else:
+                safe_non_landing = True
+
+            if safe_non_landing:
+                with self._session_lock(session):
+                    if (
+                        submitted_game is not None
+                        and getattr(getattr(session, "katrain", None), "game", None) is not None
+                    ):
+                        safe_non_landing = _submitted_position_status(session, submitted_game, submitted_node) == "live"
+            if safe_non_landing:
+                ctx.clear_pending()
+                self._broadcast_rejected(session_id, "move_rejected")
+                raise PlatformMoveRejectedError(
+                    "Platform rejected the move" if coords is not None else "Platform rejected pass",
+                    reason="move_rejected",
+                )
+            ctx.needs_resync = True
+            self._broadcast_rejected(session_id, "uncertain_submission")
+            raise PlatformMoveRejectedError("Platform move state uncertain", reason="uncertain_submission")
+
+        with self._session_lock(session):
+            if submitted_game is not None and getattr(getattr(session, "katrain", None), "game", None) is not None:
+                status = _submitted_position_status(session, submitted_game, submitted_node)
+                if status != "live":
+                    ctx.needs_resync = True
+                    reason = "game_ended" if status == "ended" else "position_changed"
+                    self._broadcast_rejected(session_id, reason)
+                    raise PlatformMoveRejectedError(
+                        f"Position changed while waiting for platform ACK ({status})",
+                        reason=reason,
+                    )
+            result = self._local_pass(session_id) if coords is None else self._local_play(session_id, *coords)
             ctx.clear_pending()
             ctx.last_confirmed_move += 1
-            result = self._local_play(session_id, col, row)
-            self._broadcast_confirmed(session_id, col, row, ctx.last_confirmed_move)
-            return result
-        else:
-            ctx.clear_pending()
-            self._broadcast_rejected(session_id, "move_rejected")
-            raise PlatformMoveRejectedError("Platform rejected the move")
+        if coords is not None:
+            self._broadcast_confirmed(session_id, coords[0], coords[1], ctx.last_confirmed_move)
+        return result
 
     async def _play_ogs_action(
-        self, session_id: str, ctx: PlatformGameContext, coords: Optional[tuple[int, int]], user_id: int
+        self,
+        session_id: str,
+        ctx: PlatformGameContext,
+        coords: Optional[tuple[int, int]],
+        user_id: int,
+        *,
+        expected_node_id: int | None = None,
+        expected_color: str | None = None,
     ) -> dict:
         """Send once, then accept only an exact OGS echo or reconciled snapshot."""
         from katrain.core.game import IllegalMoveException
@@ -216,12 +392,12 @@ class PlatformCommandGateway:
         adapter = self._pm.get_adapter("ogs")
         if adapter is None or not getattr(adapter, "is_connected", True):
             raise PlatformMoveRejectedError("OGS connection unavailable", reason="engine_error")
-        with session.lock:
+        with self._session_lock(session):
             game = session.katrain.game
             if ctx.is_pending:
                 raise PlatformMoveRejectedError("Previous move still pending", reason="pending")
             if ctx.needs_resync:
-                raise PlatformMoveRejectedError("OGS position requires reconciliation", reason="position_changed")
+                raise PlatformMoveRejectedError("OGS position requires reconciliation", reason="needs_resync")
             # KaTrain derives end_result after two passes even when OGS enters
             # stone removal and later resumes play. Only OGS's finished phase
             # or a committed remote terminal may close this online game.
@@ -229,14 +405,16 @@ class PlatformCommandGateway:
                 raise PlatformMoveRejectedError("OGS game is not accepting moves", reason="game_ended")
             if user_id not in (0, session.user_id):
                 raise PlatformMoveRejectedError("Not this game's owner", reason="move_rejected")
-            if game.current_node.next_player != ctx.my_color:
-                raise PlatformMoveRejectedError("Not your turn", reason="move_rejected")
-            try:
-                _check_move_legal(game, Move(coords=coords, player=ctx.my_color))
-            except IllegalMoveException as exc:
-                raise PlatformMoveRejectedError(str(exc), reason="illegal_move") from exc
+            _, submitted_node, _ = self._validate_position_and_turn(
+                session,
+                ctx,
+                coords,
+                expected_node_id=expected_node_id,
+                expected_color=expected_color,
+                check_legality=True,
+                broadcast_on_reject=False,
+            )
             expected_number = ctx.last_confirmed_move + 1
-            submitted_node = game.current_node
             ctx.set_pending("pass" if coords is None else "move")
             ctx.pending_coords = (-1, -1) if coords is None else coords
 
@@ -304,13 +482,41 @@ class PlatformCommandGateway:
         self._broadcast_rejected(session_id, reason)
         raise PlatformMoveRejectedError(send_error or "OGS did not confirm this move", reason=reason)
 
-    async def _play_engine_move(self, session_id: str, ctx, col: int, row: int) -> dict:
-        return await self._play_engine_turn(session_id, ctx, (col, row))
+    async def _play_engine_move(
+        self,
+        session_id: str,
+        ctx,
+        col: int,
+        row: int,
+        *,
+        expected_node_id: int | None = None,
+        expected_color: str | None = None,
+    ) -> dict:
+        return await self._play_engine_turn(
+            session_id, ctx, (col, row), expected_node_id=expected_node_id, expected_color=expected_color
+        )
 
-    async def _play_engine_pass(self, session_id: str, ctx) -> dict:
-        return await self._play_engine_turn(session_id, ctx, None)
+    async def _play_engine_pass(
+        self,
+        session_id: str,
+        ctx,
+        *,
+        expected_node_id: int | None = None,
+        expected_color: str | None = None,
+    ) -> dict:
+        return await self._play_engine_turn(
+            session_id, ctx, None, expected_node_id=expected_node_id, expected_color=expected_color
+        )
 
-    async def _play_engine_turn(self, session_id: str, ctx, human_coords: Optional[tuple[int, int]]) -> dict:
+    async def _play_engine_turn(
+        self,
+        session_id: str,
+        ctx,
+        human_coords: Optional[tuple[int, int]],
+        *,
+        expected_node_id: int | None = None,
+        expected_color: str | None = None,
+    ) -> dict:
         from katrain.core.game import IllegalMoveException
         from katrain.core.sgf_parser import Move
         from katrain.web.platforms.golaxy.adapter import GolaxyEngineTerminal
@@ -322,15 +528,15 @@ class PlatformCommandGateway:
         # the game and its current node as the submitted position. Both apply
         # paths re-check them so a mutation, new game, or resign that races the
         # tunnel wait cannot receive the late reply.
-        with session.lock:
-            game = session.katrain.game
-            move = Move(coords=human_coords, player=session.katrain.next_player_info.player)
-            try:
-                _check_move_legal(game, move)
-            except IllegalMoveException as e:
-                self._broadcast_rejected(session_id, "illegal_move")
-                raise PlatformMoveRejectedError(str(e), reason="illegal_move")
-            submitted_game, submitted_node = game, game.current_node
+        with self._session_lock(session):
+            submitted_game, submitted_node, move_player = self._validate_position_and_turn(
+                session,
+                ctx,
+                human_coords,
+                expected_node_id=expected_node_id,
+                expected_color=expected_color,
+            )
+            move = Move(coords=human_coords, player=move_player)
 
             # B3/G4: resync the adapter's stateless move history to the CURRENT
             # node's path BEFORE spending a ~180s tunnel call -- an undo/branch
@@ -344,7 +550,7 @@ class PlatformCommandGateway:
                 self._broadcast_rejected(session_id, "engine_error")
                 raise PlatformMoveRejectedError(str(e), reason="engine_error")
 
-        ctx.set_pending("pass" if human_coords is None else "move")
+            ctx.set_pending("pass" if human_coords is None else "move")
         if human_coords is not None:
             self._broadcast_pending(session_id, human_coords[0], human_coords[1])
         adapter = self._pm.get_adapter(ctx.platform)
@@ -476,35 +682,32 @@ class PlatformCommandGateway:
         self._broadcast_rejected(session_id, "game_ended")
         raise PlatformMoveRejectedError("Engine game ended", reason="game_ended")
 
-    async def pass_move(self, session_id: str, user_id: int) -> dict:
+    async def pass_move(
+        self,
+        session_id: str,
+        user_id: int,
+        *,
+        expected_node_id: int | None = None,
+        expected_color: str | None = None,
+    ) -> dict:
         ctx = self._pm.get_game_context(session_id)
         if ctx is None:
             if self._is_ended_engine_game(session_id) or self._is_unmapped_online_game(session_id):
                 raise PlatformMoveRejectedError("This engine game has already ended", reason="game_ended")
             return self._local_pass(session_id)
 
-        if ctx.is_pending:
-            raise PlatformMoveRejectedError("Previous action still pending", reason="pending")
-
         if ctx.is_engine:
-            return await self._play_engine_pass(session_id, ctx)
+            return await self._play_engine_pass(
+                session_id, ctx, expected_node_id=expected_node_id, expected_color=expected_color
+            )
         if ctx.platform == "ogs":
-            return await self._play_ogs_action(session_id, ctx, None, user_id)
+            return await self._play_ogs_action(
+                session_id, ctx, None, user_id, expected_node_id=expected_node_id, expected_color=expected_color
+            )
 
-        ctx.set_pending("pass")
-        adapter = self._pm.get_adapter(ctx.platform)
-        try:
-            success = await adapter.submit_pass(ctx.remote_game_id)
-        except Exception as e:
-            ctx.clear_pending()
-            raise PlatformMoveRejectedError(str(e))
-
-        if success:
-            ctx.clear_pending()
-            return self._local_pass(session_id)
-        else:
-            ctx.clear_pending()
-            raise PlatformMoveRejectedError("Platform rejected pass")
+        return await self._play_generic_action(
+            session_id, ctx, None, expected_node_id=expected_node_id, expected_color=expected_color
+        )
 
     async def resign(self, session_id: str, user_id: int) -> dict:
         ctx = self._pm.get_game_context(session_id)

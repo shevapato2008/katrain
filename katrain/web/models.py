@@ -7,6 +7,30 @@ class MoveRequest(BaseModel):
     session_id: str
     coords: Optional[List[int]] = Field(default=None, min_length=2, max_length=2)
     pass_move: bool = False
+    expected_node_id: Optional[int] = None
+    expected_color: Optional[Literal["B", "W"]] = None
+    source: Optional[str] = None
+    binding_epoch: Optional[int] = None
+    expected_revision: Optional[int] = None
+    observation_seq: Optional[int] = None
+    conflict_id: Optional[str] = None
+
+
+class VisionReviewConfirmRequest(BaseModel):
+    session_id: str
+    coords: List[int] = Field(min_length=2, max_length=2)
+    expected_node_id: Optional[int] = None
+    expected_color: Optional[Literal["B", "W"]] = None
+    source: str = "vision_conflict_select"
+    binding_epoch: Optional[int] = None
+    expected_revision: Optional[int] = None
+    observation_seq: Optional[int] = None
+    conflict_id: Optional[str] = None
+
+
+class VisionReviewResampleRequest(BaseModel):
+    session_id: Optional[str] = None
+    conflict_id: Optional[str] = None
 
 
 class LocalConfirmRequest(BaseModel):

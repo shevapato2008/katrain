@@ -155,16 +155,16 @@ async def test_handicap_game_undo_then_play_rebuilds_prefix_plus_path(handicap):
         ("B", (13, 4)),
     ]
 
-    session.katrain("undo", 1)
+    # Undo the second exchange (2 nodes: human W + AI B) so the tree returns to human White's turn.
+    session.katrain("undo", 2)
     assert _main_line(session) == [
         ("W", (5, 4)),
         ("B", (13, 2)),
-        ("W", (6, 5)),
     ]
 
     await gateway.play_move(session_id, 7, 6, user_id=1)
 
-    expected = _expected_moves(handicap, 19, [(5, 4), (13, 2), (6, 5), (7, 6)])
+    expected = _expected_moves(handicap, 19, [(5, 4), (13, 2), (7, 6)])
     assert _last_moves_kwarg(adapter) == expected
 
 

@@ -474,3 +474,64 @@ def test_is_platform_engine_session_accepts_only_a_colour(value, expected):
 
     session = SimpleNamespace(katrain=SimpleNamespace(platform_engine_color=value))
     assert is_platform_engine_session(session) is expected
+
+
+class TestAtomicEngineReservation:
+    @pytest.mark.asyncio
+    async def test_engine_gateway_atomic_pending_blocks_concurrent_play_move(self, setup):
+        gateway, pm, sm, adapter, ctx, session = setup
+        lock_state_on_set_pending = []
+        orig_set_pending = ctx.set_pending
+
+        def spy_set_pending(action):
+            lock_state_on_set_pending.append(session.lock.locked())
+            return orig_set_pending(action)
+
+        ctx.set_pending = spy_set_pending
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_genmove(game_id, col, row):
+            started.set()
+            await release.wait()
+            return PlatformMove(col=15, row=3, color="W", move_number=2, game_id="g")
+
+        adapter.submit_engine_move.side_effect = slow_genmove
+
+        first_task = asyncio.create_task(gateway.play_move("s", 3, 3, user_id=1))
+        await started.wait()
+        assert ctx.is_pending
+        assert lock_state_on_set_pending == [True]
+
+        with pytest.raises(PlatformMoveRejectedError) as exc_info:
+            await gateway.play_move("s", 4, 4, user_id=1)
+
+        assert exc_info.value.reason == "pending"
+        adapter.submit_engine_move.assert_awaited_once_with("g", 3, 3)
+
+        release.set()
+        await first_task
+
+    @pytest.mark.asyncio
+    async def test_engine_gateway_rejects_stale_expected_node_or_wrong_expected_color(self, setup):
+        gateway, pm, sm, adapter, ctx, session = setup
+        current_node_id = id(session.katrain.game.current_node)
+
+        with pytest.raises(PlatformMoveRejectedError) as stale_exc:
+            await gateway.play_move("s", 3, 3, user_id=1, expected_node_id=current_node_id + 1, expected_color="B")
+        assert stale_exc.value.reason == "stale_node"
+        assert ctx.is_pending is False
+        adapter.submit_engine_move.assert_not_awaited()
+
+        with pytest.raises(PlatformMoveRejectedError) as color_exc:
+            await gateway.play_move("s", 3, 3, user_id=1, expected_node_id=current_node_id, expected_color="W")
+        assert color_exc.value.reason == "wrong_color"
+        assert ctx.is_pending is False
+        adapter.submit_engine_move.assert_not_awaited()
+
+        session.katrain.next_player_info.player = "W"
+        with pytest.raises(PlatformMoveRejectedError) as turn_exc:
+            await gateway.play_move("s", 3, 3, user_id=1, expected_node_id=current_node_id, expected_color="W")
+        assert turn_exc.value.reason == "not_your_turn"
+        assert ctx.is_pending is False
+        adapter.submit_engine_move.assert_not_awaited()

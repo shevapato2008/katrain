@@ -246,3 +246,268 @@ def test_reference_status_fields_are_exposed_without_changing_readiness(status):
     assert payload["reference_target_node_id"] == 18
     assert payload["reference_source_revision"] == 2
     assert payload["recognition_ready"] is True
+
+
+def test_detected_board_exposes_camera_frame_metadata():
+    from types import SimpleNamespace
+    from katrain.vision.config_service import VisionServiceConfig
+    from katrain.vision.ipc import WorkerStatus
+    from katrain.vision.service import VisionService
+
+    board = [[0] * 19 for _ in range(19)]
+    board[3][3] = 1
+    worker_status = WorkerStatus(
+        detected_board=board,
+        observation_seq=42,
+        camera_stream_generation=3,
+        camera_frame_seq=99,
+        camera_frame_ts=1234.5,
+        frame_usable=True,
+    )
+    service = VisionService(VisionServiceConfig(enabled=True))
+    service._worker = SimpleNamespace(get_status=lambda: worker_status)
+    app = FastAPI()
+    app.include_router(vision.router, prefix="/api/v1/vision")
+    app.state.vision = service
+
+    r = TestClient(app).get("/api/v1/vision/detected-board")
+    assert r.status_code == 200
+    assert r.json() == {
+        "board": board,
+        "observation_seq": 42,
+        "camera_stream_generation": 3,
+        "camera_frame_seq": 99,
+        "camera_frame_ts": 1234.5,
+        "frame_usable": True,
+    }
+
+
+def _make_review_app(*, caught_up=True, frame_usable=True, board_override=None, is_platform=False):
+    import threading
+    from types import SimpleNamespace
+    from katrain.core.game import BaseGame
+    from katrain.core.sgf_parser import Move
+    from katrain.vision.config_service import VisionServiceConfig
+    from katrain.vision.ipc import WorkerStatus
+    from katrain.vision.service import VisionService
+    from katrain.web.server import create_app
+
+    app = create_app(enable_engine=False)
+
+    class LocalKatrain:
+        def __init__(self):
+            self.ai_ladder_commit_lock = threading.RLock()
+            self.update_state_callback = None
+            self.game_type = "free"
+            self.game = BaseGame(self, game_properties={"SZ": 19, "RU": "japanese"}, bypass_config=True)
+            self.game.play(Move((10, 10), player="B"))
+            self.game.play(Move((11, 11), player="W"))
+
+        def config(self, *_):
+            return None
+
+        def get_state(self):
+            return {
+                "game_id": self.game.game_id,
+                "current_node_id": id(self.game.current_node),
+                "board_size": [19, 19],
+                "player_to_move": self.game.current_node.next_player,
+                "end_result": self.game.end_result,
+                "stones": [[m.player, list(m.coords), None, i + 1] for i, m in enumerate(self.game.stones)],
+            }
+
+        def next_player_to_move(self):
+            return self.game.current_node.next_player
+
+        @property
+        def next_player_info(self):
+            return SimpleNamespace(player=self.game.current_node.next_player)
+
+        def __call__(self, command, coords=None, **kwargs):
+            with self.ai_ladder_commit_lock:
+                if command == "play":
+                    self.game.play(Move(coords=coords, player=self.game.current_node.next_player))
+                else:
+                    raise AssertionError(command)
+
+    katrain = LocalKatrain()
+    session = SimpleNamespace(
+        session_id="s1",
+        mode="play",
+        game_type="free",
+        katrain=katrain,
+        last_state=katrain.get_state(),
+        lock=threading.RLock(),
+        user_id=None,
+        owner_user_id=None,
+        player_b_id=None,
+        player_w_id=None,
+        touch=lambda: None,
+    )
+    app.state.session_manager._sessions["s1"] = session
+
+    board = [[0] * 19 for _ in range(19)]
+    board[18 - 10][10] = 1
+    board[18 - 11][11] = 2
+    board[18 - 15][3] = 1  # GTP (3, 15) == vision (row=3, col=3)
+    if board_override is not None:
+        board = board_override
+
+    status = WorkerStatus(
+        detected_board=board,
+        observation_seq=15,
+        camera_stream_generation=1,
+        camera_frame_seq=30,
+        camera_frame_ts=55.0,
+        frame_usable=frame_usable,
+        expected_node_id=id(katrain.game.current_node),
+        conflict_id="conf-1",
+    )
+
+    class StubWorker:
+        def __init__(self):
+            self.commands = []
+
+        def send_command(self, cmd):
+            self.commands.append(cmd)
+
+        def get_status(self):
+            return status
+
+        def poll_events(self):
+            return []
+
+    svc = VisionService(VisionServiceConfig(enabled=True))
+    svc._worker = StubWorker()
+    svc.bind_session("s1", session=session)
+    app.state.vision = svc
+    app.state.physical_play = SimpleNamespace(board_caught_up=caught_up)
+    gateway_calls = []
+    if is_platform:
+        from unittest.mock import AsyncMock
+
+        gateway = SimpleNamespace(
+            is_platform_game=lambda sid: sid == "s1",
+            play_move=AsyncMock(
+                side_effect=lambda sid, col, row, user_id=0, **kw: gateway_calls.append((col, row, kw))
+                or {"status": "ok"}
+            ),
+        )
+        app.state.platform_gateway = gateway
+    return app, session, svc, gateway_calls
+
+
+def test_review_confirm_shares_physical_guard_rejecting_stale_node_uncaught_up_or_missing_stone():
+    app, session, svc, _ = _make_review_app()
+    node_id = id(session.katrain.game.current_node)
+    client = TestClient(app)
+
+    # 1. Stale node rejected
+    r_stale = client.post(
+        "/api/v1/vision/review/confirm",
+        json={
+            "session_id": "s1",
+            "coords": [3, 15],
+            "expected_node_id": node_id + 999,
+            "expected_color": "B",
+            "source": "vision_conflict_select",
+            "conflict_id": "conf-1",
+        },
+    )
+    assert r_stale.status_code == 409
+
+    # 2. Uncaught up rejected
+    app.state.physical_play.board_caught_up = False
+    r_uncaught = client.post(
+        "/api/v1/vision/review/confirm",
+        json={
+            "session_id": "s1",
+            "coords": [3, 15],
+            "expected_node_id": node_id,
+            "expected_color": "B",
+            "source": "vision_conflict_select",
+            "conflict_id": "conf-1",
+        },
+    )
+    assert r_uncaught.status_code == 409
+
+    # 3. Missing stone rejected
+    app.state.physical_play.board_caught_up = True
+    svc._worker.get_status().detected_board[3][3] = 0
+    r_missing = client.post(
+        "/api/v1/vision/review/confirm",
+        json={
+            "session_id": "s1",
+            "coords": [3, 15],
+            "expected_node_id": node_id,
+            "expected_color": "B",
+            "source": "vision_conflict_select",
+            "conflict_id": "conf-1",
+        },
+    )
+    assert r_missing.status_code == 409
+    assert session.katrain.game.current_node.depth == 2
+
+    # 4. Valid stone + live node + caught up succeeds
+    svc._worker.get_status().detected_board[3][3] = 1
+    r_ok = client.post(
+        "/api/v1/vision/review/confirm",
+        json={
+            "session_id": "s1",
+            "coords": [3, 15],
+            "expected_node_id": node_id,
+            "expected_color": "B",
+            "source": "vision_conflict_select",
+            "conflict_id": "conf-1",
+        },
+    )
+    assert r_ok.status_code == 200, r_ok.text
+    assert session.katrain.game.current_node.depth == 3
+    assert session.katrain.game.current_node.move.coords == (3, 15)
+
+
+def test_review_confirm_routes_platform_games_through_gateway_with_expected_guards():
+    app, session, svc, gateway_calls = _make_review_app(is_platform=True)
+    node_id = id(session.katrain.game.current_node)
+    r = TestClient(app).post(
+        "/api/v1/vision/review/confirm",
+        json={
+            "session_id": "s1",
+            "coords": [3, 15],
+            "expected_node_id": node_id,
+            "expected_color": "B",
+            "source": "vision_conflict_select",
+            "conflict_id": "conf-1",
+        },
+    )
+    assert r.status_code == 200, r.text
+    assert gateway_calls == [(3, 15, {"expected_node_id": node_id, "expected_color": "B"})]
+
+
+def test_review_resample_calls_vision_resample_conflict():
+    from katrain.vision.ipc import CommandType
+
+    app, session, svc, _ = _make_review_app()
+    svc._worker.commands.clear()
+    r = TestClient(app).post("/api/v1/vision/review/resample", json={"session_id": "s1"})
+    assert r.status_code == 200
+    assert r.json() == {"ok": True}
+    assert any(cmd.action == CommandType.RESAMPLE_CONFLICT for cmd in svc._worker.commands)
+
+
+def test_api_move_with_vision_source_shares_physical_guard():
+    app, session, svc, _ = _make_review_app()
+    node_id = id(session.katrain.game.current_node)
+    svc._worker.get_status().detected_board[3][3] = 0  # missing on board
+    r = TestClient(app).post(
+        "/api/move",
+        json={
+            "session_id": "s1",
+            "coords": [3, 15],
+            "expected_node_id": node_id,
+            "expected_color": "B",
+            "source": "vision_ambiguous",
+        },
+    )
+    assert r.status_code == 409
+    assert session.katrain.game.current_node.depth == 2

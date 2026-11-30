@@ -1,11 +1,13 @@
 import argparse
 import asyncio
+import inspect
 import json
 import logging
 import math
 import os
 import time
 import httpx
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, List, Optional, Union, Dict
@@ -364,7 +366,11 @@ async def _shutdown_app(app):
     if collector is not None:
         await asyncio.to_thread(collector.stop)
     for attr in (
-        "cleanup_task", "ai_ladder_heartbeat_task", "report_settlement_task", "wechat_reconciliation_task", "health_report_task"
+        "cleanup_task",
+        "ai_ladder_heartbeat_task",
+        "report_settlement_task",
+        "wechat_reconciliation_task",
+        "health_report_task",
     ):
         task = getattr(app.state, attr, None)
         if task:
@@ -735,7 +741,9 @@ async def _initialize_board(app: FastAPI, log):
 
     # Sync worker
     sync_worker = SyncWorker(
-        session_factory, remote_client, ai_ladder_repo=app.state.ai_ladder_repo,
+        session_factory,
+        remote_client,
+        ai_ladder_repo=app.state.ai_ladder_repo,
         baipu_sync=history_service.sync_pending,
     )
     history_service.wake_sync = sync_worker.run_sync
@@ -1632,6 +1640,68 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
         if getattr(session.katrain, "game_type", None) == "pvp_local":
             guard_session_reader(session, current_user, "play move")
             raise HTTPException(status_code=409, detail="Local games require /api/local/confirm")
+        is_vision_request = bool(request.source and request.source.startswith("vision_"))
+        has_node_guard = request.expected_node_id is not None
+        vision = getattr(app.state, "vision", None)
+        gateway = getattr(app.state, "platform_gateway", None)
+        from katrain.web.platforms.gateway import PlatformMoveRejectedError, is_platform_engine_session
+
+        def _check_physical_or_node_guard(coords_list, *, is_pvp_lobby=False):
+            if not (is_vision_request or has_node_guard):
+                return
+            is_platform_or_engine = bool(
+                gateway and (gateway.is_platform_game(request.session_id) or is_platform_engine_session(session))
+            )
+            fail_closed = is_platform_or_engine or is_pvp_lobby or is_ai_ladder_ranked_session(session)
+            if coords_list is not None and (
+                is_vision_request
+                or (vision is not None and getattr(vision, "bound_session_id", None) == request.session_id)
+            ):
+                board_size = _session_board_size(session)
+                col, gtp_row = int(coords_list[0]), int(coords_list[1])
+                if not (0 <= col < board_size and 0 <= gtp_row < board_size):
+                    raise HTTPException(status_code=400, detail="Move coordinates out of bounds")
+                vr, vc = board_size - 1 - gtp_row, col
+                move_player = _resolve_submission_player(session, request.expected_color)
+                color_num = 1 if move_player == "B" else 2
+                res = _validate_physical_submission(
+                    app,
+                    vision,
+                    request.session_id,
+                    session,
+                    vr,
+                    vc,
+                    color_num,
+                    expected_node_id=request.expected_node_id,
+                    expected_color=request.expected_color,
+                    fail_closed=fail_closed,
+                    binding_epoch=request.binding_epoch,
+                    expected_revision=request.expected_revision,
+                    move_seq=int(request.observation_seq or 0),
+                    require_observed=is_vision_request,
+                    conflict_id=request.conflict_id,
+                )
+                if not res.ok:
+                    raise HTTPException(status_code=409, detail=res.detail)
+            elif has_node_guard or request.expected_color is not None:
+                session_lock = getattr(session, "lock", None)
+                lock = session_lock if session_lock is not None else nullcontext()
+                katrain_obj = getattr(session, "katrain", None)
+                ai_lock = getattr(katrain_obj, "ai_ladder_commit_lock", None)
+                inner = ai_lock if ai_lock is not None else nullcontext()
+                with lock, inner:
+                    live_node_id, live_turn = _read_live_node_and_turn(session)
+                    if request.expected_node_id is not None and (
+                        live_node_id is None or live_node_id != request.expected_node_id
+                    ):
+                        raise HTTPException(status_code=409, detail="Game position changed; move is stale")
+                    if (
+                        request.expected_color is not None
+                        and live_turn in ("B", "W")
+                        and live_turn != request.expected_color
+                    ):
+                        raise HTTPException(status_code=409, detail="Move color does not match current turn")
+
         bridge = getattr(app.state, "pvp_box_bridge", None)
         if bridge is not None and getattr(session, "game_type", None) == "pvp_lobby":
             from katrain.web.core.pvp_box_bridge import PvpBoxAuthError, PvpBoxRemoteError
@@ -1641,6 +1711,7 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                 coords = None if request.pass_move else list(request.coords) if request.coords is not None else None
                 if coords is None and not request.pass_move:
                     raise HTTPException(status_code=400, detail="coords required unless pass_move is true")
+                _check_physical_or_node_guard(coords, is_pvp_lobby=True)
                 vision_source = capture_box_source(request.session_id, session)
                 payload = await bridge.forward_move(
                     app.state.box_sso.active_generation, request.session_id, coords=coords
@@ -1667,9 +1738,6 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
             # 自己就会 401），也就是说它挡的正是未登录自由对弈本身。自由对弈对游客开放之后
             # 它没有别的猎物了，删掉；归属判断只留一处，就是下面这条。
             guard_session_reader(session, current_user, "play move")
-
-        gateway = getattr(app.state, "platform_gateway", None)
-        from katrain.web.platforms.gateway import PlatformMoveRejectedError, is_platform_engine_session
 
         # A completed engine session keeps its engine marker so retries remain
         # terminal, while its active platform context has already been removed.
@@ -1699,6 +1767,8 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
         if coords is None and not request.pass_move:
             raise HTTPException(status_code=400, detail="coords required unless pass_move is true")
 
+        _check_physical_or_node_guard(coords, is_pvp_lobby=False)
+
         # Route through platform gateway for cross-platform games
         # The active context is removed at engine-game termination, but this
         # session must still reach the gateway rather than fall through locally.
@@ -1707,9 +1777,23 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                 user_id = current_user.id if current_user else 0
                 with persistent_analysis_activity(current_user, session, "move", "move analysis"):
                     if request.pass_move:
-                        await gateway.pass_move(request.session_id, user_id)
+                        await _call_gateway_pass(
+                            gateway,
+                            request.session_id,
+                            user_id,
+                            expected_node_id=request.expected_node_id,
+                            expected_color=request.expected_color,
+                        )
                     else:
-                        await gateway.play_move(request.session_id, coords[0], coords[1], user_id)
+                        await _call_gateway_play(
+                            gateway,
+                            request.session_id,
+                            coords[0],
+                            coords[1],
+                            user_id,
+                            expected_node_id=request.expected_node_id,
+                            expected_color=request.expected_color,
+                        )
                     state = session.katrain.get_state()
                     session.last_state = state
                     return {"session_id": session.session_id, "state": state}
@@ -1731,6 +1815,19 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
         with analysis_context:
             with session.lock:
                 guard_ai_ladder_ranked_human_action(session, current_user, "play-move")
+                if has_node_guard or request.expected_color is not None:
+                    with getattr(session.katrain, "ai_ladder_commit_lock", nullcontext()):
+                        live_node_id, live_turn = _read_live_node_and_turn(session)
+                        if request.expected_node_id is not None and (
+                            live_node_id is None or live_node_id != request.expected_node_id
+                        ):
+                            raise HTTPException(status_code=409, detail="Game position changed; move is stale")
+                        if (
+                            request.expected_color is not None
+                            and live_turn in ("B", "W")
+                            and live_turn != request.expected_color
+                        ):
+                            raise HTTPException(status_code=409, detail="Move color does not match current turn")
                 bot_player = None
                 if getattr(session, "bot_game", False) is True:
                     if current_user is None:
@@ -5326,7 +5423,8 @@ async def _vision_event_pump(app: FastAPI):
                         for evt in vision.poll_events():
                             if (
                                 isinstance(evt, dict)
-                                and evt.get("type") in {"illegal_change", "ambiguous_stone", "capture_pending", "move_pending"}
+                                and evt.get("type")
+                                in {"illegal_change", "ambiguous_stone", "capture_pending", "move_pending"}
                                 and vision.bound_session_id
                             ):
                                 try:
@@ -5335,18 +5433,26 @@ async def _vision_event_pump(app: FastAPI):
                                     )
                                 except KeyError:
                                     local_state = {}
-                                if local_state.get("game_type") == "pvp_local" and not local_state.get("awaiting_count"):
+                                if local_state.get("game_type") == "pvp_local" and not local_state.get(
+                                    "awaiting_count"
+                                ):
                                     continue
                             if isinstance(evt, dict) and evt.get("type") == "led_glow":
                                 _adjust_led_brightness(app, evt.get("data") or {}, log)
                                 continue
-                            if isinstance(evt, dict) and evt.get("type") == "illegal_change" and vision.bound_session_id:
+                            if (
+                                isinstance(evt, dict)
+                                and evt.get("type") == "illegal_change"
+                                and vision.bound_session_id
+                            ):
                                 try:
                                     state = app.state.session_manager.get_session(vision.bound_session_id).last_state
                                 except KeyError:
                                     state = None
                                 if is_stale_illegal_change(evt, state):
-                                    log.info("Suppressed stale vision mismatch already present in game: %s", evt.get("data"))
+                                    log.info(
+                                        "Suppressed stale vision mismatch already present in game: %s", evt.get("data")
+                                    )
                                     continue
                             if isinstance(evt, dict):
                                 _diag_log_vision_evt(log, evt, len(app.state.vision_ws_clients))
@@ -5528,6 +5634,562 @@ def _apply_engine_recovery_outcome(
     return outcome.rearm
 
 
+@dataclass(frozen=True)
+class _PhysicalValidationResult:
+    ok: bool
+    reason: str
+    detail: str
+    node_id: int | None = None
+    live_turn: str | None = None
+    observed_seq: int = 0
+
+
+def _session_board_size(session) -> int:
+    katrain = getattr(session, "katrain", None)
+    game = getattr(katrain, "game", None)
+    bsize = getattr(game, "board_size", None)
+    if isinstance(bsize, tuple) and bsize:
+        return int(bsize[0])
+    state = (getattr(session, "last_state", None) or {}) if hasattr(session, "last_state") else {}
+    raw_size = state.get("board_size")
+    if isinstance(raw_size, (list, tuple)) and raw_size:
+        return int(raw_size[0])
+    return 19
+
+
+def _session_owner_ids(session) -> set[int]:
+    return {
+        uid
+        for uid in (
+            getattr(session, "owner_user_id", None),
+            getattr(session, "user_id", None),
+            getattr(session, "player_b_id", None),
+            getattr(session, "player_w_id", None),
+        )
+        if isinstance(uid, int) and not isinstance(uid, bool)
+    }
+
+
+def _read_live_node_and_turn(session, *, log=None, fail_on_turn_error: bool = False) -> tuple[int | None, str | None]:
+    """Read authoritative ``(current_node_id, next_player)`` while holding ``session.lock`` / ``ai_ladder_commit_lock``."""
+    if getattr(session, "game_type", None) == "pvp_lobby":
+        mirror_state = getattr(session, "last_state", None) or {}
+        turn = mirror_state.get("player_to_move")
+        return mirror_state.get("current_node_id"), turn if turn in ("B", "W") else None
+
+    katrain = getattr(session, "katrain", None)
+    game = getattr(katrain, "game", None)
+    current_node = getattr(game, "current_node", None) if game is not None else None
+    node_id = id(current_node) if current_node is not None else None
+    if node_id is None and callable(getattr(katrain, "get_state", None)):
+        state = katrain.get_state() or {}
+        if isinstance(state, dict):
+            node_id = state.get("current_node_id")
+
+    live_turn = None
+    next_fn = getattr(katrain, "next_player_to_move", None)
+    if callable(next_fn):
+        try:
+            live_turn = next_fn()
+        except Exception as exc:
+            if fail_on_turn_error:
+                raise
+            if log is not None:
+                log.warning(
+                    "L0b live-turn re-check disabled: next_player_to_move() raised — "
+                    "continuing WITHOUT the live turn re-check",
+                    exc_info=exc,
+                )
+            live_turn = None
+    elif current_node is not None:
+        live_turn = getattr(current_node, "next_player", None)
+
+    if live_turn not in ("B", "W") and not callable(next_fn):
+        cached_turn = (getattr(session, "last_state", None) or {}).get("player_to_move")
+        if cached_turn in ("B", "W"):
+            live_turn = cached_turn
+    elif live_turn not in ("B", "W"):
+        live_turn = None
+    return node_id, live_turn
+
+
+def _resolve_submission_player(session, expected_color: str | None) -> str:
+    if expected_color in ("B", "W"):
+        return expected_color
+    session_lock = getattr(session, "lock", None)
+    lock = session_lock if session_lock is not None else nullcontext()
+    katrain = getattr(session, "katrain", None)
+    ai_lock = getattr(katrain, "ai_ladder_commit_lock", None)
+    inner = ai_lock if ai_lock is not None else nullcontext()
+    with lock, inner:
+        _, live_turn = _read_live_node_and_turn(session)
+    if live_turn in ("B", "W"):
+        return live_turn
+    cached = (getattr(session, "last_state", None) or {}).get("player_to_move")
+    return cached if cached in ("B", "W") else "B"
+
+
+def _gateway_supports_expected_guards(method) -> bool:
+    try:
+        params = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return False
+    return "expected_node_id" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+async def _call_gateway_play(
+    gateway, session_id: str, col: int, row: int, user_id: int, *, expected_node_id=None, expected_color=None
+):
+    if _gateway_supports_expected_guards(gateway.play_move):
+        return await gateway.play_move(
+            session_id,
+            col,
+            row,
+            user_id=user_id,
+            expected_node_id=expected_node_id,
+            expected_color=expected_color,
+        )
+    return await gateway.play_move(session_id, col, row, user_id=user_id)
+
+
+async def _call_gateway_pass(gateway, session_id: str, user_id: int, *, expected_node_id=None, expected_color=None):
+    if _gateway_supports_expected_guards(gateway.pass_move):
+        return await gateway.pass_move(
+            session_id,
+            user_id=user_id,
+            expected_node_id=expected_node_id,
+            expected_color=expected_color,
+        )
+    return await gateway.pass_move(session_id, user_id=user_id)
+
+
+def _read_vision_observation(vision):
+    """Return ``(uses_details_contract, details_dict_or_none, error_or_none)``."""
+    from katrain.vision.service import VisionService
+
+    if vision is None:
+        return False, None, None
+    details_fn = getattr(vision, "get_board_observation_details", None)
+    instance_dict = getattr(vision, "__dict__", {})
+    legacy_patched_service = (
+        isinstance(vision, VisionService)
+        and "get_board_observation" in instance_dict
+        and "get_board_observation_details" not in instance_dict
+    )
+    if callable(details_fn) and not legacy_patched_service:
+        try:
+            details = details_fn()
+        except Exception as exc:
+            return True, None, exc
+        if isinstance(details, dict):
+            return True, details, None
+    obs_fn = getattr(vision, "get_board_observation", None)
+    if callable(obs_fn):
+        try:
+            board, seq = obs_fn()
+        except Exception as exc:
+            return False, None, exc
+        return False, {"board": board, "observation_seq": int(seq or 0), "frame_usable": True}, None
+    return False, None, None
+
+
+def _validate_physical_submission(
+    app: FastAPI,
+    vision,
+    session_id: str,
+    session,
+    row: int,
+    col: int,
+    color: int | str,
+    *,
+    expected_node_id: int | None = None,
+    expected_color: str | None = None,
+    fail_closed: bool = True,
+    binding_epoch: int | None = None,
+    expected_revision: int | None = None,
+    move_seq: int = 0,
+    require_observed: bool = False,
+    source_current=None,
+    conflict_id: str | None = None,
+    log=None,
+) -> _PhysicalValidationResult:
+    """Shared guard for poller-confirmed moves, review confirmations, and vision-sourced /api/move."""
+    from katrain.vision.service import VisionService
+    from katrain.vision.sync import game_state_stones_to_board
+    from katrain.web.core.move_validation import validate_physical_parent_board
+
+    color_num = 1 if color in (1, "B") else 2
+    color_player = "B" if color_num == 1 else "W"
+
+    if source_current is not None and not source_current():
+        return _PhysicalValidationResult(False, "source_stale", "Vision binding source changed")
+
+    if vision is None:
+        if require_observed:
+            return _PhysicalValidationResult(False, "vision_unavailable", "Vision service is unavailable")
+    else:
+        if (isinstance(vision, VisionService) or hasattr(vision, "bound_session_id") or require_observed) and getattr(
+            vision, "bound_session_id", None
+        ) != session_id:
+            return _PhysicalValidationResult(False, "vision_unbound", "Vision is not bound to this session")
+        if binding_epoch is not None and binding_epoch != 0:
+            actual_epoch = getattr(vision, "binding_epoch", None)
+            if actual_epoch is not None and actual_epoch != binding_epoch:
+                return _PhysicalValidationResult(False, "stale_binding", "Vision binding epoch changed")
+        if expected_revision is not None and (binding_epoch or isinstance(vision, VisionService)):
+            actual_rev = getattr(vision, "expected_revision", None)
+            if actual_rev is not None and actual_rev != expected_revision:
+                return _PhysicalValidationResult(False, "stale_revision", "Vision expected revision changed")
+        if conflict_id is not None:
+            status = getattr(vision, "_latest_status", None)
+            active_cid = getattr(status, "conflict_id", None)
+            if active_cid is not None and active_cid != conflict_id:
+                return _PhysicalValidationResult(False, "stale_conflict", "Conflict state has changed")
+
+    orchestrator = getattr(app.state, "physical_play", None)
+    if orchestrator is not None and (fail_closed or require_observed):
+        if getattr(orchestrator, "board_caught_up", True) is False:
+            return _PhysicalValidationResult(
+                False, "board_not_caught_up", "Physical board has not caught up with the digital game yet"
+            )
+
+    uses_details, details, obs_err = _read_vision_observation(vision)
+    if obs_err is not None:
+        if (uses_details and fail_closed) or require_observed:
+            return _PhysicalValidationResult(
+                False, "observation_unusable", f"Failed to read board observation: {obs_err}"
+            )
+        if log is not None:
+            log.warning(
+                "L0a presence re-check disabled: get_board_observation() raised — "
+                "submitting move col=%d row=%d WITHOUT the vanished-stone re-check",
+                col,
+                row,
+                exc_info=obs_err,
+            )
+        details = None
+
+    observed_raw = details.get("board") if details is not None else None
+    observed_seq = int(details.get("observation_seq", 0) or 0) if details is not None else 0
+    frame_usable = bool(details.get("frame_usable", False)) if details is not None else False
+    strict_observation = (uses_details and fail_closed) or require_observed
+
+    if strict_observation:
+        if details is None or not frame_usable:
+            return _PhysicalValidationResult(
+                False, "observation_unusable", "Camera observation frame is not usable", observed_seq=observed_seq
+            )
+        if observed_raw is None:
+            return _PhysicalValidationResult(
+                False, "observation_unusable", "No detected board observation available", observed_seq=observed_seq
+            )
+
+    observed_np = None
+    if observed_raw is not None:
+        try:
+            observed_np = np.asarray(observed_raw, dtype=int)
+            if observed_np.ndim != 2:
+                raise ValueError("observed board must be 2D")
+            cell_val = int(observed_np[row, col])
+        except (IndexError, TypeError, ValueError) as exc:
+            if strict_observation:
+                return _PhysicalValidationResult(
+                    False,
+                    "observation_unusable",
+                    f"Unreadable observed board: {exc}",
+                    observed_seq=observed_seq,
+                )
+            observed_np = None
+        else:
+            if strict_observation:
+                if cell_val == 0:
+                    return _PhysicalValidationResult(
+                        False,
+                        "stone_missing",
+                        "Stone not observed at target intersection",
+                        observed_seq=observed_seq,
+                    )
+                if cell_val != color_num:
+                    return _PhysicalValidationResult(
+                        False,
+                        "wrong_color",
+                        "Observed stone color does not match move color",
+                        observed_seq=observed_seq,
+                    )
+            elif move_seq > 0 and observed_seq > move_seq and cell_val == 0:
+                return _PhysicalValidationResult(
+                    False,
+                    "stone_missing",
+                    f"Observation {observed_seq} shows no stone at target cell",
+                    observed_seq=observed_seq,
+                )
+
+    # Lock order invariant: ALWAYS acquire session.lock BEFORE ai_ladder_commit_lock.
+    session_lock = getattr(session, "lock", None)
+    lock = session_lock if session_lock is not None else nullcontext()
+    katrain = getattr(session, "katrain", None)
+    ai_lock = getattr(katrain, "ai_ladder_commit_lock", None)
+    inner_lock = ai_lock if ai_lock is not None else nullcontext()
+
+    with lock, inner_lock:
+        if source_current is not None and not source_current():
+            return _PhysicalValidationResult(
+                False, "source_stale", "Vision binding source changed", observed_seq=observed_seq
+            )
+        try:
+            live_node_id, live_turn = _read_live_node_and_turn(session, log=log, fail_on_turn_error=strict_observation)
+        except Exception as exc:
+            return _PhysicalValidationResult(
+                False, "turn_unreadable", f"Failed to read live turn: {exc}", observed_seq=observed_seq
+            )
+
+        if expected_node_id is not None and (live_node_id is None or live_node_id != expected_node_id):
+            return _PhysicalValidationResult(
+                False,
+                "stale_node",
+                "Game position changed; confirmation is stale",
+                node_id=live_node_id,
+                live_turn=live_turn,
+                observed_seq=observed_seq,
+            )
+
+        if expected_color is not None and live_turn in ("B", "W") and live_turn != expected_color:
+            return _PhysicalValidationResult(
+                False,
+                "wrong_color",
+                f"Expected turn {live_turn}, got {expected_color}",
+                node_id=live_node_id,
+                live_turn=live_turn,
+                observed_seq=observed_seq,
+            )
+
+        if live_turn in ("B", "W") and live_turn != color_player:
+            return _PhysicalValidationResult(
+                False,
+                "not_your_turn",
+                f"Out of turn (expects {live_turn})",
+                node_id=live_node_id,
+                live_turn=live_turn,
+                observed_seq=observed_seq,
+            )
+
+        game = None if getattr(session, "game_type", None) == "pvp_lobby" else getattr(katrain, "game", None)
+        if (
+            observed_np is not None
+            and game is not None
+            and isinstance(getattr(game, "board_size", None), tuple)
+            and callable(getattr(game, "_validate_move_and_update_chains", None))
+            and (strict_observation or (frame_usable and int(observed_np[row, col]) == color_num))
+        ):
+            board_size = int(game.board_size[0])
+            if hasattr(game, "stones"):
+                stones = [[s.player, list(s.coords)] for s in game.stones]
+            elif callable(getattr(katrain, "get_state", None)):
+                stones = (katrain.get_state() or {}).get("stones", [])
+            else:
+                stones = []
+            expected_board = game_state_stones_to_board(stones, board_size)
+            parent_res = validate_physical_parent_board(
+                game,
+                expected_board,
+                observed_np,
+                row,
+                col,
+                color_num,
+                allow_opposite_extra=not fail_closed,
+            )
+            if not parent_res.ok:
+                return _PhysicalValidationResult(
+                    False,
+                    parent_res.reason,
+                    f"Physical parent board validation failed: {parent_res.reason}",
+                    node_id=live_node_id,
+                    live_turn=live_turn,
+                    observed_seq=observed_seq,
+                )
+
+    return _PhysicalValidationResult(
+        True,
+        "ok",
+        "ok",
+        node_id=live_node_id,
+        live_turn=live_turn,
+        observed_seq=observed_seq,
+    )
+
+
+async def submit_physical_review_move(
+    app: FastAPI,
+    session_id: str,
+    coords: list[int] | tuple[int, int],
+    *,
+    expected_node_id: int | None = None,
+    expected_color: str | None = None,
+    source: str = "vision_conflict_select",
+    user_id: int = 0,
+    current_user=None,
+    binding_epoch: int | None = None,
+    expected_revision: int | None = None,
+    observation_seq: int | None = None,
+    conflict_id: str | None = None,
+) -> dict:
+    """Unified manual review confirmation entry sharing the physical submission guard."""
+    from katrain.web.platforms.gateway import PlatformMoveRejectedError, is_platform_engine_session
+
+    manager = getattr(app.state, "session_manager", None)
+    if manager is None:
+        raise HTTPException(status_code=503, detail="Session manager not available")
+    session = _get_session_or_404(manager, session_id)
+
+    if getattr(getattr(session, "katrain", None), "game_type", None) == "pvp_local":
+        raise HTTPException(status_code=409, detail="Local games require /api/local/confirm")
+
+    if is_ai_ladder_ranked_session(session):
+        guard_ai_ladder_ranked_human_action(session, current_user, "review-confirm")
+        await _guard_ai_ladder_cloud_active(app, session, current_user)
+        guard_ranked_vision_binding(session, getattr(app.state, "ranked_vision_binding", None), "review-confirm")
+    elif current_user is not None:
+        owner_ids = _session_owner_ids(session)
+        if owner_ids and current_user.id not in owner_ids:
+            raise HTTPException(status_code=403, detail="review confirm is restricted to a session participant")
+
+    if len(coords) != 2:
+        raise HTTPException(status_code=400, detail="coords must be [col, row]")
+    col, gtp_row = int(coords[0]), int(coords[1])
+    board_size = _session_board_size(session)
+    if not (0 <= col < board_size and 0 <= gtp_row < board_size):
+        raise HTTPException(status_code=400, detail="Move coordinates out of bounds")
+    vr, vc = board_size - 1 - gtp_row, col
+
+    vision = getattr(app.state, "vision", None)
+    gateway = getattr(app.state, "platform_gateway", None)
+    is_pvp_lobby = getattr(session, "game_type", None) == "pvp_lobby"
+    is_platform_or_engine = bool(
+        gateway and (gateway.is_platform_game(session_id) or is_platform_engine_session(session))
+    )
+    is_ranked = is_ai_ladder_ranked_session(session)
+    fail_closed = is_platform_or_engine or is_pvp_lobby or is_ranked
+
+    move_player = _resolve_submission_player(session, expected_color)
+    color_num = 1 if move_player == "B" else 2
+    validation = _validate_physical_submission(
+        app,
+        vision,
+        session_id,
+        session,
+        vr,
+        vc,
+        color_num,
+        expected_node_id=expected_node_id,
+        expected_color=expected_color,
+        fail_closed=fail_closed,
+        binding_epoch=binding_epoch,
+        expected_revision=expected_revision,
+        move_seq=int(observation_seq or 0),
+        require_observed=True,
+        conflict_id=conflict_id,
+        log=logging.getLogger("katrain_web.vision"),
+    )
+    if not validation.ok:
+        raise HTTPException(status_code=409, detail=validation.detail)
+
+    effective_node_id = expected_node_id if expected_node_id is not None else validation.node_id
+
+    bridge = getattr(app.state, "pvp_box_bridge", None)
+    if bridge is not None and is_pvp_lobby:
+        from katrain.web.core.pvp_box_bridge import PvpBoxAuthError, PvpBoxRemoteError
+
+        orchestrator = getattr(app.state, "physical_play", None)
+        if getattr(orchestrator, "remote_disconnected", False) is True:
+            raise HTTPException(status_code=409, detail="Central PvP room is disconnected")
+        generation = app.state.box_sso.active_generation
+        room = bridge.rooms.for_local(generation, session_id)
+        if room is None or move_player != room.my_color:
+            raise HTTPException(status_code=409, detail="PvP room or color changed")
+        box_source = (
+            capture_vision_source(vision, session_id, session),
+            session,
+            binding_game_identity(session),
+            generation,
+            room,
+        )
+        try:
+            payload = await bridge.forward_move(generation, session_id, coords=[col, gtp_row])
+        except PvpBoxAuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except PvpBoxRemoteError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except httpx.HTTPStatusError as exc:
+            raise HTTPException(status_code=exc.response.status_code, detail=exc.response.text) from exc
+        state = _apply_pvp_box_state(app, session_id, payload["state"], source=box_source)
+        manager.broadcast_to_session(session_id, {"type": "game_update", "state": state})
+        return {"ok": True, "session_id": session_id, "state": state, "source": source}
+
+    if is_platform_or_engine:
+        effective_uid = current_user.id if current_user is not None else user_id
+        try:
+            await _call_gateway_play(
+                gateway,
+                session_id,
+                col,
+                gtp_row,
+                effective_uid,
+                expected_node_id=effective_node_id,
+                expected_color=move_player,
+            )
+            state = session.katrain.get_state()
+            session.last_state = state
+            tracker = getattr(app.state, "engine_recovery", None)
+            if tracker is not None:
+                tracker.on_success()
+            return {"ok": True, "session_id": session_id, "state": state, "source": source}
+        except PlatformMoveRejectedError as e:
+            if e.reason != "game_ended":
+                raise HTTPException(status_code=409, detail=str(e))
+            state = session.katrain.get_state()
+            session.last_state = state
+            await _record_platform_engine_game_off_request(session, app)
+            return {"ok": True, "session_id": session_id, "state": state, "source": source}
+
+    session_lock = getattr(session, "lock", None)
+    lock = session_lock if session_lock is not None else nullcontext()
+    with lock:
+        if is_ranked:
+            guard_ai_ladder_ranked_human_action(session, current_user, "review-confirm")
+        with getattr(session.katrain, "ai_ladder_commit_lock", nullcontext()):
+            live_node_id, live_turn = _read_live_node_and_turn(session)
+            if effective_node_id is not None and (live_node_id is None or live_node_id != effective_node_id):
+                raise HTTPException(status_code=409, detail="Game position changed; confirmation is stale")
+            if live_turn in ("B", "W") and live_turn != move_player:
+                raise HTTPException(status_code=409, detail=f"Out of turn (expects {live_turn})")
+            before = _terminal_of(session)
+            try:
+                session.katrain(
+                    "play",
+                    (col, gtp_row),
+                    guard=getattr(session, "mode", "play") != "research",
+                    expected_player=move_player,
+                )
+            except EndgameConflict as exc:
+                raise HTTPException(status_code=409, detail=ENDGAME_CONFLICT_DETAIL.get(exc.reason, str(exc))) from exc
+            end = _new_terminal(session, before)
+            state = session.katrain.get_state()
+            session.last_state = state
+
+    finish_ended = globals().get("_FINISH_ENDED_GAME_FN")
+    if end is not None and finish_ended is not None and not state.get("awaiting_count"):
+        await finish_ended(session, app, current_user, end)
+        state = session.katrain.get_state()
+        session.last_state = state
+
+    orchestrator = getattr(app.state, "physical_play", None)
+    if orchestrator is not None and hasattr(orchestrator, "binding_source"):
+        orchestrator.on_game_state(None, source=orchestrator.binding_source)
+    elif vision is not None:
+        publish_current_expected(vision, session_id, session, capture_vision_source(vision, session_id, session))
+    return {"ok": True, "session_id": session_id, "state": state, "source": source}
+
+
 async def _handle_confirmed_move(app: FastAPI, vision, session_id: str, move_data, log) -> float:
     """Own this confirmation only for the lifetime of its actual submission call."""
     from katrain.vision.service import VisionService
@@ -5656,62 +6318,52 @@ async def _submit_confirmed_move(
             return
         _rearm_detection()
 
-    # L0a: the stone must still be on the board when we commit. Measured on RK3562
-    # 2026-09-20: confirm -> submit is 0.45s median but was 3.02s for the O1 phantom,
-    # and that stone had already vanished from the observed board 1.46s before
-    # submission — nothing re-read the board in between.
-    #
-    # Cancelling needs a board reading from an observation STRICTLY NEWER than the one
-    # that confirmed this move. worker.py publishes status at 1 Hz, so the newest board
-    # we hold can predate the stone entirely; treating that as a disappearance would drop
-    # real moves. Everything that is not a newer-and-empty reading — no board, an
-    # observation no newer than the confirmation, an unreadable board — is "unknown", and
-    # unknown always submits.
-    observed_board = None
-    observed_seq = 0
-    try:
-        observed_board, observed_seq = vision.get_board_observation()
-    except Exception:
-        # a status read must never be able to break move submission — fail-open is
-        # deliberate. But a guard that silently disables itself is indistinguishable
-        # from a healthy one from the outside, which is exactly the failure shape this
-        # whole plan exists to fix (93 events over 510s on 2026-09-20, no trace). Announce it.
-        log.warning(
-            "L0a presence re-check disabled: get_board_observation() raised — "
-            "submitting move col=%d row=%d WITHOUT the vanished-stone re-check",
+    # L0a + shared physical/node/parent-board guard.
+    move_player = "B" if move_data.color == 1 else "W"
+    gateway = getattr(app.state, "platform_gateway", None)
+    is_pvp_lobby = getattr(session, "game_type", None) == "pvp_lobby"
+    is_ranked = is_ai_ladder_ranked_session(session)
+    is_platform_or_engine = bool(
+        gateway and (gateway.is_platform_game(session_id) or is_platform_engine_session(session))
+    )
+    fail_closed = is_ranked or is_pvp_lobby or is_platform_or_engine
+    move_expected_node_id = getattr(move_data, "expected_node_id", None)
+    move_seq = int(getattr(move_data, "observation_seq", 0))
+
+    validation = _validate_physical_submission(
+        app,
+        vision,
+        session_id,
+        session,
+        move_data.row,
+        move_data.col,
+        move_data.color,
+        expected_node_id=move_expected_node_id,
+        expected_color=move_player,
+        fail_closed=fail_closed,
+        binding_epoch=getattr(move_data, "binding_epoch", None),
+        expected_revision=getattr(move_data, "expected_revision", None),
+        move_seq=move_seq,
+        require_observed=False,
+        source_current=current,
+        log=log,
+    )
+    if not validation.ok:
+        if validation.reason in ("source_stale", "vision_unbound", "stale_binding", "stale_revision"):
+            return 0.0
+        log.info(
+            "Vision move rejected by physical guard (%s): col=%d row=%d color=%s — %s",
+            validation.reason,
             move_data.col,
             move_data.row,
-            exc_info=True,
+            move_player,
+            validation.detail,
         )
-        observed_board = None
-    move_seq = int(getattr(move_data, "observation_seq", 0))
-    # Both workers increment their counter to >=1 in the SAME loop iteration, BEFORE a
-    # confirmation can be stamped (worker.py:362/483, worker_inprocess.py:417/531) — so a
-    # move that actually went through a worker's confirm path always carries seq >= 1.
-    # seq == 0 means "never stamped" (e.g. a caller that builds a ConfirmedMove directly,
-    # bypassing the worker). Without a stamp there is no reference point: comparing against
-    # 0 would make ANY observation "newer", degrading this into the naive "is the cell
-    # empty right now?" check D1b rejects — on the 1 Hz subprocess worker the newest
-    # *published* board can predate the confirmation, and that would drop a real move.
-    # Better to submit a move we cannot re-check than to drop a real stone.
-    move_is_stamped = move_seq > 0
-    if observed_board is not None and move_is_stamped and observed_seq > move_seq:
-        try:
-            still_present = int(observed_board[move_data.row][move_data.col]) != 0
-        except (IndexError, TypeError, ValueError):
-            still_present = True  # unreadable board == unknown == let it through
-        if not still_present:
-            log.info(
-                "Vision move dropped: observation %d shows no stone at (row=%d,col=%d)",
-                observed_seq,
-                move_data.row,
-                move_data.col,
-            )
+        if validation.reason != "board_not_caught_up":
             _rearm_detection()
-            return 0.5
+        return 0.5
 
-    if is_ai_ladder_ranked_session(session):
-        move_player = "B" if move_data.color == 1 else "W"
+    if is_ranked:
         try:
             with session.lock:
                 if not current():
@@ -5738,32 +6390,25 @@ async def _submit_confirmed_move(
         return 0.0
 
     # Local authority can be ahead of its last broadcast (e.g. W16 committed
-    # while last_state still shows B15). Read its turn at the commit boundary;
-    # central mirrors and platform gateways retain their existing prechecks.
+    # while last_state still shows B15). Verify under session.lock -> ai_ladder_commit_lock.
     expected_player = (session.last_state or {}).get("player_to_move")
-    gateway = getattr(app.state, "platform_gateway", None)
-    if getattr(session, "game_type", None) != "pvp_lobby" and not (
-        gateway and (gateway.is_platform_game(session_id) or is_platform_engine_session(session))
-    ):
-        with session.katrain.ai_ladder_commit_lock:
-            if not current():
-                return 0.0
-            expected_player = session.katrain.next_player_to_move()
-    move_player = "B" if move_data.color == 1 else "W"
+    if not is_pvp_lobby and not is_platform_or_engine:
+        session_lock = getattr(session, "lock", None)
+        lock = session_lock if session_lock is not None else nullcontext()
+        with lock:
+            with getattr(session.katrain, "ai_ladder_commit_lock", nullcontext()):
+                if not current():
+                    return 0.0
+                expected_player = session.katrain.next_player_to_move()
     if expected_player and move_player != expected_player:
         log.info("Vision move %s out of turn (expects %s) — ignored", move_player, expected_player)
-        # Re-arm detection: the worker advanced its baseline when it emitted this
-        # move; a rejection produces no game update, so nothing would ever
-        # force_sync the baseline back and detection would stay silenced forever.
-        # Re-pushing the (unchanged) expected board triggers the worker's
-        # polluted-baseline re-sync, so the stone retries once the turn comes around.
         _rearm_detection()
         return 0.5
 
     move = vision_move_to_katrain(move_data.col, move_data.row, move_data.color, board_size=19)
     coords = (move.coords[0], move.coords[1])
     bridge = getattr(app.state, "pvp_box_bridge", None)
-    if bridge is not None and getattr(session, "game_type", None) == "pvp_lobby":
+    if bridge is not None and is_pvp_lobby:
         from katrain.web.core.pvp_box_bridge import PvpBoxAuthError, PvpBoxRemoteError
 
         orchestrator = getattr(app.state, "physical_play", None)
@@ -5804,55 +6449,20 @@ async def _submit_confirmed_move(
             if orchestrator is not None:
                 orchestrator.on_game_state(state, source=source)
         return 0.0
-    gateway = getattr(app.state, "platform_gateway", None)
-    if gateway and (gateway.is_platform_game(session_id) or is_platform_engine_session(session)):
-        # L0b: the `expected_player` check above reads session.last_state — a broadcast
-        # frame that can be stale by now. The local branch re-adjudicates inside the
-        # commit lock (guard=True/expected_player); this branch had no equivalent, and
-        # the gateway only serialises (ctx.is_pending) and checks legality. Re-read the
-        # live game. None (no game yet) falls through rather than refusing everything.
-        #
-        # Take ai_ladder_commit_lock (the same lock _do_play's guard=True/expected_player
-        # check takes, interface.py:1466), not session.lock — this is a live read of the
-        # same authority that check uses, serialised against every other committer of this
-        # game. What this buys: a live read immediately before the send below, correct as
-        # long as nothing introduces an `await` or a second committing thread between the
-        # two. What it does NOT buy: check-and-send is NOT atomic — `gateway.play_move` is
-        # `await`ed and therefore cannot be made while holding a threading lock, so a
-        # commit can still land in the gap between the read and the send. If someone adds
-        # an `await` here before the send, this guarantee breaks.
-        live_turn = None
-        try:
-            with session.katrain.ai_ladder_commit_lock:
-                if not current():
-                    return 0.0
-                live_turn = session.katrain.next_player_to_move()
-        except Exception:
-            # a turn read must never be able to break move submission — fail-open is
-            # deliberate. But a guard that silently disables itself is indistinguishable
-            # from a healthy one from the outside, which is exactly the failure shape
-            # this whole plan exists to fix. Announce it.
-            log.warning(
-                "L0b live-turn re-check disabled: next_player_to_move() raised — "
-                "submitting move %s col=%d row=%d to the platform gateway WITHOUT the "
-                "turn re-check",
-                move_player,
-                move_data.col,
-                move_data.row,
-                exc_info=True,
-            )
-            live_turn = None
-        if live_turn is not None and live_turn != move_player:
-            log.info(
-                "Vision move %s out of turn at commit (live turn %s) — ignored",
-                move_player,
-                live_turn,
-            )
-            _rearm_detection()
-            return 0.5
+
+    if is_platform_or_engine:
         game_id = gateway.get_game_id(session_id) or ""
+        effective_expected_node_id = move_expected_node_id if move_expected_node_id is not None else validation.node_id
         try:
-            await gateway.play_move(session_id, coords[0], coords[1], user_id=0)
+            await _call_gateway_play(
+                gateway,
+                session_id,
+                coords[0],
+                coords[1],
+                user_id=0,
+                expected_node_id=effective_expected_node_id,
+                expected_color=move_player,
+            )
         except PlatformMoveRejectedError as e:
             if not current():
                 return 0.0
@@ -5863,17 +6473,14 @@ async def _submit_confirmed_move(
                 if not current():
                     return 0.0
             if rearm:
-                _rearm_detection()
+                if e.reason not in ("pending", "uncertain_submission", "needs_resync"):
+                    _rearm_detection()
                 return 0.5
             return 0.0
         except Exception as gw_err:
             if not current():
                 return 0.0
             log.warning("Platform gateway rejected vision move: %s", gw_err)
-            # Non-PlatformMoveRejectedError exceptions (httpx errors, unexpected
-            # adapter bugs, ...) are tunnel/infra failures too — fold them into the
-            # "engine_error" bucket so they count toward the same bounded-retry
-            # episode instead of retrying forever (documented decision, Task 7).
             rearm = _apply_engine_recovery_outcome(
                 app, manager, session_id, game_id, coords, "engine_error", str(gw_err)
             )

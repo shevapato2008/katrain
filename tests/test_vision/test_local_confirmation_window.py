@@ -756,3 +756,143 @@ def test_stale_or_mismatched_completion_cannot_roll_back_the_authoritative_board
         worker_generation="worker",
     )
     assert np.array_equal(result._expected_np, original)
+
+
+def test_local_confirmation_allows_rapid_black_white_one_move_at_a_time_when_legal():
+    import asyncio
+    import threading
+    from katrain.core.game import BaseGame
+    from katrain.core.sgf_parser import Move
+    from katrain.vision.ipc import LocalWindowObservation
+    from katrain.web.core.local_confirmation import LocalConfirmationController
+    from katrain.web.models import LocalConfirmRequest
+
+    class LocalKatrain:
+        def __init__(self):
+            self.ai_ladder_commit_lock = threading.RLock()
+            self.game_type = "pvp_local"
+            self.local_geometry_paused = False
+            self.local_confirmation_in_progress = False
+            self.local_confirmation_state = {"status": "idle", "reason": None, "points": []}
+            self.game = BaseGame(self, game_properties={"SZ": 19, "RU": "japanese"}, bypass_config=True)
+            self.game.terminal = None
+
+        def config(self, *_):
+            return None
+
+        def clock_exhausted(self):
+            return False
+
+        def start_clock(self):
+            return True
+
+        def update_timer(self):
+            pass
+
+        def update_state(self):
+            pass
+
+        def __call__(self, command, coords=None, guard=False, expected_player=None):
+            if command == "play":
+                assert expected_player == self.game.current_node.next_player
+                self.game.play(Move(coords=coords, player=expected_player))
+
+    katrain = LocalKatrain()
+    session = SimpleNamespace(session_id="s-local", katrain=katrain, lock=threading.RLock())
+    controller = LocalConfirmationController(session)
+
+    rapid_board = board([(3, 3, 1), (4, 4, 2)])  # Black (3,15) + White (4,14) placed rapidly
+    completed_boards = []
+
+    class RapidWindowVision:
+        bound_session_id = "s-local"
+        supports_local_confirmation = True
+        local_confirmation_ready = True
+        local_confirmation_frames = 3
+
+        def __init__(self):
+            self._seq = 0
+            self._token = None
+            self._expected_color = 1
+
+        def open_local_window(self, token, expected_board, *, expected_node_id, expected_color, deadline_monotonic):
+            self._token = token
+            self._expected_color = expected_color
+            return True
+
+        def get_local_window_observation(self, token):
+            self._seq += 1
+            if self._expected_color == 1:
+                cand = ConfirmedMove(col=3, row=3, color=1, observation_seq=self._seq) if self._seq >= 2 else None
+            else:
+                cand = ConfirmedMove(col=4, row=4, color=2, observation_seq=self._seq)
+            return LocalWindowObservation(
+                token=token,
+                board=rapid_board.tolist(),
+                observation_seq=self._seq,
+                camera_seq=self._seq,
+                camera_ts=time.monotonic() + 10.0,
+                candidate=cand,
+                session_id="s-local",
+            )
+
+        def complete_local_window(self, token, accepted_board, *, expected_node_id):
+            completed_boards.append(np.asarray(accepted_board, dtype=int).copy())
+
+        def cancel_local_window(self, token):
+            pass
+
+    vision = RapidWindowVision()
+    controller.ready(katrain.game.game_id, "physical", vision)
+
+    def commit(coords, color):
+        katrain("play", coords=coords, guard=True, expected_player=color)
+
+    req_b = LocalConfirmRequest(
+        session_id="s-local",
+        expected_game_id=katrain.game.game_id,
+        expected_node_id=id(katrain.game.current_node),
+        color="B",
+        request_id="req-b",
+        input="physical",
+        action="move",
+    )
+    accepted_b = asyncio.run(controller.confirm(req_b, vision, commit))
+    assert accepted_b is True
+    assert katrain.game.current_node.depth == 1
+    assert katrain.game.current_node.move.coords == (3, 15)
+    assert len(completed_boards) == 1
+    assert completed_boards[0][3, 3] == 1 and completed_boards[0][4, 4] == 0
+
+    req_w = LocalConfirmRequest(
+        session_id="s-local",
+        expected_game_id=katrain.game.game_id,
+        expected_node_id=id(katrain.game.current_node),
+        color="W",
+        request_id="req-w",
+        input="physical",
+        action="move",
+    )
+    accepted_w = asyncio.run(controller.confirm(req_w, vision, commit))
+    assert accepted_w is True
+    assert katrain.game.current_node.depth == 2
+    assert katrain.game.current_node.move.coords == (4, 14)
+
+    # Same-color two stones must still be rejected as multiple_stones.
+    same_color_board = rapid_board.copy()
+    same_color_board[5, 5] = 1
+    same_color_board[6, 6] = 1
+    rapid_board[:] = same_color_board
+    req_bad = LocalConfirmRequest(
+        session_id="s-local",
+        expected_game_id=katrain.game.game_id,
+        expected_node_id=id(katrain.game.current_node),
+        color="B",
+        request_id="req-bad",
+        input="physical",
+        action="move",
+    )
+    accepted_bad = asyncio.run(controller.confirm(req_bad, vision, commit))
+    assert accepted_bad is False
+    assert katrain.local_confirmation_state["reason"] == "multiple_stones"
+    assert katrain.game.current_node.depth == 2

@@ -25,16 +25,22 @@ class LocalConfirmationConflict(Exception):
 
 def trial_board(game, coords, color):
     """Use the real rules on copied board/chains without creating a live SGF node."""
-    x, y = coords
+    return trial_sequence_board(game, [(coords, color)])
+
+
+def trial_sequence_board(game, moves):
+    """Apply a sequence of ``(coords, color)`` moves on a copied board/chains snapshot."""
     width, height = game.board_size
-    if not (0 <= x < width and 0 <= y < height):
-        raise IllegalMoveException("Outside board")
     trial = copy.copy(game)
     trial.board = [row[:] for row in game.board]
     trial.chains = [chain[:] for chain in game.chains]
     trial.prisoners = game.prisoners[:]
     trial.last_capture = game.last_capture[:]
-    trial._validate_move_and_update_chains(Move((x, y), player=color), ignore_ko=False)
+    for coords, color in moves:
+        x, y = coords
+        if not (0 <= x < width and 0 <= y < height):
+            raise IllegalMoveException("Outside board")
+        trial._validate_move_and_update_chains(Move((x, y), player=color), ignore_ko=False)
     return game_state_stones_to_board([[stone.player, list(stone.coords)] for stone in trial.stones], width)
 
 
@@ -249,7 +255,46 @@ class LocalConfirmationController:
                         continue
                     added = np.argwhere((expected == 0) & (board != 0))
                     points = [{"row": int(r), "col": int(c)} for r, c in added]
-                    if len(added) > 1:
+                    if len(added) == 2:
+                        my_num = 1 if request.color == "B" else 2
+                        opp_color = "W" if request.color == "B" else "B"
+                        opp_num = 2 if request.color == "B" else 1
+                        my_stones = [(int(r), int(c)) for r, c in added if int(board[r, c]) == my_num]
+                        opp_stones = [(int(r), int(c)) for r, c in added if int(board[r, c]) == opp_num]
+                        if len(my_stones) != 1 or len(opp_stones) != 1:
+                            reason = "multiple_stones"
+                        else:
+                            row, col = my_stones[0]
+                            opp_r, opp_c = opp_stones[0]
+                            my_coords = [col, expected.shape[0] - 1 - row]
+                            opp_coords = [opp_c, expected.shape[0] - 1 - opp_r]
+                            try:
+                                trial_sequence_board(katrain.game, [(my_coords, request.color)])
+                                after = trial_sequence_board(
+                                    katrain.game, [(my_coords, request.color), (opp_coords, opp_color)]
+                                )
+                                remaining = np.argwhere((expected != 0) & (after == 0) & (board != 0))
+                                remainder_free = board.copy()
+                                for r, c in remaining:
+                                    remainder_free[r, c] = 0
+                                if len(remaining) and np.array_equal(remainder_free, after):
+                                    reason = "capture_remaining"
+                                    points = [{"row": int(r), "col": int(c)} for r, c in remaining]
+                                elif not np.array_equal(board, after):
+                                    reason = "multiple_stones"
+                                else:
+                                    candidate = obs.candidate
+                                    if candidate is not None and (candidate.row, candidate.col, candidate.color) == (
+                                        row,
+                                        col,
+                                        my_num,
+                                    ):
+                                        coords = my_coords
+                                        break
+                                    reason = "timeout"
+                            except IllegalMoveException:
+                                reason = "multiple_stones"
+                    elif len(added) > 2:
                         reason = "multiple_stones"
                     elif not len(added):
                         if np.array_equal(board, expected):

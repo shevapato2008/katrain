@@ -16,7 +16,7 @@ from katrain.web.core.ranked_session_guard import (
     guard_ranked_vision_binding,
     is_ai_ladder_ranked_session,
 )
-from katrain.web.models import User
+from katrain.web.models import User, VisionReviewConfirmRequest, VisionReviewResampleRequest
 from katrain.vision.service import VisionService, binding_game_identity
 from katrain.web.core.physical_play_orchestrator import capture_vision_source, publish_current_expected
 
@@ -199,11 +199,32 @@ async def vision_stream(request: Request):
 
 @router.get("/detected-board")
 async def get_detected_board(request: Request):
-    """Return the latest detected board state as a 19x19 matrix."""
+    """Return the latest detected board state and camera frame identity metadata."""
     vision = _get_vision(request)
-    vision.refresh_status()
+    details_fn = getattr(vision, "get_board_observation_details", None)
+    if callable(details_fn):
+        details = details_fn()
+        if isinstance(details, dict):
+            return {
+                "board": details.get("board"),
+                "observation_seq": int(details.get("observation_seq", 0) or 0),
+                "camera_stream_generation": int(details.get("camera_stream_generation", 0) or 0),
+                "camera_frame_seq": int(details.get("camera_frame_seq", 0) or 0),
+                "camera_frame_ts": float(details.get("camera_frame_ts", 0.0) or 0.0),
+                "frame_usable": bool(details.get("frame_usable", False)),
+            }
+    if callable(getattr(vision, "refresh_status", None)):
+        vision.refresh_status()
     board = vision.get_detected_board()
-    return {"board": board}
+    status = getattr(vision, "_latest_status", None)
+    return {
+        "board": board,
+        "observation_seq": int(getattr(status, "observation_seq", 0) or 0),
+        "camera_stream_generation": int(getattr(status, "camera_stream_generation", 0) or 0),
+        "camera_frame_seq": int(getattr(status, "camera_frame_seq", 0) or 0),
+        "camera_frame_ts": float(getattr(status, "camera_frame_ts", 0.0) or 0.0),
+        "frame_usable": bool(getattr(status, "frame_usable", False)),
+    }
 
 
 @router.post("/pose-lock/confirm")
@@ -620,3 +641,46 @@ async def cancel_engine_move(
     if orchestrator is not None:
         orchestrator.enter_awaiting_removal(episode.coords)
     return {"ok": True, "awaiting_removal": True}
+
+
+@router.post("/review/confirm")
+async def confirm_review_move(
+    request: Request,
+    body: VisionReviewConfirmRequest,
+    current_user: User | None = Depends(get_current_user_optional),
+):
+    """Unified manual review confirmation sharing the server physical submission guard."""
+    from katrain.web.server import submit_physical_review_move
+
+    _get_vision(request)
+    user_id = current_user.id if current_user is not None else 0
+    return await submit_physical_review_move(
+        request.app,
+        body.session_id,
+        body.coords,
+        expected_node_id=body.expected_node_id,
+        expected_color=body.expected_color,
+        source=body.source,
+        user_id=user_id,
+        current_user=current_user,
+        binding_epoch=body.binding_epoch,
+        expected_revision=body.expected_revision,
+        observation_seq=body.observation_seq,
+        conflict_id=body.conflict_id,
+    )
+
+
+@router.post("/review/resample")
+async def resample_review_conflict(
+    request: Request,
+    body: VisionReviewResampleRequest | None = None,
+):
+    """Clear active move-conflict state and resample from fresh frames."""
+    vision = _get_vision(request)
+    if body is not None and body.session_id is not None:
+        if getattr(vision, "bound_session_id", None) != body.session_id:
+            raise HTTPException(status_code=409, detail="Vision is not bound to this session")
+    resample = getattr(vision, "resample_conflict", None)
+    if callable(resample):
+        resample()
+    return {"ok": True}

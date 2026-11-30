@@ -99,9 +99,10 @@ class TestGatewayPlayMove:
     async def test_platform_move_exception(self, setup):
         gateway, pm, sm, adapter, ctx = setup
         adapter.submit_move = AsyncMock(side_effect=ConnectionError("network"))
-        with pytest.raises(PlatformMoveRejectedError, match="network"):
+        with pytest.raises(PlatformMoveRejectedError, match="network") as exc_info:
             await gateway.play_move("session-1", 3, 3, user_id=1)
-        assert ctx.pending_action is None
+        assert exc_info.value.reason == "uncertain_submission"
+        assert ctx.is_pending and ctx.needs_resync
 
     @pytest.mark.asyncio
     async def test_reject_while_pending(self, setup):
@@ -328,4 +329,70 @@ async def test_real_engine_gateway_flushes_committed_turn_or_terminal_before_rel
         assert orch.PAUSE_REASON_GAME_OVER in orch._pause_reasons
     else:
         assert expected.data["board"][3][4] == 2
+    await orch.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ogs_gateway_rejects_stale_expected_node_or_wrong_expected_color():
+    app, session, vision, orch, pm, adapter, ctx = bound_vision_gateway("ogs")
+    gateway = app.state.platform_gateway
+    current_node_id = id(session.katrain.game.current_node)
+
+    with pytest.raises(PlatformMoveRejectedError) as stale_exc:
+        await gateway.play_move("s", 3, 3, user_id=7, expected_node_id=current_node_id + 1, expected_color="B")
+    assert stale_exc.value.reason == "stale_node"
+    assert not ctx.is_pending
+    assert adapter.sent == []
+
+    with pytest.raises(PlatformMoveRejectedError) as color_exc:
+        await gateway.play_move("s", 3, 3, user_id=7, expected_node_id=current_node_id, expected_color="W")
+    assert color_exc.value.reason == "wrong_color"
+    assert not ctx.is_pending
+    assert adapter.sent == []
+    await orch.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_generic_platform_timeout_keeps_pending_and_sets_needs_resync_preventing_duplicate_send():
+    app, session, vision, orch, pm, adapter, ctx = bound_vision_gateway("fox")
+    gateway = app.state.platform_gateway
+    adapter.submit_move = AsyncMock(side_effect=TimeoutError("remote timeout"))
+
+    with pytest.raises(PlatformMoveRejectedError) as first_exc:
+        await gateway.play_move("s", 3, 3, user_id=7)
+
+    assert first_exc.value.reason == "uncertain_submission"
+    assert ctx.is_pending is True
+    assert ctx.needs_resync is True
+    assert session.katrain.game.current_node.depth == 0
+    assert adapter.submit_move.await_count == 1
+
+    with pytest.raises(PlatformMoveRejectedError) as second_exc:
+        await gateway.play_move("s", 3, 3, user_id=7)
+
+    assert second_exc.value.reason == "pending"
+    assert adapter.submit_move.await_count == 1
+    await orch.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_generic_platform_false_without_safe_snapshot_keeps_pending_and_sets_needs_resync():
+    app, session, vision, orch, pm, adapter, ctx = bound_vision_gateway("fox")
+    gateway = app.state.platform_gateway
+    adapter.submit_move = AsyncMock(return_value=False)
+    adapter.fetch_game_snapshot = AsyncMock(side_effect=RuntimeError("snapshot unreachable"))
+
+    with pytest.raises(PlatformMoveRejectedError) as first_exc:
+        await gateway.play_move("s", 3, 3, user_id=7)
+
+    assert first_exc.value.reason == "uncertain_submission"
+    assert ctx.is_pending is True
+    assert ctx.needs_resync is True
+    adapter.fetch_game_snapshot.assert_awaited_once_with("g")
+
+    with pytest.raises(PlatformMoveRejectedError) as second_exc:
+        await gateway.play_move("s", 3, 3, user_id=7)
+
+    assert second_exc.value.reason == "pending"
+    assert adapter.submit_move.await_count == 1
     await orch.shutdown()

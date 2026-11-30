@@ -1084,6 +1084,31 @@ describe('GamePage', () => {
     expect(await screen.findByRole('button', { name: /采纳为我的落子/ })).toBeEnabled();
   });
 
+  it('can leave a physical board mismatch even when resignation fails', async () => {
+    mockIsVisionEnabled = true;
+    mockGameState = makeGameState({ players_info: aiVsHuman, end_result: null });
+    mockSyncEvents = [{ seq: 1, type: 'illegal_change', data: { positions: [[16, 5, 2]], missing: [[14, 4, 2]] } }];
+    mockHandleAction.mockRejectedValueOnce(new Error('platform disconnected'));
+    renderPage();
+    const exitMismatch = async () => {
+      const mismatch = await screen.findByRole('dialog', { name: '盘面与对局不一致' });
+      fireEvent.click(within(mismatch).getByRole('button', { name: '退出对局' }));
+      return screen.findByRole('dialog', { name: /认输并退出/ });
+    };
+
+    const firstExit = await exitMismatch();
+    expect(screen.queryByRole('dialog', { name: '盘面与对局不一致' })).toBeNull();
+    fireEvent.click(within(firstExit).getByRole('button', { name: '取消' }));
+    expect(mockHandleAction).not.toHaveBeenCalled();
+
+    const secondExit = await exitMismatch();
+    fireEvent.click(within(secondExit).getByRole('button', { name: '认输并退出' }));
+    expect(await within(secondExit).findByText('认输没成')).toBeInTheDocument();
+    fireEvent.click(within(secondExit).getByRole('button', { name: '先离开，不认输' }));
+    expect(await screen.findByText('PLAY_PAGE')).toBeInTheDocument();
+    expect(mockHandleAction).toHaveBeenCalledExactlyOnceWith('resign');
+  });
+
   describe('Board-loss consolidation — escalation + board_lost never both render (B1.4)', () => {
     it('suppresses the VisionSyncOverlay board-lost modal while the escalation dialog is up', async () => {
       vi.useFakeTimers();

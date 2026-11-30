@@ -31,6 +31,8 @@ import {
 interface VisionSyncOverlayProps {
   syncEvents: VisionSyncEvent[];
   onDismiss?: () => void;
+  onExit?: () => void;
+  exitConfirmationOpen?: boolean;
   sessionId: string | null;
   gameId?: string | null;
   onRefreshState?: (verified: VisionRecoveryIdentity) => Promise<RecoveryRefreshResult>;
@@ -81,7 +83,7 @@ const TOAST_MAP: Partial<Record<SyncEventType, ToastConfig>> = {
 // Component
 // ---------------------------------------------------------------------------
 
-const VisionSyncOverlay = ({ syncEvents, onDismiss, onAttentionChange, sessionId, gameId = null, onRefreshState, boardSize, playerToMove, currentNodeId, platformPendingStone = null, suppressBoardLost = false }: VisionSyncOverlayProps) => {
+const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen = false, onAttentionChange, sessionId, gameId = null, onRefreshState, boardSize, playerToMove, currentNodeId, platformPendingStone = null, suppressBoardLost = false }: VisionSyncOverlayProps) => {
   const { t } = useTranslation();
   const { speak, stop } = useVoice();
 
@@ -385,12 +387,12 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onAttentionChange, sessionId
       </Snackbar>
 
       {/* ---- Capture guide (blocking) ---- */}
-      {recovery.blocking?.kind === 'capture' && (
+      {!exitConfirmationOpen && recovery.blocking?.kind === 'capture' && (
         <CaptureGuide positions={recovery.blocking.positions} />
       )}
 
       {/* ---- Board mismatch dialog (blocking, diff + restore checklist) ---- */}
-      {recovery.blocking?.kind === 'mismatch' && (
+      {!exitConfirmationOpen && recovery.blocking?.kind === 'mismatch' && (
         <BoardMismatchDialog
           open
           positions={recovery.blocking.positions}
@@ -402,11 +404,12 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onAttentionChange, sessionId
           pending={checkState.pending}
           error={checkState.error}
           onNotStone={handleMismatchNotStone}
+          onExit={onExit}
         />
       )}
 
       {/* ---- Ambiguous move confirmation card ---- */}
-      {recovery.blocking?.kind === 'stone' && (
+      {!exitConfirmationOpen && recovery.blocking?.kind === 'stone' && (
         <AmbiguousMoveCard
           row={recovery.blocking.row}
           col={recovery.blocking.col}
@@ -422,7 +425,7 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onAttentionChange, sessionId
       {/* ---- Board lost dialog (blocking, after 10s) ----
           suppressBoardLost short-circuits visibility only — the 10s timer/state machine
           above keeps running so it reflects reality once the higher-priority surface clears. */}
-      {boardLostOpen && !suppressBoardLost && recovery.blocking === null && (
+      {!exitConfirmationOpen && boardLostOpen && !suppressBoardLost && recovery.blocking === null && (
         <Dialog open maxWidth="xs" fullWidth className="kiosk-game-side-dialog">
           <DialogTitle sx={{ textAlign: 'center', color: 'error.main' }}>
             {t("棋盘检测异常", "棋盘检测异常")}</DialogTitle>

@@ -23,13 +23,14 @@ interface Props {
   onAdoptObserved: (x: number, y: number) => void; // 采纳观测（单子且轮到该色时）
   onRestored: () => void; // 恢复完成 → visionResetSync
   onNotStone: (row: number, col: number) => void;
+  onExit?: () => void;
   pending?: boolean;
   error?: string | null;
 }
 
 
 
-const BoardMismatchDialog = ({ open, positions, missing, boardSize, playerToMove, onAdoptObserved, onRestored, onNotStone, pending = false, error = null }: Props) => {
+const BoardMismatchDialog = ({ open, positions, missing, boardSize, playerToMove, onAdoptObserved, onRestored, onNotStone, onExit, pending = false, error = null }: Props) => {
   const { t } = useTranslation();
   const colorName = (c: number) => c === 1 ? t('Black', '黑') : t('White', '白');
   const adoptable =
@@ -37,7 +38,14 @@ const BoardMismatchDialog = ({ open, positions, missing, boardSize, playerToMove
     ((playerToMove === 'B' && positions[0][2] === 1) || (playerToMove === 'W' && positions[0][2] === 2));
   return (
     <Dialog open={open} maxWidth="xs" fullWidth className="kiosk-game-side-dialog">
-      <DialogTitle>{t('Board mismatch', '盘面与对局不一致')}</DialogTitle>
+      <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+        <DialogTitle sx={{ minWidth: 0 }}>{t('Board mismatch', '盘面与对局不一致')}</DialogTitle>
+        {onExit && <Button color="error" variant="outlined"
+          sx={{ mt: 1, mr: 2, px: 1, flexShrink: 0, whiteSpace: 'nowrap', fontSize: '1rem', minHeight: 44 }}
+          onClick={onExit}>
+          {t('game:exit_game', '退出对局')}
+        </Button>}
+      </Box>
       <DialogContent>
         {error && <Alert severity="error" sx={{ mb: 1 }}>{error}</Alert>}
         <Typography variant="body2">{t('game:mismatch_check_point', '请看左侧紫圈标出的交叉点，再核对实体棋盘。')}</Typography>

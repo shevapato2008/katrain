@@ -1210,6 +1210,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
 
   const handleExit = () => {
     if (!isGameOver) {
+      setResignError(null);
       setShowExitConfirm(true);
     } else {
       navigate(gameState.game_type === 'ai_ladder_ranked' ? '/kiosk/play/ai/setup/ranked'
@@ -1920,6 +1921,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
       ) : (
         <Dialog open={showExitConfirm} onClose={() => setShowExitConfirm(false)} className="kiosk-game-side-dialog">
           <DialogTitle>{exitResignTitle}</DialogTitle>
+          {resignError && <DialogContent><Alert severity="error">{resignError}</Alert></DialogContent>}
           <DialogActions>
             <Button onClick={() => setShowExitConfirm(false)}>{t('Cancel', '取消')}</Button>
             <Button data-testid="exit-leave-keep" onClick={() => {
@@ -1945,7 +1947,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
                 navigate(onlineGame ? onlineHome : '/kiosk/play');
               }}
             >
-              {t('Exit', '退出')}
+              {t('resign_and_exit', '认输并退出')}
             </Button>
           </DialogActions>
         </Dialog>
@@ -2016,6 +2018,8 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
       {physicalPlay && !isGameOver && !localConfirmationLayout && (
         <VisionSyncOverlay
           syncEvents={visionSync.syncEvents}
+          onExit={handleExit}
+          exitConfirmationOpen={showExitConfirm}
           sessionId={sessionId ?? null}
           gameId={session.gameState?.game_id ?? null}
           onRefreshState={session.refreshStateForRecovery}
@@ -2098,7 +2102,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
           ? t('game:timeout_not_delivered', '超时判定没有送达，请检查连接后重新进入这一局')
           : timeoutError ? failureLine(t('game:timeout_failed', '超时判定没有完成'), timeoutError.reason, t) : null}</Alert>
       </Snackbar>
-      <Snackbar className="kiosk-game-toast" open={!!resignError} autoHideDuration={5000} onClose={() => setResignError(null)}>
+      <Snackbar className="kiosk-game-toast" open={!!resignError && !showExitConfirm} autoHideDuration={5000} onClose={() => setResignError(null)}>
         <Alert severity="error" onClose={() => setResignError(null)}>{resignError}</Alert>
       </Snackbar>
 

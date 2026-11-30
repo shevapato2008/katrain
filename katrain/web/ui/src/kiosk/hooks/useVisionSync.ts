@@ -15,6 +15,7 @@ export type SyncEventType =
   | 'degraded'
   | 'board_reacquired'
   | 'ambiguous_stone'
+  | 'move_conflict'
   | 'capture_pending'
   | 'captures_cleared'
   | 'illegal_change'

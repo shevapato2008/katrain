@@ -1,5 +1,5 @@
 import { interpolate } from '../../utils/interpolate';
-import { Button, Dialog, DialogActions, DialogContent, DialogTitle, Typography } from '@mui/material';
+import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, Typography } from '@mui/material';
 import { useTranslation } from '../../../hooks/useTranslation';
 import { rcToGtpLabel, rcToXy } from './BoardMismatchDialog';
 
@@ -17,11 +17,28 @@ interface Props {
   unbacked?: boolean;
   /** Original physical coordinate when a one-point relocation was identified. */
   from?: [number, number];
-  onConfirm: (x: number, y: number) => void; // 确认 → API.playMove
+  onConfirm: (x: number, y: number) => void; // 确认 → API.visionConfirmReviewMove / API.playMove
   onIgnore: () => void;
+  onResample?: () => void;
+  onExit?: () => void;
+  pending?: boolean;
+  error?: string | null;
 }
 
-const AmbiguousMoveCard = ({ row, col, boardSize, color, unbacked, from, onConfirm, onIgnore }: Props) => {
+const AmbiguousMoveCard = ({
+  row,
+  col,
+  boardSize,
+  color,
+  unbacked,
+  from,
+  onConfirm,
+  onIgnore,
+  onResample,
+  onExit,
+  pending = false,
+  error = null,
+}: Props) => {
   const { t } = useTranslation();
   const point = rcToGtpLabel(row, col, boardSize);
   const stoneLabel = color === 1
@@ -36,19 +53,33 @@ const AmbiguousMoveCard = ({ row, col, boardSize, color, unbacked, from, onConfi
       .replace('{from}', rcToGtpLabel(from[0], from[1], boardSize))
       .replace('{to}', point)
     : null;
+  const titleText = unbacked ? (
+    relocationText ?? (who
+      ? interpolate(t("{who}{value2}", "{who}{value2}"), { who: who, value2: t('vision:offcenter_at', ' 子没放正') })
+      : t('vision:offcenter_plain', '这颗子没放正'))
+  ) : (
+    interpolate(t("{value1} {point}", "{value1} {point}"), { value1: t('Possible move detected at', '检测到疑似落子于'), point: point })
+  );
 
   return (
     <Dialog open maxWidth="xs" fullWidth className="kiosk-game-side-dialog">
-      <DialogTitle>
-        {unbacked ? (
-          relocationText ?? (who
-            ? interpolate(t("{who}{value2}", "{who}{value2}"), { who: who, value2: t('vision:offcenter_at', ' 子没放正') })
-            : t('vision:offcenter_plain', '这颗子没放正'))
-        ) : (
-          interpolate(t("{value1} {point}", "{value1} {point}"), { value1: t('Possible move detected at', '检测到疑似落子于'), point: point })
-        )}
-      </DialogTitle>
+      {onExit ? (
+        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <DialogTitle sx={{ minWidth: 0 }}>{titleText}</DialogTitle>
+          <Button
+            color="error"
+            variant="outlined"
+            sx={{ mt: 1, mr: 2, px: 1, flexShrink: 0, whiteSpace: 'nowrap', fontSize: '1rem', minHeight: 44 }}
+            onClick={onExit}
+          >
+            {t('game:exit_game', '退出对局')}
+          </Button>
+        </Box>
+      ) : (
+        <DialogTitle>{titleText}</DialogTitle>
+      )}
       <DialogContent>
+        {error && <Alert severity="error" sx={{ mb: 1 }}>{error}</Alert>}
         {unbacked && !relocationText && (
           <Typography variant="body2" color="text.secondary">
             {/* 说清楚**该做什么**,而不只是报告出了什么事。位置要给 —— 满盘时
@@ -60,13 +91,18 @@ const AmbiguousMoveCard = ({ row, col, boardSize, color, unbacked, from, onConfi
       <DialogActions>
         {/* 摆偏那一档里「确认落子」仍然留着:用户可能就是想下在那儿,懒得挪子。
             但它不再是唯一的出口,也不再是那句唯一的话。 */}
-        <Button variant="contained" onClick={() => { const { x, y } = rcToXy(row, col, boardSize); onConfirm(x, y); }}>
+        <Button variant="contained" disabled={pending} onClick={() => { const { x, y } = rcToXy(row, col, boardSize); onConfirm(x, y); }}>
           {unbacked ? interpolate(t("{value1} {point}", "{value1} {point}"), { value1: t('vision:play_here_anyway', '就下在'), point: point }) : t('Confirm', '确认落子')}
         </Button>
+        {onResample && (
+          <Button variant="outlined" disabled={pending} onClick={onResample}>
+            {t('vision:resample', '重新识别')}
+          </Button>
+        )}
         {/* 「忽略」说的是「这次别管」,下次照样弹。用户真正在回答的是一个事实问题:
             那一格到底有没有子。说成「不是落子」,这一按就变成一条可以拿去用的证据 ——
             后端存下那一格此刻的像素,只要它还长成那样就不再被识别成子。 */}
-        <Button onClick={onIgnore}>
+        <Button disabled={pending} onClick={onIgnore}>
           {unbacked ? t('vision:offcenter_dismiss', '我挪一下') : t('vision:not_a_stone', '不是落子')}
         </Button>
       </DialogActions>

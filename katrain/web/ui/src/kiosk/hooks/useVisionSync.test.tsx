@@ -69,3 +69,25 @@ it.each([null, 'a'])('routes sessionless monitor events only to a sessionless co
   act(() => Socket.instances[0].onmessage?.({data:JSON.stringify({type:'move_pending',data:{},sessionless:true})}));
   expect(result.current.latestEvent?.type ?? null).toBe(sessionId === null ? 'move_pending' : null);
 });
+it('receives move_conflict metadata and clears it on game replacement', async () => {
+  vi.stubGlobal('WebSocket', Socket);
+  const { result, rerender } = renderHook(({ game }) => useVisionSync('a', undefined, game), { initialProps: { game: 'one' } });
+  await act(async () => {});
+  const payload = {
+    conflict_id: 'cf-9',
+    candidates: [[8, 4, 1], [2, 13, 1]],
+    color: 1,
+    expected_node_id: 12,
+    binding_epoch: 3,
+    expected_revision: 8,
+    observation_seq: 55,
+  };
+  act(() => Socket.instances[0].onmessage?.({
+    data: JSON.stringify({ type: 'move_conflict', data: payload, session_id: 'a', game_id: 'one' }),
+  }));
+  expect(result.current.latestEvent?.type).toBe('move_conflict');
+  expect(result.current.latestEvent?.data).toEqual(payload);
+  rerender({ game: 'two' });
+  await act(async () => {});
+  expect(result.current.latestEvent).toBeNull();
+});

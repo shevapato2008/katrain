@@ -598,6 +598,40 @@ export interface VisionRecoveryIdentity {
   current_node_id: number;
 }
 
+export interface VisionReviewConfirmPayload {
+  session_id: string;
+  coords: [number, number];
+  expected_node_id?: number | null;
+  expected_color?: 'B' | 'W' | null;
+  source?: string;
+  binding_epoch?: number | null;
+  expected_revision?: number | null;
+  observation_seq?: number | null;
+  conflict_id?: string | null;
+}
+
+export interface VisionReviewConfirmResponse {
+  ok: boolean;
+  session_id: string;
+  state?: GameState;
+  source?: string;
+  game_ended?: boolean;
+}
+
+export interface VisionReviewResamplePayload {
+  session_id?: string | null;
+  conflict_id?: string | null;
+}
+
+export interface VisionDetectedBoardResponse {
+  board: number[][];
+  observation_seq?: number;
+  camera_stream_generation?: number;
+  camera_frame_seq?: number;
+  camera_frame_ts?: number;
+  frame_usable?: boolean;
+}
+
 export type RecoveryRefreshResult = 'applied' | 'already-current' | 'superseded';
 
 export const API = {
@@ -889,8 +923,12 @@ export const API = {
     apiPost("/api/v1/vision/expected-board", { board }),
   // 摄像头此刻看到的整盘(识别坐标)。摆谱「摆好了，继续」拿它当 setup 目标 —— 整盘逐子精确匹配
   // 在中后盘可能被一颗认不稳的子卡住,按现状接着摆是唯一不改后端的出口。
-  visionDetectedBoard: (): Promise<{ board: number[][] }> =>
+  visionDetectedBoard: (): Promise<VisionDetectedBoardResponse> =>
     fetch("/api/v1/vision/detected-board").then(r => r.json()),
+  visionConfirmReviewMove: (payload: VisionReviewConfirmPayload, token?: string): Promise<VisionReviewConfirmResponse> =>
+    apiPost("/api/v1/vision/review/confirm", payload, token),
+  visionResampleReview: (payload?: VisionReviewResamplePayload, token?: string): Promise<{ ok: boolean }> =>
+    apiPost("/api/v1/vision/review/resample", payload ?? {}, token),
   // Task 9: engine-move recovery dialog actions. 200 {ok:false, recovery_token} is a
   // normal "failed again" outcome (NOT an HTTP error); a 409 (stale/consumed token) DOES
   // reject via apiPost's !response.ok throw — callers treat that as "recovery expired".

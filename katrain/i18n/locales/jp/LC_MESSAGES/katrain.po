@@ -3915,8 +3915,7 @@ msgid "grade:sel_bad"
 msgstr "第 {n} 手 {m} · {s} · {g} · {x} 目損"
 
 msgid "grade:sel_brilliant"
-msgstr ""
-"第 {n} 手 {m} · {s} · 妙手度 {k} —— AIの初期選択確率はわずか {p}%、深く読み進めた後に第一候補となった手"
+msgstr "第 {n} 手 {m} · {s} · 妙手度 {k} —— AIの初期選択確率はわずか {p}%、深く読み進めた後に第一候補となった手"
 
 msgid "grade:truncated_plot"
 msgstr "各手番につき最大 {k} 件まで表示、ほかに {n} 件は未表示"
@@ -13816,3 +13815,21 @@ msgstr "レポートの作成は開始されていません。アカウントを
 
 msgid "membership:report_access_account"
 msgstr "アカウントを確認"
+
+msgid "vision:move_conflict_title"
+msgstr "複数の候補手が検出されました"
+
+msgid "vision:move_conflict_hint"
+msgstr "実盤を確認して正しい着手点を選ぶか、遮りを取り除いて再認識してください。"
+
+msgid "vision:move_conflict_select_hint"
+msgstr "先に候補点を1つ選んでください"
+
+msgid "vision:resample"
+msgstr "再認識"
+
+msgid "vision:review_confirm_failed"
+msgstr "着手の確認に失敗しました。盤面を確認するか再認識してください"
+
+msgid "vision:review_resample_failed"
+msgstr "再認識に失敗しました。もう一度お試しください"

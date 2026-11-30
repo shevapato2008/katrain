@@ -13780,3 +13780,21 @@ msgstr "報告尚未開始，請查看帳戶狀態後重試。"
 
 msgid "membership:report_access_account"
 msgstr "查看帳戶"
+
+msgid "vision:move_conflict_title"
+msgstr "偵測到多個候選落子"
+
+msgid "vision:move_conflict_hint"
+msgstr "請核對實體棋盤並點選這一手的真實落點，或移開遮擋後重新辨識。"
+
+msgid "vision:move_conflict_select_hint"
+msgstr "請先選擇一個候選點位"
+
+msgid "vision:resample"
+msgstr "重新辨識"
+
+msgid "vision:review_confirm_failed"
+msgstr "落子確認未通過，請重新核對或重新辨識"
+
+msgid "vision:review_resample_failed"
+msgstr "重新辨識失敗，請再試一次"

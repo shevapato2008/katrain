@@ -11,6 +11,8 @@ const mocks = vi.hoisted(() => ({
   visionVerifySync: vi.fn(),
   refreshState: vi.fn(),
   visionDenyStone: vi.fn().mockResolvedValue(undefined),
+  visionConfirmReviewMove: vi.fn().mockResolvedValue({ ok: true }),
+  visionResampleReview: vi.fn().mockResolvedValue({ ok: true }),
   translate: vi.fn((_key: string, fallback?: string) => fallback ?? ''),
   voiceSpeak: vi.fn(),
   voiceStop: vi.fn(),
@@ -343,7 +345,7 @@ describe('VisionSyncOverlay recovery presentation', () => {
     expect(screen.getByText('盘面与对局不一致')).toBeInTheDocument();
   });
 
-  it('turns an adjacent same-colour mismatch into a targeted relocation dialog', () => {
+  it('turns an adjacent same-colour mismatch into a targeted relocation dialog and routes confirm through review API', async () => {
     render(
       <VisionSyncOverlay
         {...props}
@@ -355,7 +357,14 @@ describe('VisionSyncOverlay recovery presentation', () => {
     expect(screen.queryByText('盘面与对局不一致')).toBeNull();
     expect(dialogCount()).toBe(1);
     fireEvent.click(screen.getByRole('button', { name: '就下在 F1' }));
-    expect(mocks.playMove).toHaveBeenCalledWith('session-1', { x: 5, y: 0 });
+    await waitFor(() => expect(mocks.visionConfirmReviewMove).toHaveBeenCalledWith({
+      session_id: 'session-1',
+      coords: [5, 0],
+      expected_node_id: 10,
+      expected_color: 'W',
+      source: 'vision_ambiguous_confirm',
+    }));
+    expect(mocks.playMove).not.toHaveBeenCalled();
   });
 
   it('uses the localized stone label rather than appending 子 to 白棋', () => {
@@ -451,7 +460,7 @@ describe('VisionSyncOverlay recovery presentation', () => {
     expect(dialogCount()).toBe(0);
   });
 
-  it('shows the actionable shared mismatch while the platform still holds an uncertain send', async () => {
+  it('shows the actionable shared mismatch while the platform still holds an uncertain send and clears stale extra-only mismatch on node advance', async () => {
     const pending = event(1, 'move_pending', { row: 4, col: 5, color: 1 });
     const mismatch = event(2, 'illegal_change', { actionable: true, positions: [[4, 5, 1]], missing: [] });
     const { rerender } = render(
@@ -461,10 +470,198 @@ describe('VisionSyncOverlay recovery presentation', () => {
     expect(await screen.findByText('盘面与对局不一致')).toBeInTheDocument();
     rerender(<VisionSyncOverlay {...props} currentNodeId={11} syncEvents={[pending, mismatch]}
       platformPendingStone={{ row: 4, col: 5, color: 1 }} />);
-    expect(screen.getByText('盘面与对局不一致')).toBeInTheDocument();
-    rerender(<VisionSyncOverlay {...props} currentNodeId={11} syncEvents={[pending, mismatch, event(3, 'synced')]}
-      platformPendingStone={null} />);
     await waitFor(() => expect(screen.queryByText('盘面与对局不一致')).toBeNull());
+  });
+
+  it('requires explicit selection in MoveConflictDialog, guards double submit, preserves state on error, and supports resample and exit', async () => {
+    const onAttentionChange = vi.fn();
+    const onExit = vi.fn();
+    let resolveConfirm!: (value: { ok: boolean }) => void;
+    mocks.visionConfirmReviewMove.mockReturnValueOnce(new Promise<{ ok: boolean }>(resolve => { resolveConfirm = resolve; }));
+
+    const conflictEvt = event(1, 'move_conflict', {
+      conflict_id: 'cf-1',
+      candidates: [[8, 4, 1], [2, 13, 1]], // E11 and O17
+      color: 1,
+      expected_node_id: 10,
+      binding_epoch: 4,
+      expected_revision: 9,
+      observation_seq: 123,
+    });
+    const { rerender } = render(
+      <VisionSyncOverlay
+        {...props}
+        onAttentionChange={onAttentionChange}
+        onExit={onExit}
+        syncEvents={[conflictEvt]}
+      />,
+    );
+
+    expect(await screen.findByText('检测到多个候选落子')).toBeInTheDocument();
+    await waitFor(() => expect(onAttentionChange).toHaveBeenCalledWith([{ row: 8, col: 4 }, { row: 2, col: 13 }]));
+
+    const e11Btn = screen.getByRole('button', { name: /E11/ });
+    const o17Btn = screen.getByRole('button', { name: /O17/ });
+    const confirmBtn = screen.getByRole('button', { name: '确认落子' });
+    const exitBtn = screen.getByRole('button', { name: '退出对局' });
+
+    // No default selection -> Confirm disabled initially
+    expect(e11Btn).toHaveAttribute('aria-pressed', 'false');
+    expect(o17Btn).toHaveAttribute('aria-pressed', 'false');
+    expect(confirmBtn).toBeDisabled();
+
+    // synced / move_pending / illegal_change do not dismiss conflict
+    rerender(
+      <VisionSyncOverlay
+        {...props}
+        onAttentionChange={onAttentionChange}
+        onExit={onExit}
+        syncEvents={[
+          conflictEvt,
+          event(2, 'synced'),
+          event(3, 'move_pending', { row: 8, col: 4, color: 1 }),
+          event(4, 'illegal_change', { positions: [[8, 4, 1]], missing: [] }),
+        ]}
+      />,
+    );
+    expect(screen.getByText('检测到多个候选落子')).toBeInTheDocument();
+
+    // Pick O17 -> Confirm enabled; double-click fires only once while pending; Exit remains enabled
+    fireEvent.click(o17Btn);
+    expect(o17Btn).toHaveAttribute('aria-pressed', 'true');
+    expect(confirmBtn).toBeEnabled();
+    fireEvent.click(confirmBtn);
+    fireEvent.click(confirmBtn);
+    expect(mocks.visionConfirmReviewMove).toHaveBeenCalledTimes(1);
+    expect(mocks.visionConfirmReviewMove).toHaveBeenCalledWith({
+      session_id: 'session-1',
+      coords: [13, 16], // O17 -> col=13, gtp_row=18-2=16
+      expected_node_id: 10,
+      expected_color: 'B',
+      source: 'vision_conflict_select',
+      conflict_id: 'cf-1',
+      binding_epoch: 4,
+      expected_revision: 9,
+      observation_seq: 123,
+    });
+    expect(confirmBtn).toBeDisabled();
+    expect(exitBtn).toBeEnabled();
+    fireEvent.click(exitBtn);
+    expect(onExit).toHaveBeenCalledTimes(1);
+
+    await act(async () => { resolveConfirm({ ok: true }); });
+    await waitFor(() => expect(screen.queryByText('检测到多个候选落子')).toBeNull());
+  });
+
+  it('keeps MoveConflictDialog actionable on confirm error and clears it on resample or node advance', async () => {
+    mocks.visionConfirmReviewMove.mockRejectedValueOnce(new Error('409 stale'));
+    const conflictEvt = event(1, 'move_conflict', {
+      conflict_id: 'cf-err',
+      candidates: [[14, 4, 2], [16, 5, 2]], // E5 and F3
+      color: 2,
+      expected_node_id: 10,
+    });
+    const { rerender } = render(<VisionSyncOverlay {...props} playerToMove="W" syncEvents={[conflictEvt]} />);
+    fireEvent.click(await screen.findByRole('button', { name: /F3/ }));
+    fireEvent.click(screen.getByRole('button', { name: '确认落子' }));
+
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '确认落子' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: '重新识别' }));
+    await waitFor(() => expect(mocks.visionResampleReview).toHaveBeenCalledWith({
+      session_id: 'session-1',
+      conflict_id: 'cf-err',
+    }));
+    await waitFor(() => expect(screen.queryByText('检测到多个候选落子')).toBeNull());
+
+    // Node advance clears an active conflict
+    const secondConflict = event(2, 'move_conflict', {
+      conflict_id: 'cf-2',
+      candidates: [[14, 4, 2], [16, 5, 2]],
+      color: 2,
+      expected_node_id: 10,
+    });
+    rerender(<VisionSyncOverlay {...props} playerToMove="W" syncEvents={[conflictEvt, secondConflict]} />);
+    expect(await screen.findByText('检测到多个候选落子')).toBeInTheDocument();
+    rerender(<VisionSyncOverlay {...props} currentNodeId={11} playerToMove="B" syncEvents={[conflictEvt, secondConflict]} />);
+    await waitFor(() => expect(screen.queryByText('检测到多个候选落子')).toBeNull());
+  });
+
+  it('routes BoardMismatchDialog adopt and AmbiguousMoveCard confirm through review API, and exposes Resample and Exit on AmbiguousMoveCard', async () => {
+    const onExit = vi.fn();
+    const { rerender } = render(
+      <VisionSyncOverlay
+        {...props}
+        onExit={onExit}
+        syncEvents={[event(1, 'illegal_change', { positions: [[15, 15, 1]], missing: [] })]}
+      />,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: /采纳为我的落子/ }));
+    await waitFor(() => expect(mocks.visionConfirmReviewMove).toHaveBeenCalledWith({
+      session_id: 'session-1',
+      coords: [15, 3],
+      expected_node_id: 10,
+      expected_color: 'B',
+      source: 'vision_mismatch_adopt',
+    }));
+    expect(mocks.playMove).not.toHaveBeenCalled();
+
+    rerender(
+      <VisionSyncOverlay
+        {...props}
+        onExit={onExit}
+        syncEvents={[
+          event(1, 'illegal_change', { positions: [[15, 15, 1]], missing: [] }),
+          event(2, 'ambiguous_stone', { row: 3, col: 3, color: 1, unbacked: false }),
+        ]}
+      />,
+    );
+    expect(await screen.findByRole('button', { name: '重新识别' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '退出对局' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '退出对局' }));
+    expect(onExit).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: '重新识别' }));
+    await waitFor(() => expect(mocks.visionResampleReview).toHaveBeenCalledWith({ session_id: 'session-1' }));
+  });
+
+  it('resets MoveConflictDialog selection when conflict_id changes and falls back to playMove when currentNodeId is null', async () => {
+    const first = event(1, 'move_conflict', {
+      conflict_id: 'cf-a',
+      candidates: [[8, 4, 1], [2, 13, 1]],
+      color: 1,
+      expected_node_id: 10,
+    });
+    const second = event(2, 'move_conflict', {
+      conflict_id: 'cf-b',
+      candidates: [[8, 4, 1], [2, 13, 1]],
+      color: 1,
+      expected_node_id: 10,
+    });
+    const { rerender } = render(<VisionSyncOverlay {...props} syncEvents={[first]} />);
+    fireEvent.click(await screen.findByRole('button', { name: /E11/ }));
+    expect(screen.getByRole('button', { name: '确认落子' })).toBeEnabled();
+
+    rerender(<VisionSyncOverlay {...props} syncEvents={[first, second]} />);
+    expect(screen.getByRole('button', { name: '确认落子' })).toBeDisabled();
+
+    rerender(
+      <VisionSyncOverlay
+        {...props}
+        currentNodeId={null}
+        syncEvents={[first, second, event(3, 'ambiguous_stone', { row: 3, col: 3, color: 1, unbacked: false })]}
+      />,
+    );
+    // conflict blocks ambiguous_stone until cleared; advance node or start fresh with currentNodeId=null
+    const { unmount } = render(
+      <VisionSyncOverlay
+        {...props}
+        currentNodeId={null}
+        syncEvents={[event(1, 'ambiguous_stone', { row: 3, col: 3, color: 1, unbacked: false })]}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '确认落子', hidden: false }));
+    await waitFor(() => expect(mocks.playMove).toHaveBeenCalledWith('session-1', { x: 3, y: 15 }));
+    unmount();
   });
 });
 

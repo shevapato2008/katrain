@@ -13683,3 +13683,21 @@ msgstr "{n} 个候选"
 
 msgid "game:no_hint_candidates"
 msgstr "当前局面暂无候选着点"
+
+msgid "vision:move_conflict_title"
+msgstr "检测到多个候选落子"
+
+msgid "vision:move_conflict_hint"
+msgstr "请核对实体棋盘并点选这一手的真实落点，或移开遮挡后重新识别。"
+
+msgid "vision:move_conflict_select_hint"
+msgstr "请先选择一个候选点位"
+
+msgid "vision:resample"
+msgstr "重新识别"
+
+msgid "vision:review_confirm_failed"
+msgstr "落子确认未通过，请重新核对或重新识别"
+
+msgid "vision:review_resample_failed"
+msgstr "重新识别失败，请再试一次"

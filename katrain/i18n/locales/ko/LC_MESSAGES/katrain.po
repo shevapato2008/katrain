@@ -3280,13 +3280,13 @@ msgstr "이전 수가 분석되지 않았거나 탐색량이 부족해 판정 �
 
 msgid "grade:brilliance_entry"
 msgstr ""
-"묘수는 다음 조건을 모두 만족해야 합니다: 실전에서 AI가 깊이 분석한 뒤의 최우선 후보를 두었을 것; AI 초기 선택 확률이 10%"
-" 미만(끝내기에서는 6% 미만)일 것; 아직 승패가 결정되지 않았을 것."
+"묘수는 다음 조건을 모두 만족해야 합니다: 실전에서 AI가 깊이 분석한 뒤의 최우선 후보를 두었을 것; AI 초기 선택 확률이 10% "
+"미만(끝내기에서는 6% 미만)일 것; 아직 승패가 결정되지 않았을 것."
 
 msgid "grade:initial_probability_help"
 msgstr ""
-"AI 초기 선택 확률은 깊이 분석하기 전에 AI가 해당 수를 선택할 확률입니다. 승률이나 사람이 그 수를 둘 확률을 뜻하지 않습니다."
-" 초기 선택 확률이 매우 낮은 수도 깊이 분석한 뒤에는 최우선 후보가 될 수 있습니다."
+"AI 초기 선택 확률은 깊이 분석하기 전에 AI가 해당 수를 선택할 확률입니다. 승률이나 사람이 그 수를 둘 확률을 뜻하지 않습니다. "
+"초기 선택 확률이 매우 낮은 수도 깊이 분석한 뒤에는 최우선 후보가 될 수 있습니다."
 
 msgid "grade:match_timeline_legend"
 msgstr "가득 채운 색 = 1순위, 절반 높이 연한 색 = 상위 3순위, 바탕색 = 그 외"
@@ -3845,7 +3845,8 @@ msgid "grade:sel_bad"
 msgstr "{n}수 {m} · {s} · {g} · {x}집 손해"
 
 msgid "grade:sel_brilliant"
-msgstr "{n}수 {m} · {s} · 묘수도 {k} — AI 초기 선택 확률은 {p}%에 불과했지만, 깊이 분석한 뒤 최우선 후보가 된 수"
+msgstr ""
+"{n}수 {m} · {s} · 묘수도 {k} — AI 초기 선택 확률은 {p}%에 불과했지만, 깊이 분석한 뒤 최우선 후보가 된 수"
 
 msgid "grade:truncated_plot"
 msgstr "한쪽당 최대 {k}개만 표시하며, {n}개는 표시하지 않았습니다"
@@ -13808,3 +13809,21 @@ msgstr "보고서 생성이 시작되지 않았습니다. 계정을 확인하고
 
 msgid "membership:report_access_account"
 msgstr "계정 확인"
+
+msgid "vision:move_conflict_title"
+msgstr "여러 착수 후보가 감지되었습니다"
+
+msgid "vision:move_conflict_hint"
+msgstr "실물 바둑판을 확인하고 실제 착수 지점을 선택하거나 가림을 치운 뒤 다시 인식하세요."
+
+msgid "vision:move_conflict_select_hint"
+msgstr "먼저 후보 지점을 하나 선택하세요"
+
+msgid "vision:resample"
+msgstr "다시 인식"
+
+msgid "vision:review_confirm_failed"
+msgstr "착수 확인에 실패했습니다. 바둑판을 확인하거나 다시 인식하세요"
+
+msgid "vision:review_resample_failed"
+msgstr "다시 인식하지 못했습니다. 다시 시도해 주세요"

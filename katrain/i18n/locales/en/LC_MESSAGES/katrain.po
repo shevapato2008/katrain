@@ -3396,18 +3396,18 @@ msgstr "Cannot be judged: the previous move has no analysis or too few visits"
 
 msgid "grade:brilliance_entry"
 msgstr ""
-"A brilliant move must meet all these conditions: the move played is the "
-"AI's top choice after in-depth analysis; its AI initial selection "
-"probability is below 10% (below 6% in the endgame); the outcome of the "
-"game is still undecided."
+"A brilliant move must meet all these conditions: the move played is the AI's"
+" top choice after in-depth analysis; its AI initial selection probability is"
+" below 10% (below 6% in the endgame); the outcome of the game is still "
+"undecided."
 
 msgid "grade:initial_probability_help"
 msgstr ""
 "AI initial selection probability is the probability the AI assigns to "
 "choosing this move before in-depth analysis. It is neither the win "
 "probability nor the probability that a human would play it. A move with a "
-"very low initial selection probability can still become the top choice "
-"after in-depth analysis."
+"very low initial selection probability can still become the top choice after"
+" in-depth analysis."
 
 msgid "grade:match_timeline_legend"
 msgstr ""
@@ -3996,8 +3996,8 @@ msgstr "Move {n} {m} · {s} · {g} · lost {x} pts"
 
 msgid "grade:sel_brilliant"
 msgstr ""
-"Move {n} {m} · {s} · brilliance {k} — AI initial selection probability was"
-" only {p}%; became the top choice after in-depth analysis"
+"Move {n} {m} · {s} · brilliance {k} — AI initial selection probability was "
+"only {p}%; became the top choice after in-depth analysis"
 
 msgid "grade:truncated_plot"
 msgstr "At most {k} per side are drawn; {n} more are not shown"
@@ -7057,7 +7057,8 @@ msgid "kifu:service_unavailable"
 msgstr "Record library temporarily unavailable"
 
 msgid "kifu:service_unavailable_hint"
-msgstr "The cloud service is temporarily unavailable. Please try again shortly."
+msgstr ""
+"The cloud service is temporarily unavailable. Please try again shortly."
 
 msgid "kifu:wrong_size_reason"
 msgstr "This is a {n}-line record; the physical board needs 19×19"
@@ -8556,7 +8557,9 @@ msgstr "Requesting a territory estimate…"
 
 #: katrain/web/ui/src/kiosk/components/game/TerritoryDialog.tsx
 msgid "game:territory_query_note"
-msgstr "Closing only hides this view. A new query after leaving this page may use quota."
+msgstr ""
+"Closing only hides this view. A new query after leaving this page may use "
+"quota."
 
 #: katrain/web/ui/src/kiosk/components/game/TerritoryDialog.tsx
 msgid "game:territory_error"
@@ -8584,7 +8587,9 @@ msgstr "Ranked game: {n} uses left · Review this position for free"
 
 #: katrain/web/ui/src/kiosk/pages/GamePage.tsx
 msgid "game:territory_ranked_retry"
-msgstr "No result was received. Retry reuses the same request; check the server’s remaining uses."
+msgstr ""
+"No result was received. Retry reuses the same request; check the server’s "
+"remaining uses."
 
 #: katrain/web/ui/src/kiosk/pages/GamePage.tsx
 msgid "game:territory_quota_error"
@@ -8592,11 +8597,14 @@ msgstr "Territory quota is unavailable. You can retry or keep playing."
 
 #: katrain/web/ui/src/kiosk/pages/GamePage.tsx
 msgid "game:territory_star_quota"
-msgstr "Golaxy account: {n} territory items left · Review this position for free"
+msgstr ""
+"Golaxy account: {n} territory items left · Review this position for free"
 
 #: katrain/web/ui/src/kiosk/pages/GamePage.tsx
 msgid "game:territory_star_error"
-msgstr "No result was received. Check your actual Golaxy item balance. A new query may use an item."
+msgstr ""
+"No result was received. Check your actual Golaxy item balance. A new query "
+"may use an item."
 
 #: katrain/web/ui/src/kiosk/components/game/GameControlPanel.tsx
 msgid "game:territory_items"
@@ -8631,8 +8639,8 @@ msgstr "Sign in to see players and ongoing games."
 #. Native Go kiosk UI.
 msgid "login:box_gate_body"
 msgstr ""
-"One StellaBox account is shared across this device. Sign in once on the home "
-"page to use the same identity in Go and the other games."
+"One StellaBox account is shared across this device. Sign in once on the home"
+" page to use the same identity in Go and the other games."
 
 #. Native Go kiosk UI.
 msgid "login:box_gate_hint"
@@ -14179,7 +14187,9 @@ msgid "auth:bind_password"
 msgstr "Current account password"
 
 msgid "auth:bind_policy"
-msgstr "Use SMS codes to sign in after binding. Your balance and membership stay unchanged."
+msgstr ""
+"Use SMS codes to sign in after binding. Your balance and membership stay "
+"unchanged."
 
 msgid "auth:bind_submit"
 msgstr "Confirm binding"
@@ -14405,7 +14415,9 @@ msgid "report:card_analyzing"
 msgstr "Analyzing {a}/{b}"
 
 msgid "report:game_busy"
-msgstr "A report for this game is already being processed. Try again after it finishes."
+msgstr ""
+"A report for this game is already being processed. Try again after it "
+"finishes."
 
 msgid "report:cross_platform"
 msgstr "Cross-platform · {platform}"
@@ -14463,7 +14475,8 @@ msgid "auth:bind_success_gift"
 msgstr "Phone bound successfully. 50 credits added."
 
 msgid "auth:bind_gift_hint"
-msgstr "Verify your phone for the first time to get 50 credits. No repeat gifts."
+msgstr ""
+"Verify your phone for the first time to get 50 credits. No repeat gifts."
 
 msgid "auth:phone_first_gift_hint"
 msgstr "Get 20 points for your first phone verification. One time only."
@@ -14500,3 +14513,23 @@ msgstr "{n} candidates"
 
 msgid "game:no_hint_candidates"
 msgstr "No candidate moves in this position"
+
+msgid "vision:move_conflict_title"
+msgstr "Multiple candidate moves detected"
+
+msgid "vision:move_conflict_hint"
+msgstr ""
+"Check the physical board and select the actual move, or clear any "
+"obstruction and resample."
+
+msgid "vision:move_conflict_select_hint"
+msgstr "Select one candidate intersection first"
+
+msgid "vision:resample"
+msgstr "Resample"
+
+msgid "vision:review_confirm_failed"
+msgstr "Move confirmation failed. Please check the board or resample."
+
+msgid "vision:review_resample_failed"
+msgstr "Failed to resample. Please try again."

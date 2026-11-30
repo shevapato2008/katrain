@@ -2023,6 +2023,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
           sessionId={sessionId ?? null}
           gameId={session.gameState?.game_id ?? null}
           onRefreshState={session.refreshStateForRecovery}
+          onStateUpdate={session.setGameState}
           boardSize={session.gameState?.board_size?.[0] ?? 19}
           playerToMove={humanColor && gameState.player_to_move !== humanColor ? null : gameState.player_to_move}
           currentNodeId={session.gameState?.current_node_id ?? null}

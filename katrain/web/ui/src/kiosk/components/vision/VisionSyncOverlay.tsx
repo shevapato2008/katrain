@@ -11,9 +11,10 @@ import {
 } from '@mui/material';
 import { Warning as WarningIcon, CheckCircle as CheckIcon } from '@mui/icons-material';
 import CaptureGuide from './CaptureGuide';
-import BoardMismatchDialog from '../physical/BoardMismatchDialog';
+import BoardMismatchDialog, { rcToXy } from '../physical/BoardMismatchDialog';
 import AmbiguousMoveCard from '../physical/AmbiguousMoveCard';
-import { API, type VisionRecoveryIdentity, type RecoveryRefreshResult } from '../../../api';
+import MoveConflictDialog from '../physical/MoveConflictDialog';
+import { API, type GameState, type VisionRecoveryIdentity, type RecoveryRefreshResult } from '../../../api';
 import { useTranslation } from '../../../hooks/useTranslation';
 import type { VisionSyncEvent, SyncEventType } from '../../hooks/useVisionSync';
 import { useVoice, type VoiceName } from '../../hooks/useVoice';
@@ -36,6 +37,7 @@ interface VisionSyncOverlayProps {
   sessionId: string | null;
   gameId?: string | null;
   onRefreshState?: (verified: VisionRecoveryIdentity) => Promise<RecoveryRefreshResult>;
+  onStateUpdate?: (state: GameState) => void;
   boardSize: number;
   playerToMove: string | null;
   currentNodeId: number | null;
@@ -79,11 +81,18 @@ const TOAST_MAP: Partial<Record<SyncEventType, ToastConfig>> = {
   },
 };
 
+function colorToLetter(color: number | null | undefined, playerToMove: string | null): 'B' | 'W' | undefined {
+  if (color === 1) return 'B';
+  if (color === 2) return 'W';
+  if (playerToMove === 'B' || playerToMove === 'W') return playerToMove;
+  return undefined;
+}
+
 // ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
 
-const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen = false, onAttentionChange, sessionId, gameId = null, onRefreshState, boardSize, playerToMove, currentNodeId, platformPendingStone = null, suppressBoardLost = false }: VisionSyncOverlayProps) => {
+const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen = false, onAttentionChange, sessionId, gameId = null, onRefreshState, onStateUpdate, boardSize, playerToMove, currentNodeId, platformPendingStone = null, suppressBoardLost = false }: VisionSyncOverlayProps) => {
   const { t } = useTranslation();
   const { speak, stop } = useVoice();
 
@@ -99,9 +108,12 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen
     commitRecovery(next);
   }, []);
   const [checkState, setCheckState] = useState<{ pending: boolean; error: string | null }>({ pending: false, error: null });
+  const [conflictPick, setConflictPick] = useState<{ scope: string; cell: [number, number] } | null>(null);
+  const [reviewAction, setReviewAction] = useState<{ scope: string; pending: boolean; error: string | null } | null>(null);
+  const reviewPendingRef = useRef<string | null>(null);
   const bindingKey = JSON.stringify([sessionId, gameId]);
-  const bindingRef = useRef({ key: bindingKey, sessionId, gameId, onRefreshState });
-  bindingRef.current = { key: bindingKey, sessionId, gameId, onRefreshState };
+  const bindingRef = useRef({ key: bindingKey, sessionId, gameId, onRefreshState, onStateUpdate });
+  bindingRef.current = { key: bindingKey, sessionId, gameId, onRefreshState, onStateUpdate };
   const previousBindingRef = useRef(bindingKey);
   const mountedRef = useRef(true);
   const activeCheckRef = useRef<{ binding: string; mismatch: string } | null>(null);
@@ -111,6 +123,23 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen
   const deniedMismatchRef = useRef<{ key: string; until: number } | null>(null);
   const stoneRecovery = recovery.blocking?.kind === 'stone' ? recovery.blocking : null;
   const mismatchRecovery = recovery.blocking?.kind === 'mismatch' ? recovery.blocking : null;
+  const conflictRecovery = recovery.blocking?.kind === 'conflict' ? recovery.blocking : null;
+  const reviewScopeKey = JSON.stringify([
+    bindingKey,
+    currentNodeId,
+    conflictRecovery ? `conflict:${conflictRecovery.conflictId}`
+      : stoneRecovery ? `stone:${stoneRecovery.row}:${stoneRecovery.col}`
+        : mismatchRecovery ? `mismatch:${JSON.stringify([mismatchRecovery.positions, mismatchRecovery.missing])}`
+          : null,
+  ]);
+  const reviewScopeRef = useRef(reviewScopeKey);
+  useEffect(() => {
+    reviewScopeRef.current = reviewScopeKey;
+  }, [reviewScopeKey]);
+  const conflictSelection = conflictPick?.scope === reviewScopeKey ? conflictPick.cell : null;
+  const reviewState = reviewAction?.scope === reviewScopeKey
+    ? { pending: reviewAction.pending, error: reviewAction.error }
+    : { pending: false, error: null };
   const recoveryVoiceName: VoiceName | null = stoneRecovery
     ? stoneRecovery.unbacked ? 'stone_offcenter' : 'suspected_move'
     : mismatchRecovery ? 'board_mismatch' : null;
@@ -123,7 +152,8 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen
     const points = blocking?.kind === 'mismatch'
       ? [...blocking.positions, ...blocking.missing].map(([row, col]) => ({ row, col }))
       : blocking?.kind === 'capture' ? blocking.positions.map(({ row, col }) => ({ row, col }))
-        : blocking?.kind === 'stone' ? [{ row: blocking.row, col: blocking.col }] : [];
+        : blocking?.kind === 'conflict' ? blocking.candidates.map(([row, col]) => ({ row, col }))
+          : blocking?.kind === 'stone' ? [{ row: blocking.row, col: blocking.col }] : [];
     onAttentionChange?.(points);
     return () => onAttentionChange?.([]);
   }, [recovery.blocking, onAttentionChange]);
@@ -142,10 +172,45 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen
   const closeToast = useCallback(() => setToastOpen(false), []);
 
   // -- Board mismatch dialog callbacks ---------------------------------------
-  const handleAdoptObserved = useCallback((x: number, y: number) => {
-    if (sessionId) API.playMove(sessionId, { x, y }).catch(() => undefined);
-    setRecovery((state) => ({ ...state, blocking: null }));
-  }, [sessionId]);
+  const handleAdoptObserved = useCallback(async (x: number, y: number) => {
+    if (!sessionId) {
+      setRecovery((state) => ({ ...state, blocking: null }));
+      return;
+    }
+    if (currentNodeId === null) {
+      API.playMove(sessionId, { x, y }).catch(() => undefined);
+      setRecovery((state) => ({ ...state, blocking: null }));
+      return;
+    }
+    const attemptScope = reviewScopeKey;
+    if (reviewPendingRef.current === attemptScope) return;
+    const mismatch = recoveryRef.current.blocking;
+    const observedColor = mismatch?.kind === 'mismatch' ? mismatch.positions[0]?.[2] : undefined;
+    const expectedColor = colorToLetter(observedColor, playerToMove);
+    reviewPendingRef.current = attemptScope;
+    setCheckState({ pending: true, error: null });
+    try {
+      const res = await API.visionConfirmReviewMove({
+        session_id: sessionId,
+        coords: [x, y],
+        expected_node_id: currentNodeId,
+        ...(expectedColor ? { expected_color: expectedColor } : {}),
+        source: 'vision_mismatch_adopt',
+      });
+      if (!mountedRef.current || reviewScopeRef.current !== attemptScope) return;
+      if (res?.state) bindingRef.current.onStateUpdate?.(res.state);
+      setCheckState({ pending: false, error: null });
+      setRecovery((state) => ({ ...state, blocking: null }));
+    } catch {
+      if (!mountedRef.current || reviewScopeRef.current !== attemptScope) return;
+      setCheckState({
+        pending: false,
+        error: t('vision:review_confirm_failed', '落子确认未通过，请重新核对或重新识别'),
+      });
+    } finally {
+      if (reviewPendingRef.current === attemptScope) reviewPendingRef.current = null;
+    }
+  }, [sessionId, currentNodeId, playerToMove, reviewScopeKey, setRecovery, t]);
 
   const handleMismatchRestored = useCallback(async (automatic = false) => {
     const mismatch = recoveryRef.current.blocking;
@@ -205,11 +270,120 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen
     setRecovery((state) => ({ ...state, blocking: null }));
   }, [mismatchRecovery]);
 
-  // -- Ambiguous move card callbacks -----------------------------------------
-  const handleAmbiguousConfirm = useCallback((x: number, y: number) => {
-    if (sessionId) API.playMove(sessionId, { x, y }).catch(() => undefined);
-    setRecovery((state) => ({ ...state, blocking: null }));
-  }, [sessionId]);
+  // -- Ambiguous move & conflict callbacks -----------------------------------
+  const handleAmbiguousConfirm = useCallback(async (x: number, y: number) => {
+    if (!sessionId) {
+      setRecovery((state) => ({ ...state, blocking: null }));
+      return;
+    }
+    if (currentNodeId === null) {
+      API.playMove(sessionId, { x, y }).catch(() => undefined);
+      setRecovery((state) => ({ ...state, blocking: null }));
+      return;
+    }
+    const attemptScope = reviewScopeKey;
+    if (reviewPendingRef.current === attemptScope) return;
+    const stone = recoveryRef.current.blocking;
+    const stoneInfo = stone?.kind === 'stone' ? stone : null;
+    const expectedColor = colorToLetter(stoneInfo?.color, playerToMove);
+    reviewPendingRef.current = attemptScope;
+    setReviewAction({ scope: attemptScope, pending: true, error: null });
+    try {
+      const res = await API.visionConfirmReviewMove({
+        session_id: sessionId,
+        coords: [x, y],
+        expected_node_id: stoneInfo?.expectedNodeId ?? currentNodeId,
+        ...(expectedColor ? { expected_color: expectedColor } : {}),
+        source: 'vision_ambiguous_confirm',
+        ...(stoneInfo?.bindingEpoch !== undefined ? { binding_epoch: stoneInfo.bindingEpoch } : {}),
+        ...(stoneInfo?.expectedRevision !== undefined ? { expected_revision: stoneInfo.expectedRevision } : {}),
+        ...(stoneInfo?.observationSeq !== undefined ? { observation_seq: stoneInfo.observationSeq } : {}),
+      });
+      if (!mountedRef.current || reviewScopeRef.current !== attemptScope) return;
+      if (res?.state) bindingRef.current.onStateUpdate?.(res.state);
+      setReviewAction(null);
+      setRecovery((state) => ({ ...state, blocking: null }));
+    } catch {
+      if (!mountedRef.current || reviewScopeRef.current !== attemptScope) return;
+      setReviewAction({
+        scope: attemptScope,
+        pending: false,
+        error: t('vision:review_confirm_failed', '落子确认未通过，请重新核对或重新识别'),
+      });
+    } finally {
+      if (reviewPendingRef.current === attemptScope) reviewPendingRef.current = null;
+    }
+  }, [sessionId, currentNodeId, playerToMove, reviewScopeKey, setRecovery, t]);
+
+  const handleConflictConfirm = useCallback(async () => {
+    const conflict = recoveryRef.current.blocking;
+    const attemptScope = reviewScopeKey;
+    if (!sessionId || conflict?.kind !== 'conflict' || !conflictSelection || reviewPendingRef.current === attemptScope) return;
+    const { x, y } = rcToXy(conflictSelection[0], conflictSelection[1], boardSize);
+    const expectedColor = colorToLetter(conflict.color, playerToMove);
+    reviewPendingRef.current = attemptScope;
+    setReviewAction({ scope: attemptScope, pending: true, error: null });
+    try {
+      const res = await API.visionConfirmReviewMove({
+        session_id: sessionId,
+        coords: [x, y],
+        ...(conflict.expectedNodeId !== undefined
+          ? { expected_node_id: conflict.expectedNodeId }
+          : currentNodeId !== null ? { expected_node_id: currentNodeId } : {}),
+        ...(expectedColor ? { expected_color: expectedColor } : {}),
+        source: 'vision_conflict_select',
+        conflict_id: conflict.conflictId,
+        ...(conflict.bindingEpoch !== undefined ? { binding_epoch: conflict.bindingEpoch } : {}),
+        ...(conflict.expectedRevision !== undefined ? { expected_revision: conflict.expectedRevision } : {}),
+        ...(conflict.observationSeq !== undefined ? { observation_seq: conflict.observationSeq } : {}),
+      });
+      if (!mountedRef.current || reviewScopeRef.current !== attemptScope) return;
+      if (res?.state) bindingRef.current.onStateUpdate?.(res.state);
+      setConflictPick(null);
+      setReviewAction(null);
+      setRecovery((state) => ({ ...state, blocking: null }));
+    } catch {
+      if (!mountedRef.current || reviewScopeRef.current !== attemptScope) return;
+      setReviewAction({
+        scope: attemptScope,
+        pending: false,
+        error: t('vision:review_confirm_failed', '落子确认未通过，请重新核对或重新识别'),
+      });
+    } finally {
+      if (reviewPendingRef.current === attemptScope) reviewPendingRef.current = null;
+    }
+  }, [sessionId, boardSize, conflictSelection, currentNodeId, playerToMove, reviewScopeKey, setRecovery, t]);
+
+  const handleResample = useCallback(async () => {
+    const attemptScope = reviewScopeKey;
+    if (reviewPendingRef.current === attemptScope) return;
+    const blocking = recoveryRef.current.blocking;
+    const conflictId = blocking?.kind === 'conflict' ? blocking.conflictId : undefined;
+    reviewPendingRef.current = attemptScope;
+    setReviewAction({ scope: attemptScope, pending: true, error: null });
+    try {
+      const payload = sessionId || conflictId
+        ? {
+            ...(sessionId ? { session_id: sessionId } : {}),
+            ...(conflictId ? { conflict_id: conflictId } : {}),
+          }
+        : undefined;
+      await API.visionResampleReview(payload);
+      if (!mountedRef.current || reviewScopeRef.current !== attemptScope) return;
+      setConflictPick(null);
+      setReviewAction(null);
+      setRecovery((state) => ({ ...state, blocking: null }));
+    } catch {
+      if (!mountedRef.current || reviewScopeRef.current !== attemptScope) return;
+      setReviewAction({
+        scope: attemptScope,
+        pending: false,
+        error: t('vision:review_resample_failed', '重新识别失败，请再试一次'),
+      });
+    } finally {
+      if (reviewPendingRef.current === attemptScope) reviewPendingRef.current = null;
+    }
+  }, [sessionId, reviewScopeKey, setRecovery, t]);
 
   const handleAmbiguousIgnore = useCallback(() => {
     // 「不是落子」= 用户作证那一格没有子。把那一格此刻的像素存成否认样本,只要它还长成
@@ -287,7 +461,13 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen
         if (key === deniedMismatchRef.current.key && nowMs < deniedMismatchRef.current.until) return next;
         deniedMismatchRef.current = null;
       }
-      return reduceRecoveryState(next, { kind: 'vision_event', event, nowMs, platformPendingStone });
+      return reduceRecoveryState(next, {
+        kind: 'vision_event',
+        event,
+        nowMs,
+        platformPendingStone,
+        currentNodeId: currentNodeIdRef.current,
+      });
     }, recoveryRef.current);
     setRecovery(nextRecovery);
     const active = activeCheckRef.current;
@@ -399,12 +579,29 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen
           missing={recovery.blocking.missing}
           boardSize={boardSize}
           playerToMove={playerToMove}
-          onAdoptObserved={handleAdoptObserved}
+          onAdoptObserved={(x, y) => void handleAdoptObserved(x, y)}
           onRestored={() => void handleMismatchRestored()}
           pending={checkState.pending}
           error={checkState.error}
           onNotStone={handleMismatchNotStone}
           onExit={onExit}
+        />
+      )}
+
+      {/* ---- Move conflict selector (blocking, competing same-color candidates) ---- */}
+      {!exitConfirmationOpen && recovery.blocking?.kind === 'conflict' && (
+        <MoveConflictDialog
+          open
+          candidates={recovery.blocking.candidates}
+          color={recovery.blocking.color}
+          boardSize={boardSize}
+          selected={conflictSelection}
+          onSelect={(cell) => setConflictPick({ scope: reviewScopeKey, cell })}
+          onConfirm={() => void handleConflictConfirm()}
+          onResample={() => void handleResample()}
+          onExit={onExit}
+          pending={reviewState.pending}
+          error={reviewState.error}
         />
       )}
 
@@ -417,8 +614,12 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen
           color={recovery.blocking.color}
           unbacked={recovery.blocking.unbacked}
           from={recovery.blocking.from}
-          onConfirm={handleAmbiguousConfirm}
+          onConfirm={(x, y) => void handleAmbiguousConfirm(x, y)}
           onIgnore={handleAmbiguousIgnore}
+          onResample={() => void handleResample()}
+          onExit={onExit}
+          pending={reviewState.pending}
+          error={reviewState.error}
         />
       )}
 

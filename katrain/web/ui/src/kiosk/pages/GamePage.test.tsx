@@ -1109,6 +1109,37 @@ describe('GamePage', () => {
     expect(mockHandleAction).toHaveBeenCalledExactlyOnceWith('resign');
   });
 
+  it('shows MoveConflictDialog for move_conflict, highlights candidates, and allows leaving the game cleanly', async () => {
+    mockIsVisionEnabled = true;
+    mockGameState = makeGameState({ players_info: aiVsHuman, end_result: null, current_node_id: 5, player_to_move: 'B' });
+    mockSyncEvents = [{
+      seq: 1,
+      type: 'move_conflict',
+      data: {
+        conflict_id: 'cf-page-1',
+        candidates: [[8, 4, 1], [2, 13, 1]],
+        color: 1,
+        expected_node_id: 5,
+        binding_epoch: 1,
+        expected_revision: 2,
+        observation_seq: 10,
+      },
+    }];
+    renderPage();
+
+    const conflictDialog = await screen.findByRole('dialog', { name: '检测到多个候选落子' });
+    expect(within(conflictDialog).getByRole('button', { name: /E11/ })).toBeInTheDocument();
+    expect(within(conflictDialog).getByRole('button', { name: /O17/ })).toBeInTheDocument();
+    expect(within(conflictDialog).getByRole('button', { name: '确认落子' })).toBeDisabled();
+    expect(screen.getAllByTestId('game-attention-marker')).toHaveLength(2);
+
+    fireEvent.click(within(conflictDialog).getByRole('button', { name: '退出对局' }));
+    const exitDialog = await screen.findByRole('dialog', { name: /认输并退出/ });
+    expect(screen.queryByRole('dialog', { name: '检测到多个候选落子' })).toBeNull();
+    fireEvent.click(within(exitDialog).getByRole('button', { name: '先离开，不认输' }));
+    expect(await screen.findByText('PLAY_PAGE')).toBeInTheDocument();
+  });
+
   describe('Board-loss consolidation — escalation + board_lost never both render (B1.4)', () => {
     it('suppresses the VisionSyncOverlay board-lost modal while the escalation dialog is up', async () => {
       vi.useFakeTimers();

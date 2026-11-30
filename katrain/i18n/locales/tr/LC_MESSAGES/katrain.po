@@ -3438,7 +3438,9 @@ msgstr ""
 " kendi içinde normalleştirildi"
 
 msgid "grade:def_brilliant"
-msgstr "Yapay zekânın derin hesaplama sonrasındaki ilk tercihi oynandı ve hamlenin ilk seçim olasılığı %10'un altında (oyunun son bölümünde %6'nın altında)"
+msgstr ""
+"Yapay zekânın derin hesaplama sonrasındaki ilk tercihi oynandı ve hamlenin "
+"ilk seçim olasılığı %10'un altında (oyunun son bölümünde %6'nın altında)"
 
 msgid "grade:def_best"
 msgstr "Motorun en iyi hamlesi oynandı"
@@ -3455,17 +3457,17 @@ msgstr ""
 
 msgid "grade:brilliance_entry"
 msgstr ""
-"Parlak bir hamle için tüm koşullar sağlanmalıdır: oyunda yapay zekânın "
-"derin hesaplama sonrasındaki ilk tercihi oynanmış olmalı; bu hamle için "
-"yapay zekânın ilk seçim olasılığı %10'un altında (oyunun son bölümünde "
-"%6'nın altında) olmalı; oyunun sonucu henüz kesinleşmemiş olmalı."
+"Parlak bir hamle için tüm koşullar sağlanmalıdır: oyunda yapay zekânın derin"
+" hesaplama sonrasındaki ilk tercihi oynanmış olmalı; bu hamle için yapay "
+"zekânın ilk seçim olasılığı %10'un altında (oyunun son bölümünde %6'nın "
+"altında) olmalı; oyunun sonucu henüz kesinleşmemiş olmalı."
 
 msgid "grade:initial_probability_help"
 msgstr ""
 "Yapay zekânın ilk seçim olasılığı, derin hesaplamaya başlamadan önce bu "
 "hamleyi seçme olasılığıdır. Kazanma olasılığı veya bir insanın bu hamleyi "
-"oynama olasılığı değildir. İlk seçim olasılığı çok düşük olan bir hamle de"
-" derin hesaplama sonrasında ilk tercih hâline gelebilir."
+"oynama olasılığı değildir. İlk seçim olasılığı çok düşük olan bir hamle de "
+"derin hesaplama sonrasında ilk tercih hâline gelebilir."
 
 msgid "grade:match_timeline_legend"
 msgstr "Tam dolu = en iyi hamle, yarım açık ton = ilk 3'te, arka plan = diğer"
@@ -7091,7 +7093,9 @@ msgid "kifu:service_unavailable"
 msgstr "Oyun arşivi geçici olarak kullanılamıyor"
 
 msgid "kifu:service_unavailable_hint"
-msgstr "Bulut hizmeti geçici olarak kullanılamıyor. Lütfen biraz sonra yeniden deneyin."
+msgstr ""
+"Bulut hizmeti geçici olarak kullanılamıyor. Lütfen biraz sonra yeniden "
+"deneyin."
 
 msgid "kifu:wrong_size_reason"
 msgstr "Bu {n}×{n} bir kayıt — gerçek tahta yalnızca 19×19 alır"
@@ -8506,19 +8510,25 @@ msgid "membership:order_cancelled"
 msgstr "Sipariş iptal edildi"
 
 msgid "membership:wechat_another_screen"
-msgstr "Telefondan bakıyorsanız bu sayfayı başka bir ekranda açın, ardından telefonunuzdaki WeChat ile kodu tarayın."
+msgstr ""
+"Telefondan bakıyorsanız bu sayfayı başka bir ekranda açın, ardından "
+"telefonunuzdaki WeChat ile kodu tarayın."
 
 msgid "membership:wechat_cancel"
 msgstr "Siparişi iptal et"
 
 msgid "membership:wechat_cancel_confirming"
-msgstr "İptal sonucu doğrulanıyor. Ödeme zaten tamamlandıysa ödeme makbuzu esas alınır."
+msgstr ""
+"İptal sonucu doğrulanıyor. Ödeme zaten tamamlandıysa ödeme makbuzu esas "
+"alınır."
 
 msgid "membership:wechat_cancelling"
 msgstr "İptal ediliyor…"
 
 msgid "membership:wechat_close_help"
-msgstr "Kapatmak yalnızca bu sayfayı gizler. Sipariş geçmişinden tekrar açabilirsiniz."
+msgstr ""
+"Kapatmak yalnızca bu sayfayı gizler. Sipariş geçmişinden tekrar "
+"açabilirsiniz."
 
 msgid "membership:wechat_confirming"
 msgstr "Ödeme sonucu doğrulanıyor. Lütfen yeni bir sipariş oluşturmayın."
@@ -8533,7 +8543,9 @@ msgid "membership:wechat_qr_alt"
 msgstr "WeChat Pay QR kodu"
 
 msgid "membership:wechat_qr_error"
-msgstr "QR kodu şu anda görüntülenemiyor. Lütfen bu siparişi kontrol etmeyi yeniden deneyin."
+msgstr ""
+"QR kodu şu anda görüntülenemiyor. Lütfen bu siparişi kontrol etmeyi yeniden "
+"deneyin."
 
 msgid "membership:wechat_qr_unavailable"
 msgstr "QR kodu henüz hazır değil. Siparişiniz kontrol ediliyor."
@@ -8545,7 +8557,8 @@ msgid "membership:wechat_scan"
 msgstr "Ödemek için tarayın"
 
 msgid "membership:wechat_scan_help"
-msgstr "Telefonunuzdaki WeChat uygulamasının tarama işleviyle QR kodunu tarayın."
+msgstr ""
+"Telefonunuzdaki WeChat uygulamasının tarama işleviyle QR kodunu tarayın."
 
 msgid "membership:wechat_valid_for"
 msgstr "QR kodunun kalan süresi {time}"
@@ -8648,7 +8661,9 @@ msgid "auth:bind_password"
 msgstr "Geçerli hesap parolası"
 
 msgid "auth:bind_policy"
-msgstr "Bağladıktan sonra SMS koduyla giriş yapabilirsiniz. Bakiyeniz ve üyeliğiniz korunur."
+msgstr ""
+"Bağladıktan sonra SMS koduyla giriş yapabilirsiniz. Bakiyeniz ve üyeliğiniz "
+"korunur."
 
 msgid "auth:bind_submit"
 msgstr "Bağlamayı onayla"
@@ -8927,7 +8942,9 @@ msgid "auth:bind_success_gift"
 msgstr "Telefon bağlandı. 50 puan eklendi."
 
 msgid "auth:bind_gift_hint"
-msgstr "Telefon numaranızı ilk kez doğruladığınızda 50 puan kazanın. Hediye tekrar verilmez."
+msgstr ""
+"Telefon numaranızı ilk kez doğruladığınızda 50 puan kazanın. Hediye tekrar "
+"verilmez."
 
 msgid "auth:phone_first_gift_hint"
 msgstr "İlk telefon doğrulamasına 20 puan. Yalnızca bir kez."
@@ -8955,3 +8972,23 @@ msgstr "Rapor başlatılmadı. Hesabınızı kontrol edip yeniden deneyin."
 
 msgid "membership:report_access_account"
 msgstr "Hesabı görüntüle"
+
+msgid "vision:move_conflict_title"
+msgstr "Birden fazla aday hamle algılandı"
+
+msgid "vision:move_conflict_hint"
+msgstr ""
+"Fiziksel tahtayı kontrol edip gerçek hamleyi seçin veya engeli kaldırıp "
+"yeniden algılayın."
+
+msgid "vision:move_conflict_select_hint"
+msgstr "Önce bir aday kesişim seçin"
+
+msgid "vision:resample"
+msgstr "Yeniden algıla"
+
+msgid "vision:review_confirm_failed"
+msgstr "Hamle onaylanamadı. Tahtayı kontrol edin veya yeniden algılayın"
+
+msgid "vision:review_resample_failed"
+msgstr "Yeniden algılama başarısız oldu. Lütfen tekrar deneyin"

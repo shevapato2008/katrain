@@ -240,6 +240,82 @@ describe('reduceRecoveryState', () => {
     expect(transition(mismatch, 'board_reacquired')).toEqual(mismatch);
     expect(transition(mismatch, 'synced')).toEqual(mismatch);
   });
+  it('clears stale stone, conflict, and extra-only mismatch on node_advanced while retaining missing-stone mismatch and capture', () => {
+    const stone = transition(initialRecoveryState, 'ambiguous_stone', { row: 4, col: 5, color: 1, unbacked: false });
+    expect(reduceRecoveryState(stone, { kind: 'node_advanced' })).toEqual(initialRecoveryState);
+
+    const conflict = transition(initialRecoveryState, 'move_conflict', {
+      conflict_id: 'c-1',
+      candidates: [[8, 4, 1], [2, 13, 1]],
+      color: 1,
+      expected_node_id: 10,
+      binding_epoch: 3,
+      expected_revision: 7,
+      observation_seq: 42,
+    });
+    expect(conflict.blocking).toEqual({
+      kind: 'conflict',
+      conflictId: 'c-1',
+      color: 1,
+      candidates: [[8, 4], [2, 13]],
+      expectedNodeId: 10,
+      bindingEpoch: 3,
+      expectedRevision: 7,
+      observationSeq: 42,
+    });
+    expect(reduceRecoveryState(conflict, { kind: 'node_advanced' })).toEqual(initialRecoveryState);
+
+    const extraMismatch = transition(initialRecoveryState, 'illegal_change', {
+      positions: [[4, 5, 1]],
+      missing: [],
+    });
+    expect(reduceRecoveryState(extraMismatch, { kind: 'node_advanced' })).toEqual(initialRecoveryState);
+
+    const missingMismatch = transition(initialRecoveryState, 'illegal_change', {
+      positions: [],
+      missing: [[1, 4, 2]],
+    });
+    expect(reduceRecoveryState(missingMismatch, { kind: 'node_advanced' }).blocking).toEqual(missingMismatch.blocking);
+
+    const capture = transition(initialRecoveryState, 'capture_pending', { positions: [[7, 8, 1]] });
+    expect(reduceRecoveryState(capture, { kind: 'node_advanced' }).blocking).toEqual(capture.blocking);
+  });
+
+  it('keeps move_conflict active across synced, move_pending, and illegal_change, and rejects stale expected_node_id', () => {
+    const stale = reduceRecoveryState(initialRecoveryState, {
+      kind: 'vision_event',
+      event: event('move_conflict', {
+        conflict_id: 'c-stale',
+        candidates: [[8, 4, 1], [2, 13, 1]],
+        color: 1,
+        expected_node_id: 9,
+      }),
+      nowMs: 1_000,
+      currentNodeId: 10,
+    });
+    expect(stale.blocking).toBeNull();
+
+    const conflict = reduceRecoveryState(initialRecoveryState, {
+      kind: 'vision_event',
+      event: event('move_conflict', {
+        conflict_id: 'c-live',
+        candidates: [[8, 4, 1], [2, 13, 1]],
+        color: 1,
+        expected_node_id: 10,
+        binding_epoch: 2,
+        expected_revision: 5,
+        observation_seq: 99,
+      }),
+      nowMs: 1_000,
+      currentNodeId: 10,
+    });
+    expect(conflict.blocking?.kind).toBe('conflict');
+    expect(transition(conflict, 'synced').blocking).toEqual(conflict.blocking);
+    expect(transition(conflict, 'move_pending', { row: 8, col: 4, color: 1 }).blocking).toEqual(conflict.blocking);
+    expect(transition(conflict, 'illegal_change', { positions: [[8, 4, 1]], missing: [] }).blocking).toEqual(conflict.blocking);
+    expect(transition(conflict, 'ambiguous_stone', { row: 8, col: 4, color: 1 }).blocking).toEqual(conflict.blocking);
+    expect(reduceRecoveryState(conflict, { kind: 'node_advanced' }).blocking).toBeNull();
+  });
 });
 
 it.each(['vision', 'platform'] as const)('shows actionable anomalies despite %s pending heuristics', source => {
@@ -251,8 +327,10 @@ it.each(['vision', 'platform'] as const)('shows actionable anomalies despite %s 
     platformPendingStone: source === 'platform' ? { row: 4, col: 5, color: 2 } : null,
   });
   expect(next.blocking).toEqual({ kind: 'mismatch', positions: [[4, 5, 2]], missing: [] });
-  expect(reduceRecoveryState(next, { kind: 'node_advanced' }).blocking).toEqual(next.blocking);
   expect(transition(next, 'synced').blocking).toEqual(next.blocking);
+  // Advancing the game node clears stale extra-only mismatches so an old node's
+  // "accept as my move" dialog cannot be tapped on the next turn.
+  expect(reduceRecoveryState(next, { kind: 'node_advanced' }).blocking).toBeNull();
 });
 
 

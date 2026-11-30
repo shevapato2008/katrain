@@ -6,12 +6,26 @@ export type PendingStone = { row: number; col: number; color: number };
 export type BlockingRecovery =
   | { kind: 'capture'; positions: Array<{ row: number; col: number; color: number }> }
   | {
+      kind: 'conflict';
+      conflictId: string;
+      color: number;
+      candidates: Array<[number, number]>;
+      expectedNodeId?: number | null;
+      bindingEpoch?: number;
+      expectedRevision?: number;
+      observationSeq?: number;
+    }
+  | {
       kind: 'stone';
       row: number;
       col: number;
       color?: number;
       unbacked: boolean;
       from?: [number, number];
+      expectedNodeId?: number | null;
+      bindingEpoch?: number;
+      expectedRevision?: number;
+      observationSeq?: number;
     }
   | { kind: 'mismatch'; positions: VisionPos[]; missing: VisionPos[] };
 
@@ -21,7 +35,13 @@ export interface RecoveryState {
 }
 
 export type RecoveryAction =
-  | { kind: 'vision_event'; event: VisionSyncEvent; nowMs: number; platformPendingStone?: PendingStone | null }
+  | {
+      kind: 'vision_event';
+      event: VisionSyncEvent;
+      nowMs: number;
+      platformPendingStone?: PendingStone | null;
+      currentNodeId?: number | null;
+    }
   | { kind: 'node_advanced' }
   | { kind: 'pending_deadline'; nowMs: number };
 
@@ -64,7 +84,17 @@ function isExactPendingMismatch(
 
 export function reduceRecoveryState(state: RecoveryState, action: RecoveryAction): RecoveryState {
   if (action.kind === 'node_advanced') {
-    return state.pending === null ? state : { ...state, pending: null };
+    const clearBlocking =
+      state.blocking?.kind === 'stone'
+      || state.blocking?.kind === 'conflict'
+      || (state.blocking?.kind === 'mismatch'
+        && state.blocking.positions.length > 0
+        && state.blocking.missing.length === 0);
+    if (state.pending === null && !clearBlocking) return state;
+    return {
+      pending: null,
+      blocking: clearBlocking ? null : state.blocking,
+    };
   }
 
   if (action.kind === 'pending_deadline') {
@@ -75,6 +105,7 @@ export function reduceRecoveryState(state: RecoveryState, action: RecoveryAction
   const { event, nowMs } = action;
 
   if (event.type === 'move_pending') {
+    if (state.blocking?.kind === 'conflict') return state;
     const { row, col, color } = event.data as { row: number; col: number; color: number };
     return {
       ...state,
@@ -84,8 +115,11 @@ export function reduceRecoveryState(state: RecoveryState, action: RecoveryAction
 
   if (event.type === 'synced') {
     // A placement-only sync is a verification trigger, never proof that the
-    // active mismatch and the client's recorded game are both current.
-    return state.blocking?.kind === 'mismatch' ? { ...state, pending: null } : initialRecoveryState;
+    // active mismatch or conflict and the client's recorded game are both current.
+    if (state.blocking?.kind === 'mismatch' || state.blocking?.kind === 'conflict') {
+      return state.pending === null ? state : { ...state, pending: null };
+    }
+    return initialRecoveryState;
   }
 
   if (event.type === 'board_lost') {
@@ -108,16 +142,75 @@ export function reduceRecoveryState(state: RecoveryState, action: RecoveryAction
     return { ...state, blocking: null };
   }
 
+  if (event.type === 'move_conflict') {
+    const rawExpectedNodeId = event.data.expected_node_id;
+    const expectedNodeId = typeof rawExpectedNodeId === 'number' ? rawExpectedNodeId
+      : rawExpectedNodeId === null ? null : undefined;
+    if (typeof expectedNodeId === 'number' && typeof action.currentNodeId === 'number'
+      && expectedNodeId !== action.currentNodeId) {
+      return state;
+    }
+    if (state.blocking?.kind === 'capture') {
+      return state.pending === null ? state : { ...state, pending: null };
+    }
+    const rawCandidates = Array.isArray(event.data.candidates) ? event.data.candidates : [];
+    const seen = new Set<string>();
+    const candidates: Array<[number, number]> = [];
+    let inferredColor: number | undefined;
+    for (const item of rawCandidates) {
+      if (!Array.isArray(item) || item.length < 2) continue;
+      const r = Number(item[0]);
+      const c = Number(item[1]);
+      if (!Number.isInteger(r) || !Number.isInteger(c)) continue;
+      if (inferredColor === undefined && item.length >= 3 && typeof item[2] === 'number') {
+        inferredColor = item[2];
+      }
+      const key = `${r}:${c}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      candidates.push([r, c]);
+    }
+    if (candidates.length === 0) return state;
+    const conflictId = typeof event.data.conflict_id === 'string' && event.data.conflict_id.trim()
+      ? event.data.conflict_id
+      : `conflict-${event.seq}`;
+    const color = typeof event.data.color === 'number' ? event.data.color : (inferredColor ?? 1);
+    const bindingEpoch = typeof event.data.binding_epoch === 'number' ? event.data.binding_epoch : undefined;
+    const expectedRevision = typeof event.data.expected_revision === 'number' ? event.data.expected_revision : undefined;
+    const observationSeq = typeof event.data.observation_seq === 'number' ? event.data.observation_seq : undefined;
+    return {
+      pending: null,
+      blocking: {
+        kind: 'conflict',
+        conflictId,
+        color,
+        candidates,
+        ...(expectedNodeId !== undefined ? { expectedNodeId } : {}),
+        ...(bindingEpoch !== undefined ? { bindingEpoch } : {}),
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        ...(observationSeq !== undefined ? { observationSeq } : {}),
+      },
+    };
+  }
+
   if (event.type === 'ambiguous_stone') {
-    const { row, col, color, unbacked } = event.data as {
+    const { row, col, color, unbacked, expected_node_id, binding_epoch, expected_revision, observation_seq } = event.data as {
       row: number;
       col: number;
       color?: number;
       unbacked?: boolean;
+      expected_node_id?: number | null;
+      binding_epoch?: number;
+      expected_revision?: number;
+      observation_seq?: number;
     };
+    if (typeof expected_node_id === 'number' && typeof action.currentNodeId === 'number'
+      && expected_node_id !== action.currentNodeId) {
+      return state;
+    }
     if (action.platformPendingStone?.row === row && action.platformPendingStone.col === col
       && action.platformPendingStone.color === color) return state;
-    if (state.blocking?.kind === 'capture') {
+    if (state.blocking?.kind === 'capture' || state.blocking?.kind === 'conflict') {
       return state.pending === null ? state : { ...state, pending: null };
     }
     return {
@@ -128,6 +221,10 @@ export function reduceRecoveryState(state: RecoveryState, action: RecoveryAction
         col,
         ...(typeof color === 'number' ? { color } : {}),
         unbacked: Boolean(unbacked),
+        ...(typeof expected_node_id === 'number' || expected_node_id === null ? { expectedNodeId: expected_node_id } : {}),
+        ...(typeof binding_epoch === 'number' ? { bindingEpoch: binding_epoch } : {}),
+        ...(typeof expected_revision === 'number' ? { expectedRevision: expected_revision } : {}),
+        ...(typeof observation_seq === 'number' ? { observationSeq: observation_seq } : {}),
       },
     };
   }
@@ -156,7 +253,7 @@ export function reduceRecoveryState(state: RecoveryState, action: RecoveryAction
       return state;
     }
 
-    if (state.blocking?.kind === 'capture' || state.blocking?.kind === 'stone') return state;
+    if (state.blocking?.kind === 'capture' || state.blocking?.kind === 'stone' || state.blocking?.kind === 'conflict') return state;
 
     const relocation = classifyAdjacentRelocation(positions, missing);
     if (relocation) {

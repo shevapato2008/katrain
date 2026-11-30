@@ -11,6 +11,7 @@ Two assignment modes:
 """
 
 import math
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -23,6 +24,18 @@ from katrain.vision.stone_detector import Detection
 EMPTY = 0
 BLACK = 1
 WHITE = 2
+
+
+@dataclass(frozen=True)
+class CellAssignment:
+    """Per-cell detection assignment metadata produced by ``detections_to_board_detailed``."""
+
+    color: int
+    confidence: float
+    is_spilled: bool
+    offset: float
+    raw_cell: tuple[int, int] | None
+
 
 # Detections that collide on an already-claimed intersection are spilled to the nearest empty
 # neighbour only if at least this confident (a sloppily-placed real stone); a weaker collider is
@@ -248,6 +261,109 @@ class BoardStateExtractor:
                     break
         return [d for i, d in enumerate(detections) if i not in shadows]
 
+    @staticmethod
+    def _is_masked_empty(masked_cells: set | None, prev_board: np.ndarray | None, row: int, col: int) -> bool:
+        """True when (row, col) is a lit cell expected to be empty (glare suppression)."""
+        return (
+            bool(masked_cells)
+            and (row, col) in masked_cells
+            and (prev_board is None or int(prev_board[row, col]) == EMPTY)
+        )
+
+    @staticmethod
+    def _sustained_assignment(
+        row: int,
+        col: int,
+        color: int,
+        all_points: list[tuple[float, float, int, float]],
+        grid_size: int,
+    ) -> CellAssignment:
+        """Build a CellAssignment for a sustained or color-reverted cell from nearby matching detections."""
+        best_conf = 0.0
+        best_offset = 0.0
+        best_raw_cell: tuple[int, int] | None = None
+        for fy, fx, cls, conf in all_points:
+            if cls not in STONE_CLASS_IDS or cls + 1 != color:
+                continue
+            dist = math.hypot(fy - row, fx - col)
+            if dist <= SUSTAIN_RADIUS and conf > best_conf:
+                best_conf = conf
+                best_offset = dist
+                ry, rx = int(round(fy)), int(round(fx))
+                best_raw_cell = (ry, rx) if 0 <= ry < grid_size and 0 <= rx < grid_size else None
+        return CellAssignment(
+            color=color,
+            confidence=best_conf,
+            is_spilled=False,
+            offset=best_offset,
+            raw_cell=best_raw_cell,
+        )
+
+    def detections_to_board_detailed(
+        self,
+        detections: list[Detection],
+        img_w: int,
+        img_h: int,
+        occupancy_aware: bool = False,
+        masked_cells: set | None = None,
+        prev_board: np.ndarray | None = None,
+        add_threshold: float | None = None,
+        sticky_board: np.ndarray | None = None,
+        expected_board: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, dict[tuple[int, int], CellAssignment]]:
+        """Convert detected stones to a board matrix plus per-cell assignment metadata.
+
+        ``masked_cells`` (row, col) intersections are dropped from assignment — used to
+        ignore detections landing on lit-and-expected-empty intersections during LED hint
+        display, where a lit LED can be misdetected as a stone (R7.1).
+
+        ``prev_board``/``add_threshold`` enable confidence hysteresis — see
+        ``_passes_hysteresis``. ``prev_board`` (the last stable board) also drives
+        presence sustain; ``sticky_board`` (the previous frame's raw observed board)
+        drives sticky assignment; ``expected_board`` exempts cells whose expected state
+        changed from color-flip suppression. Latter options apply in occupancy-aware mode.
+        """
+        gs = self.config.grid_size
+        board = np.zeros((gs, gs), dtype=int)
+        if occupancy_aware:
+            return self._assign_occupancy_aware(
+                board,
+                detections,
+                img_w,
+                img_h,
+                masked_cells,
+                prev_board,
+                add_threshold,
+                sticky_board,
+                expected_board,
+            )
+
+        confidence = np.zeros((gs, gs), dtype=float)
+        assignments: dict[tuple[int, int], CellAssignment] = {}
+        for det in detections:
+            if det.class_id not in STONE_CLASS_IDS:
+                continue  # LED guidance classes (led_red/led_green) are not board stones
+            _, _, fx, fy, on_board = self._positions(det, img_w, img_h)
+            if not on_board:
+                continue  # off-board detection (warp-margin object) — never clamp onto a border point
+            pos_y, pos_x = int(round(fy)), int(round(fx))
+            if self._is_masked_empty(masked_cells, prev_board, pos_y, pos_x):
+                continue  # lit EMPTY intersection: presume LED glare, not a stone (adds only)
+            if not self._passes_hysteresis(det, pos_y, pos_x, prev_board, add_threshold):
+                continue
+            if det.confidence > confidence[pos_y][pos_x]:
+                color = det.class_id + 1  # 0→BLACK(1), 1→WHITE(2)
+                board[pos_y][pos_x] = color
+                confidence[pos_y][pos_x] = det.confidence
+                assignments[(pos_y, pos_x)] = CellAssignment(
+                    color=color,
+                    confidence=det.confidence,
+                    is_spilled=False,
+                    offset=math.hypot(fy - pos_y, fx - pos_x),
+                    raw_cell=(pos_y, pos_x),
+                )
+        return board, assignments
+
     def detections_to_board(
         self,
         detections: list[Detection],
@@ -258,6 +374,7 @@ class BoardStateExtractor:
         prev_board: np.ndarray | None = None,
         add_threshold: float | None = None,
         sticky_board: np.ndarray | None = None,
+        expected_board: np.ndarray | None = None,
     ) -> np.ndarray:
         """Convert detected stones to a grid_size x grid_size board matrix.
 
@@ -270,32 +387,17 @@ class BoardStateExtractor:
         presence sustain; ``sticky_board`` (the previous frame's raw observed board)
         drives sticky assignment. Both occupancy-aware only.
         """
-        gs = self.config.grid_size
-        board = np.zeros((gs, gs), dtype=int)
-        if occupancy_aware:
-            return self._assign_occupancy_aware(
-                board, detections, img_w, img_h, masked_cells, prev_board, add_threshold, sticky_board
-            )
-
-        confidence = np.zeros((gs, gs), dtype=float)
-        for det in detections:
-            if det.class_id not in STONE_CLASS_IDS:
-                continue  # LED guidance classes (led_red/led_green) are not board stones
-            cell = self._grid_cell(det, img_w, img_h)
-            if cell is None:
-                continue  # off-board detection (warp-margin object) — never clamp onto a border point
-            pos_y, pos_x = cell
-            if (
-                masked_cells
-                and (pos_y, pos_x) in masked_cells
-                and (prev_board is None or int(prev_board[pos_y][pos_x]) == EMPTY)
-            ):
-                continue  # lit EMPTY intersection: presume LED glare, not a stone (adds only)
-            if not self._passes_hysteresis(det, pos_y, pos_x, prev_board, add_threshold):
-                continue
-            if det.confidence > confidence[pos_y][pos_x]:
-                board[pos_y][pos_x] = det.class_id + 1  # 0→BLACK(1), 1→WHITE(2)
-                confidence[pos_y][pos_x] = det.confidence
+        board, _ = self.detections_to_board_detailed(
+            detections,
+            img_w,
+            img_h,
+            occupancy_aware=occupancy_aware,
+            masked_cells=masked_cells,
+            prev_board=prev_board,
+            add_threshold=add_threshold,
+            sticky_board=sticky_board,
+            expected_board=expected_board,
+        )
         return board
 
     @staticmethod
@@ -331,7 +433,8 @@ class BoardStateExtractor:
         prev_board: np.ndarray | None = None,
         add_threshold: float | None = None,
         sticky_board: np.ndarray | None = None,
-    ) -> np.ndarray:
+        expected_board: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, dict[tuple[int, int], CellAssignment]]:
         gs = board.shape[0]
         positions = [self._positions(det, img_w, img_h) for det in detections]
         # any class, for sustain -- same content as detection_points(), without recomputing it
@@ -348,25 +451,35 @@ class BoardStateExtractor:
         # placed real stone (spill it to the nearest empty neighbour) or a duplicate/false positive
         # (drop it) — decided by SPILL_MIN_CONFIDENCE, so a weak FP can't spawn a phantom.
         items.sort(key=lambda t: (-t[1].confidence, t[0]))
+        assignments: dict[tuple[int, int], CellAssignment] = {}
         for _, det, fx, fy, on_board in items:
-            sticky = self._sticky_cell(sticky_board, board, fy, fx, det.class_id + 1)
+            if not on_board:
+                continue  # off-board detection (warp-margin object) — never sticky-attach or clamp onto a border point
+            raw_cell = (int(round(fy)), int(round(fx)))
+            color = det.class_id + 1
+            sticky = self._sticky_cell(sticky_board, board, fy, fx, color)
             if sticky is not None:
                 cy, cx = sticky  # boundary-straddling stone stays on its established cell
             else:
-                if not on_board:
-                    continue  # off-board detection (warp-margin object) — never clamp onto a border point
-                cy, cx = int(round(fy)), int(round(fx))
+                cy, cx = raw_cell
             # Lit-cell mask blocks ADDITIONS only: lamp glare on an EMPTY point must not
             # become a phantom stone (R7.1), but a stone already established at a lit
             # cell keeps being recognized — dropping its detections blinded vision to
             # the very stone a "remove" lamp pointed at (lamp/recognition oscillation)
             # and force-cleared removal tracking while the stone was still on the board.
-            if masked_cells and (cy, cx) in masked_cells and (prev_board is None or int(prev_board[cy][cx]) == EMPTY):
+            if self._is_masked_empty(masked_cells, prev_board, cy, cx):
                 continue
             if not self._passes_hysteresis(det, cy, cx, prev_board, add_threshold):
                 continue
             if board[cy][cx] == EMPTY:
-                board[cy][cx] = det.class_id + 1
+                board[cy][cx] = color
+                assignments[(cy, cx)] = CellAssignment(
+                    color=color,
+                    confidence=det.confidence,
+                    is_spilled=False,
+                    offset=math.hypot(fy - cy, fx - cx),
+                    raw_cell=raw_cell,
+                )
                 continue
             if det.confidence < SPILL_MIN_CONFIDENCE:
                 continue  # weak collider on an occupied point -> drop (don't manufacture a phantom)
@@ -374,7 +487,18 @@ class BoardStateExtractor:
             if cell is None:
                 continue  # no empty cell within 1 ring -> cannot place a second stone on one point
             ny, nx = cell
-            board[ny][nx] = det.class_id + 1
+            if self._is_masked_empty(masked_cells, prev_board, ny, nx):
+                continue
+            if not self._passes_hysteresis(det, ny, nx, prev_board, add_threshold):
+                continue
+            board[ny][nx] = color
+            assignments[(ny, nx)] = CellAssignment(
+                color=color,
+                confidence=det.confidence,
+                is_spilled=True,
+                offset=math.hypot(fy - ny, fx - nx),
+                raw_cell=raw_cell,
+            )
 
         # Presence sustain: a stone from the last stable board stays while a detection
         # still sits on it — see SUSTAIN_RADIUS. At UNLIT cells any class counts (the
@@ -385,12 +509,15 @@ class BoardStateExtractor:
         # (removal deadlock: removal_pending never clears, the game stays paused).
         if prev_board is not None and all_points:
             for r, c in zip(*np.where((prev_board != EMPTY) & (board == EMPTY))):
-                lit = bool(masked_cells) and (int(r), int(c)) in masked_cells
+                r_int, c_int = int(r), int(c)
+                lit = bool(masked_cells) and (r_int, c_int) in masked_cells
                 if any(
-                    math.hypot(fy - r, fx - c) <= SUSTAIN_RADIUS and (not lit or cls in STONE_CLASS_IDS)
+                    math.hypot(fy - r_int, fx - c_int) <= SUSTAIN_RADIUS and (not lit or cls in STONE_CLASS_IDS)
                     for fy, fx, cls, _ in all_points
                 ):
-                    board[r][c] = prev_board[r][c]
+                    color = int(prev_board[r_int, c_int])
+                    board[r_int][c_int] = color
+                    assignments[(r_int, c_int)] = self._sustained_assignment(r_int, c_int, color, all_points, gs)
 
         # Colour invariant (see COLOR_FLIP_RELEASE_FRAMES). Runs after presence sustain,
         # so a cell that sustain just resurrected already carries prev's colour and is
@@ -412,17 +539,23 @@ class BoardStateExtractor:
                 if cell in self._color_flip_released:
                     continue  # latched open until the stable board adopts it
                 r, c = cell
+                if expected_board is not None and int(expected_board[r, c]) != int(prev_board[r, c]):
+                    self._color_flip_streak.pop(cell, None)
+                    self._color_flip_released.add(cell)
+                    continue
                 streak = self._color_flip_streak.get(cell, 0) + 1
                 if streak >= COLOR_FLIP_RELEASE_FRAMES:
                     del self._color_flip_streak[cell]
                     self._color_flip_released.add(cell)  # a real wrong-colour placement
                 else:
                     self._color_flip_streak[cell] = streak
-                    board[r][c] = int(prev_board[r][c])
+                    reverted_color = int(prev_board[r, c])
+                    board[r][c] = reverted_color
+                    assignments[(r, c)] = self._sustained_assignment(r, c, reverted_color, all_points, gs)
         else:
             self._color_flip_streak.clear()
             self._color_flip_released.clear()
-        return board
+        return board, assignments
 
     def cell_top(self, detections: list[Detection], img_w: int, img_h: int) -> dict:
         """Highest-confidence stone detection per rounded intersection, WITH its class:
@@ -439,17 +572,28 @@ class BoardStateExtractor:
                 out[key] = (det.confidence, det.class_id)
         return out
 
+    def cell_color_confidences(
+        self, detections: list[Detection], img_w: int, img_h: int
+    ) -> dict[tuple[int, int, int], float]:
+        """Max detection confidence per (row, col, color) where color = det.class_id + 1."""
+        out: dict[tuple[int, int, int], float] = {}
+        for det in detections:
+            if det.class_id not in STONE_CLASS_IDS:
+                continue
+            cell = self._grid_cell(det, img_w, img_h)
+            if cell is None:
+                continue  # off-board detection must not vouch for a border intersection
+            key = (cell[0], cell[1], det.class_id + 1)
+            out[key] = max(out.get(key, 0.0), det.confidence)
+        return out
+
     def cell_confidences(self, detections: list[Detection], img_w: int, img_h: int) -> dict:
         """Max detection confidence per rounded intersection — used to classify a
         pending move as confirmed vs ambiguous (PRD §3.4 ambiguous_stone)."""
         out: dict[tuple[int, int], float] = {}
-        for det in detections:
-            if det.class_id not in STONE_CLASS_IDS:
-                continue
-            key = self._grid_cell(det, img_w, img_h)
-            if key is None:
-                continue  # off-board detection must not vouch for a border intersection
-            out[key] = max(out.get(key, 0.0), det.confidence)
+        for (r, c, _), conf in self.cell_color_confidences(detections, img_w, img_h).items():
+            key = (r, c)
+            out[key] = max(out.get(key, 0.0), conf)
         return out
 
     @staticmethod

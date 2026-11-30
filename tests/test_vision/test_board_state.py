@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 from katrain.vision.board_state import BoardStateExtractor, EMPTY, BLACK, WHITE, COLOR_FLIP_RELEASE_FRAMES
 from katrain.vision.config import BoardConfig
-from katrain.vision.coordinates import grid_to_physical
+from katrain.vision.coordinates import grid_to_physical, grid_to_pixel_float
 from katrain.vision.stone_detector import Detection
 
 
@@ -323,7 +323,7 @@ class TestPresenceSustain:
     IMG = 950
 
     def _det_at_cell(self, row, col, class_id, conf, cfg):
-        from katrain.vision.coordinates import grid_to_physical
+        from katrain.vision.coordinates import grid_to_physical, grid_to_pixel_float
 
         x_mm, y_mm = grid_to_physical(col, row, config=cfg)
         return Detection(
@@ -599,3 +599,115 @@ class TestColorInvariant:
         prev = self._prev_with_white()
         board = extractor.detections_to_board([], img_w=IMG, img_h=IMG, occupancy_aware=True, prev_board=prev)
         assert board[17][15] == EMPTY
+
+
+def test_off_board_detection_does_not_sticky_attach_to_border_stone():
+    ext = BoardStateExtractor(BoardConfig(margin_cells=1.0))
+    # Board stone at (0, 0) previously observed
+    sticky = np.zeros((19, 19), dtype=int)
+    sticky[0, 0] = BLACK
+    # Off-board margin detection at grid (-0.52, 0.0) -> on_board=False, dist to (0,0)=0.52 <= 0.65
+    px, py = grid_to_pixel_float(-0.52, 0.0, 1000, 1000, ext.config)
+    det = Detection(x_center=px, y_center=py, class_id=0, confidence=0.90)
+    board, details = ext.detections_to_board_detailed([det], 1000, 1000, occupancy_aware=True, sticky_board=sticky)
+    assert board[0, 0] == EMPTY
+    assert (0, 0) not in details
+
+
+def test_spill_does_not_write_into_masked_lit_empty_cell():
+    ext = BoardStateExtractor()
+    px_main, py_main = grid_to_pixel_float(5.0, 5.0, 1000, 1000, ext.config)
+    px_col, py_col = grid_to_pixel_float(5.45, 5.0, 1000, 1000, ext.config)
+    d1 = Detection(x_center=px_main, y_center=py_main, class_id=0, confidence=0.95)
+    d2 = Detection(x_center=px_col, y_center=py_col, class_id=0, confidence=0.85)
+    # Masked empty neighbor (5, 6) must not receive spilled d2; nor sub-add cell below add_threshold
+    board, details = ext.detections_to_board_detailed(
+        [d1, d2], 1000, 1000, occupancy_aware=True, masked_cells={(5, 6)}, add_threshold=0.5
+    )
+    assert board[5, 5] == BLACK
+    assert board[5, 6] == EMPTY
+    assert (5, 6) not in details
+
+
+def test_detections_to_board_detailed_binds_exact_color_confidence_and_spill_flag():
+    ext = BoardStateExtractor()
+    px1, py1 = grid_to_pixel_float(4.02, 4.01, 1000, 1000, ext.config)
+    px2, py2 = grid_to_pixel_float(4.40, 4.00, 1000, 1000, ext.config)
+    d1 = Detection(x_center=px1, y_center=py1, class_id=0, confidence=0.92)
+    d2 = Detection(x_center=px2, y_center=py2, class_id=1, confidence=0.80)
+    board, details = ext.detections_to_board_detailed([d1, d2], 1000, 1000, occupancy_aware=True)
+    assert board[4, 4] == BLACK
+    assert details[(4, 4)].color == BLACK
+    assert details[(4, 4)].confidence == pytest.approx(0.92)
+    assert details[(4, 4)].is_spilled is False
+    # d2 spilled to (4, 5)
+    assert board[4, 5] == WHITE
+    assert details[(4, 5)].color == WHITE
+    assert details[(4, 5)].confidence == pytest.approx(0.80)
+    assert details[(4, 5)].is_spilled is True
+
+
+def test_cell_color_confidences_separates_black_and_white_on_same_cell():
+    ext = BoardStateExtractor()
+    px, py = grid_to_pixel_float(3.0, 3.0, 1000, 1000, ext.config)
+    b_det = Detection(x_center=px, y_center=py, class_id=0, confidence=0.45)
+    w_det = Detection(x_center=px, y_center=py, class_id=1, confidence=0.88)
+    cmap = ext.cell_color_confidences([b_det, w_det], 1000, 1000)
+    assert cmap[(3, 3, BLACK)] == pytest.approx(0.45)
+    assert cmap[(3, 3, WHITE)] == pytest.approx(0.88)
+
+
+def test_color_flip_releases_immediately_when_expected_board_changed():
+    ext = BoardStateExtractor()
+    prev = np.zeros((19, 19), dtype=int)
+    prev[2, 2] = BLACK
+    expected = np.zeros((19, 19), dtype=int)  # captured or expected empty/different
+    px, py = grid_to_pixel_float(2.0, 2.0, 1000, 1000, ext.config)
+    w_det = Detection(x_center=px, y_center=py, class_id=1, confidence=0.85)
+    board, details = ext.detections_to_board_detailed(
+        [w_det], 1000, 1000, occupancy_aware=True, prev_board=prev, expected_board=expected
+    )
+    assert board[2, 2] == WHITE
+    assert details[(2, 2)].color == WHITE
+
+
+def test_spill_blocked_by_add_threshold():
+    ext = BoardStateExtractor()
+    px_main, py_main = grid_to_pixel_float(5.0, 5.0, 1000, 1000, ext.config)
+    px_col, py_col = grid_to_pixel_float(5.45, 5.0, 1000, 1000, ext.config)
+    d1 = Detection(x_center=px_main, y_center=py_main, class_id=0, confidence=0.95)
+    d2 = Detection(x_center=px_col, y_center=py_col, class_id=0, confidence=0.75)
+    board, details = ext.detections_to_board_detailed(
+        [d1, d2], 1000, 1000, occupancy_aware=True, prev_board=np.zeros((19, 19), dtype=int), add_threshold=0.80
+    )
+    assert board[5, 5] == BLACK
+    assert board[5, 6] == EMPTY
+    assert (5, 6) not in details
+
+
+def test_color_flip_suppression_reverts_assignment_metadata():
+    ext = BoardStateExtractor()
+    prev = np.zeros((19, 19), dtype=int)
+    prev[2, 2] = BLACK
+    px, py = grid_to_pixel_float(2.0, 2.0, 1000, 1000, ext.config)
+    w_det = Detection(x_center=px, y_center=py, class_id=1, confidence=0.85)
+    board, details = ext.detections_to_board_detailed(
+        [w_det], 1000, 1000, occupancy_aware=True, prev_board=prev, expected_board=prev.copy()
+    )
+    assert board[2, 2] == BLACK
+    assert details[(2, 2)].color == BLACK
+    assert details[(2, 2)].confidence == 0.0
+    assert details[(2, 2)].is_spilled is False
+
+
+def test_sustained_cell_records_assignment_with_zero_confidence_when_no_matching_color():
+    ext = BoardStateExtractor()
+    prev = np.zeros((19, 19), dtype=int)
+    prev[5, 5] = BLACK
+    px, py = grid_to_pixel_float(5.0, 5.0, 1000, 1000, ext.config)
+    led_det = Detection(x_center=px, y_center=py, class_id=2, confidence=0.70)
+    board, details = ext.detections_to_board_detailed([led_det], 1000, 1000, occupancy_aware=True, prev_board=prev)
+    assert board[5, 5] == BLACK
+    assert details[(5, 5)].color == BLACK
+    assert details[(5, 5)].confidence == 0.0
+    assert details[(5, 5)].is_spilled is False

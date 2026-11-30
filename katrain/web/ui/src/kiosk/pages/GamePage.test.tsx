@@ -3,7 +3,7 @@ import { render, screen, fireEvent, waitFor, act, within } from '@testing-librar
 import { MemoryRouter, Routes, Route, useNavigate } from 'react-router-dom';
 import { ThemeProvider } from '@mui/material';
 import { kioskTheme } from '../theme';
-import { API, ApiError, type GameState } from '../../api';
+import { API, ApiError, type GameState, type PhysicalEngineErrorState } from '../../api';
 import { i18n } from '../../i18n';
 import GamePage, { deriveAiTurnState } from './GamePage';
 import { getCurrentKioskActivityStorage, __resetKioskActivityStorageForTests } from '../storage/kioskActivityStorage';
@@ -123,10 +123,11 @@ const { mockAcknowledgePaintedNode, capturedSessionOptions } = vi.hoisted(() => 
 }));
 
 let mockGameState: GameState | undefined;
-let mockConnectionLost: 'central' | null = null;
+let mockConnectionLost: 'central' | 'dropped' | 'gone' | 'rejected' | null = null;
 let mockSessionError: string | null = null;
 let mockGameEndData: { reason: 'forfeit'; result: string } | null = null;
 let mockPhysicalReminder: { kind: 'reminder' | 'escalation'; to_place: number[][]; to_remove: number[][] } | null = null;
+let mockPhysicalEngineError: PhysicalEngineErrorState | null = null;
 
 vi.mock('../../hooks/useGameSession', () => ({
   useGameSession: (options: NonNullable<typeof capturedSessionOptions.current>) => {
@@ -150,6 +151,7 @@ vi.mock('../../hooks/useGameSession', () => ({
       sendChat: vi.fn(),
       gameEndData: mockGameEndData,
       physicalReminder: mockPhysicalReminder,
+      physicalEngineError: mockPhysicalEngineError,
       // 新覆盖的「非本地对局认输成功」路径会调用它(GamePage.tsx 里未包在 try 里);
       // 缺了这一项此前从未被真调用过,加上后只是补全 mock、不改任何断言。
       clearPhysicalEngineError: vi.fn(),
@@ -238,6 +240,7 @@ describe('GamePage', () => {
     mockSyncEvents = [];
     mockPoseLocked = true;
     mockPhysicalReminder = null;
+    mockPhysicalEngineError = null;
     mockConnectionLost = null;
     strictBox.value = false;
     mockSessionError = null;
@@ -1753,6 +1756,200 @@ describe('GamePage', () => {
       renderPage();
       expect(screen.getByTestId('board')).toBeInTheDocument();
       expect(screen.queryByTestId('board3d')).toBeNull();
+    });
+  });
+
+  describe('unconditional exit guarantees (Tasks E1-E4)', () => {
+    it('Task E1: CaptureGuide yields to showExitConfirm, restores on cancel, yields to sessionGone, and allows leaving without resigning', async () => {
+      mockIsVisionEnabled = true;
+      mockGameState = makeGameState({ players_info: aiVsHuman, end_result: null });
+      mockSyncEvents = [{ seq: 1, type: 'capture_pending', data: { positions: [[7, 7, 2]] } }];
+      const { rerender } = renderPage();
+
+      const captureDialog = await screen.findByRole('dialog', { name: '请提走棋子' });
+      fireEvent.click(within(captureDialog).getByRole('button', { name: '退出对局' }));
+      const exitDialog = await screen.findByRole('dialog', { name: /认输并退出/ });
+      expect(screen.queryByRole('dialog', { name: '请提走棋子' })).toBeNull();
+
+      fireEvent.click(within(exitDialog).getByRole('button', { name: '取消' }));
+      expect(await screen.findByRole('dialog', { name: '请提走棋子' })).toBeInTheDocument();
+
+      mockConnectionLost = 'gone';
+      rerender(pageTree());
+      expect(screen.queryByRole('dialog', { name: '请提走棋子' })).toBeNull();
+      expect(screen.getByTestId('game-gone-leave')).toBeEnabled();
+
+      mockConnectionLost = null;
+      rerender(pageTree());
+      const restored = await screen.findByRole('dialog', { name: '请提走棋子' });
+      fireEvent.click(within(restored).getByRole('button', { name: '退出对局' }));
+      fireEvent.click(await screen.findByTestId('exit-leave-keep'));
+      expect(await screen.findByText('PLAY_PAGE')).toBeInTheDocument();
+    });
+
+    it('Task E1: PhysicalSyncEscalationDialog exposes Exit Game and yields to showExitConfirm and sessionGone', async () => {
+      mockIsVisionEnabled = true;
+      mockGameState = makeGameState({ players_info: aiVsHuman, end_result: null });
+      mockPhysicalReminder = { kind: 'escalation', to_place: [[3, 3]], to_remove: [] };
+      const { rerender } = renderPage();
+
+      const escalation = await screen.findByRole('dialog', { name: '物理棋盘长时间未跟上对局' });
+      fireEvent.click(within(escalation).getByRole('button', { name: '退出对局' }));
+      expect(await screen.findByRole('dialog', { name: /认输并退出/ })).toBeInTheDocument();
+      expect(screen.queryByRole('dialog', { name: '物理棋盘长时间未跟上对局' })).toBeNull();
+
+      fireEvent.click(screen.getByRole('button', { name: '取消' }));
+      expect(await screen.findByRole('dialog', { name: '物理棋盘长时间未跟上对局' })).toBeInTheDocument();
+
+      mockConnectionLost = 'gone';
+      rerender(pageTree());
+      expect(screen.queryByRole('dialog', { name: '物理棋盘长时间未跟上对局' })).toBeNull();
+      expect(screen.getByTestId('game-gone-leave')).toBeEnabled();
+    });
+
+    it('Task E2: EngineMoveErrorDialog exposes Exit Game in error and waiting phases, suppresses under showExitConfirm, and exits even if resign rejects', async () => {
+      mockIsVisionEnabled = true;
+      mockGameState = makeGameState({ players_info: aiVsHuman, end_result: null });
+      mockPhysicalEngineError = { col: 3, row: 3, attempts: 3, detail: 'genmove timeout', recovery_token: 'tok-e2' };
+      const cancelSpy = vi.spyOn(API, 'visionEngineMoveCancel').mockResolvedValue({ ok: true, awaiting_removal: true });
+      mockHandleAction.mockRejectedValueOnce(new Error('resign down'));
+      try {
+        renderPage();
+        const errDialog = await screen.findByRole('dialog', { name: '星阵连接出错' });
+        fireEvent.click(within(errDialog).getByRole('button', { name: '拿回棋子' }));
+        const waitDialog = await screen.findByRole('dialog', { name: '等待拿回棋子' });
+
+        fireEvent.click(within(waitDialog).getByRole('button', { name: '退出对局' }));
+        const exitDialog = await screen.findByRole('dialog', { name: /认输并退出/ });
+        expect(screen.queryByRole('dialog', { name: '等待拿回棋子' })).toBeNull();
+
+        // Cancel restores waiting phase intact
+        fireEvent.click(within(exitDialog).getByRole('button', { name: '取消' }));
+        const waitAgain = await screen.findByRole('dialog', { name: '等待拿回棋子' });
+
+        // Exit again, resign fails, leave without resigning still succeeds
+        fireEvent.click(within(waitAgain).getByRole('button', { name: '退出对局' }));
+        const exitAgain = await screen.findByRole('dialog', { name: /认输并退出/ });
+        fireEvent.click(within(exitAgain).getByRole('button', { name: '认输并退出' }));
+        expect(await within(exitAgain).findByText('认输没成')).toBeInTheDocument();
+        fireEvent.click(within(exitAgain).getByRole('button', { name: '先离开，不认输' }));
+        expect(await screen.findByText('PLAY_PAGE')).toBeInTheDocument();
+      } finally {
+        cancelSpy.mockRestore();
+      }
+    });
+
+    it('Task E2: opponentCountRequest exposes Exit Game when respondCount rejects and exits to pvp lobby', async () => {
+      mockGameState = makeGameState({
+        game_type: 'pvp_lobby',
+        platform_my_color: 'W',
+        players_info: {
+          B: { ...basePlayer, player_type: 'player:human', name: '对手' },
+          W: { ...basePlayer, player_type: 'player:human', name: '我' },
+        },
+      });
+      const respond = vi.spyOn(API, 'respondCount').mockRejectedValueOnce(new Error('network fail'));
+      try {
+        renderPage('/kiosk/play/pvp/room/test-session');
+        act(() => capturedSessionOptions.current?.onCountRequest?.({ requester_id: 2, requester_name: '对手' }));
+        const countDialog = await screen.findByRole('dialog', { name: '对方请求数子' });
+        fireEvent.click(within(countDialog).getByRole('button', { name: '拒绝数子' }));
+        expect(await within(countDialog).findByRole('alert')).toBeInTheDocument();
+
+        fireEvent.click(within(countDialog).getByRole('button', { name: '退出对局' }));
+        expect(screen.queryByRole('dialog', { name: '对方请求数子' })).toBeNull();
+        fireEvent.click(await screen.findByTestId('exit-leave-keep'));
+        expect(await screen.findByText('PVP_LOBBY')).toBeInTheDocument();
+      } finally {
+        respond.mockRestore();
+      }
+    });
+
+    it('Task E2: showResignConfirm renders inline resignError with leave-without-resigning fallback and clears on game over', async () => {
+      mockGameState = makeGameState({
+        game_type: 'pvp_online',
+        platform_my_color: 'W',
+        platform_phase: 'scoring',
+        players_info: {
+          B: { ...basePlayer, player_type: 'player:human', name: '对手' },
+          W: { ...basePlayer, player_type: 'player:human', name: '我' },
+        },
+      });
+      mockHandleAction.mockRejectedValueOnce(new Error('ogs down'));
+      const { rerender } = renderPage('/kiosk/play/cross-platform/game/test-session');
+
+      fireEvent.click(screen.getByText('MOCK_RESIGN'));
+      const resignDialog = await screen.findByRole('dialog', { name: '白方认输？' });
+      fireEvent.click(within(resignDialog).getByRole('button', { name: '认输' }));
+      expect(await within(resignDialog).findByRole('alert')).toHaveTextContent('认输没成');
+      expect(within(resignDialog).getByRole('button', { name: '先离开，不认输' })).toBeEnabled();
+
+      // Open OGS no-dead confirm, then end game -> both dialogs auto-close
+      fireEvent.click(within(resignDialog).getByRole('button', { name: '取消' }));
+      fireEvent.click(screen.getByText('MOCK_OGS_ACCEPT'));
+      expect(await screen.findByText('确认无死子')).toBeInTheDocument();
+      mockGameState = { ...mockGameState, end_result: 'W+R' };
+      rerender(pageTree('/kiosk/play/cross-platform/game/test-session'));
+      await waitFor(() => {
+        expect(screen.queryByText('确认无死子')).toBeNull();
+        expect(screen.queryByRole('dialog', { name: '白方认输？' })).toBeNull();
+      });
+    });
+
+    it('Task E3: pvp_local Exit Game works during recognizing + dropped connection and post-game dropped toast is suppressed while EndgameCard supports onClose', async () => {
+      const topbar = document.createElement('div');
+      topbar.id = 'kiosk-topbar-actions';
+      document.body.appendChild(topbar);
+      const delSpy = vi.spyOn(API, 'deleteSession').mockResolvedValue(undefined);
+      try {
+        mockGameState = makeGameState({
+          game_type: 'pvp_local',
+          local_confirmation: { enabled: true, status: 'recognizing' },
+          players_info: {
+            B: { ...basePlayer, player_type: 'player:human', name: '黑' },
+            W: { ...basePlayer, player_type: 'player:human', name: '白' },
+          },
+        });
+        mockConnectionLost = 'dropped';
+        renderPage('/kiosk/play/pvp/local/game/test-session');
+        const exitBtn = within(topbar).getByRole('button', { name: '退出对局' });
+        expect(exitBtn).toBeEnabled();
+        fireEvent.click(exitBtn);
+        const exitConfirm = await screen.findByRole('dialog', { name: '退出这局？' });
+        fireEvent.click(within(exitConfirm).getByRole('button', { name: '退出不保存' }));
+        expect(await screen.findByText('PLAY_PAGE')).toBeInTheDocument();
+      } finally {
+        delSpy.mockRestore();
+        topbar.remove();
+      }
+
+      // Post-game dropped toast suppressed and EndgameCard closes on Escape
+      mockGameState = makeGameState({ players_info: aiVsHuman, end_result: 'B+4.5' });
+      mockConnectionLost = 'dropped';
+      renderPage();
+      expect(screen.queryByText(/实时连接断了/)).toBeNull();
+      const card = screen.getByTestId('endgame-card');
+      fireEvent.keyDown(card, { key: 'Escape', code: 'Escape' });
+      await waitFor(() => expect(screen.queryByTestId('endgame-card')).toBeNull());
+    });
+
+    it('Task E4: showExitConfirm guards only resign-and-exit while pending, keeping leave-without-resigning and cancel immediately clickable', async () => {
+      mockGameState = makeGameState({ players_info: aiVsHuman, end_result: null });
+      mockHandleAction.mockImplementationOnce(() => new Promise(() => {}));
+      renderPage();
+      fireEvent.click(screen.getByText('退出对局'));
+      const exitDialog = await screen.findByRole('dialog', { name: /认输并退出/ });
+      const resignExitBtn = within(exitDialog).getByRole('button', { name: '认输并退出' });
+      const leaveKeepBtn = within(exitDialog).getByTestId('exit-leave-keep');
+      const cancelBtn = within(exitDialog).getByRole('button', { name: '取消' });
+
+      fireEvent.click(resignExitBtn);
+      await waitFor(() => expect(resignExitBtn).toBeDisabled());
+      expect(leaveKeepBtn).toBeEnabled();
+      expect(cancelBtn).toBeEnabled();
+
+      fireEvent.click(leaveKeepBtn);
+      expect(await screen.findByText('PLAY_PAGE')).toBeInTheDocument();
     });
   });
 });

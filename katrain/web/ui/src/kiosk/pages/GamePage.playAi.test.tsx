@@ -173,6 +173,26 @@ it('lets a screen-only free player confirm one private analysis and never auto-b
   expect(paidApi.createQuote).toHaveBeenCalledTimes(1);
 });
 
+it('cancels an active ConsumptionQuoteDialog when the game ends and suppresses it behind exit confirmation', async () => {
+  paidApi.getCatalog.mockResolvedValue({ membership_mode: 'enabled', capabilities: { quotes: true, positions: true } });
+  paidApi.createQuote.mockResolvedValue({ token: 'q', fingerprint: 'position-a', kind: 'position', source: 'wallet', wallet_max_display_points: '0.01' });
+  sessionMock.gameState = makeState({ analysis_delivered: false, analysis_allowed: true, expected_position_key: 'position-a' });
+  const { rerender } = renderPage();
+  fireEvent.click(screen.getByRole('button', { name: 'MOCK_HINT' }));
+  expect(await screen.findByTestId('consumption-quote')).toBeInTheDocument();
+
+  // Exit confirm suppresses quote dialog
+  fireEvent.click(screen.getByRole('button', { name: '退出对局' }));
+  expect(screen.queryByTestId('consumption-quote')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '取消' }));
+  expect(await screen.findByTestId('consumption-quote')).toBeInTheDocument();
+
+  // Game over cancels pending quote automatically
+  sessionMock.gameState = makeState({ analysis_delivered: false, analysis_allowed: true, expected_position_key: 'position-a', end_result: 'B+R' });
+  rerender(pageTree());
+  await waitFor(() => expect(screen.queryByTestId('consumption-quote')).toBeNull());
+});
+
 describe('N25 · 对局屏错误条与断线出口', () => {
   it('一次性操作失败说人话，不印后端原文，× 能关', () => {
     sessionMock.gameState = makeState();

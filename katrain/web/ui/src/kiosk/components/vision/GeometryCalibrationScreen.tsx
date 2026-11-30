@@ -171,6 +171,7 @@ export function GeometryCalibrationScreen({
   const [relocating, setRelocating] = useState(false);
   const [relocateError, setRelocateError] = useState<'no_board' | 'failed' | null>(null);
   const [lightError, setLightError] = useState<string | null>(null);
+  const [cancelFailed, setCancelFailed] = useState(false);
   const [rechecking, setRechecking] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
 
@@ -329,7 +330,24 @@ export function GeometryCalibrationScreen({
     }
   };
 
-  useEffect(() => { setRelocateError(null); }, [phase]);
+  const handleCancelCalibration = async (fromLightingScrim = false) => {
+    setLightError(null);
+    setActionError(null);
+    try {
+      await cancelCalibration();
+      setCancelFailed(false);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '取消标定失败';
+      if (fromLightingScrim) {
+        setLightError(message);
+        setCancelFailed(true);
+      } else {
+        setActionError(message);
+      }
+    }
+  };
+
+  useEffect(() => { setRelocateError(null); setCancelFailed(false); }, [phase]);
 
   // ── 四步的状态 ─────────────────────────────────────────────────────────────
   //
@@ -668,7 +686,7 @@ export function GeometryCalibrationScreen({
               <button
                 type="button"
                 className="kiosk-btn kiosk-btn--secondary is-danger"
-                onClick={() => void cancelCalibration()}
+                onClick={() => void handleCancelCalibration(false)}
               >
                 {t('vision:cancel_calibration', '取消标定')}
               </button>
@@ -726,9 +744,14 @@ export function GeometryCalibrationScreen({
             <div className="calib-light-voice"><b>{t('vision:voice_prompt', '语音提示')}</b>　{lightVoiceText}</div>
             {lightError && <p className="calib-light-error" role="alert">{errorText(lightError)}</p>}
             <div className="calib-light-actions">
-              <button type="button" className="kiosk-btn kiosk-btn--secondary is-danger" onClick={() => void cancelCalibration()}>
+              <button type="button" className="kiosk-btn kiosk-btn--secondary is-danger" onClick={() => void handleCancelCalibration(true)}>
                 {t('vision:cancel_calibration', '取消标定')}
               </button>
+              {cancelFailed && (
+                <button type="button" className="kiosk-btn kiosk-btn--secondary" onClick={onBack}>
+                  {backLabel || t('local:return_original_game', '返回原局')}
+                </button>
+              )}
               <button type="button" className="kiosk-btn kiosk-btn--primary"
                 disabled={rechecking || phase === 'lighting_rechecking'} onClick={() => void handleRecheckLighting()}>
                 {phase === 'lighting_rechecking' || rechecking ? t('vision:light_check_busy', '正在检测…') : t('vision:light_recheck', '调整后重新检测')}

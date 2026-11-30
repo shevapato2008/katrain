@@ -14,6 +14,8 @@ interface Props {
   reminderTick?: unknown;
   onDismiss?: () => void; // best-effort parent-state clear (retry ok:true / stale-token 409)
   onResign: () => void; // reuse GamePage's existing resign-confirm flow (state D)
+  onExit?: () => void;
+  suppressed?: boolean;
 }
 
 type Phase = 'error' | 'waiting';
@@ -25,7 +27,7 @@ type Phase = 'error' | 'waiting';
  * 409) close the dialog immediately without waiting on (or requiring) a parent-state
  * round-trip, while a genuine `physical_engine_error_resolved` broadcast still closes it
  * via `error` itself going null (see useGameSession). */
-const EngineMoveErrorDialog = ({ error, sessionId, token, boardSize, reminderTick, onDismiss, onResign }: Props) => {
+const EngineMoveErrorDialog = ({ error, sessionId, token, boardSize, reminderTick, onDismiss, onResign, onExit, suppressed = false }: Props) => {
   const { t } = useTranslation();
   const [phase, setPhase] = useState<Phase>('error');
   const [currentToken, setCurrentToken] = useState<string | null>(null);
@@ -137,7 +139,7 @@ const EngineMoveErrorDialog = ({ error, sessionId, token, boardSize, reminderTic
 
   return (
     <>
-      <Dialog open={open} maxWidth="xs" fullWidth className="kiosk-game-side-dialog">
+      <Dialog open={open && !suppressed} maxWidth="xs" fullWidth className="kiosk-game-side-dialog">
         {phase === 'error' ? (
           <>
             <DialogTitle>{t('Golaxy connection error', '星阵连接出错')}</DialogTitle>
@@ -168,6 +170,11 @@ const EngineMoveErrorDialog = ({ error, sessionId, token, boardSize, reminderTic
               <Button onClick={handleResign} color="error" disabled={busy}>
                 {t('Resign', '认输')}
               </Button>
+              {onExit && (
+                <Button onClick={onExit} color="inherit">
+                  {t('game:exit_game', '退出对局')}
+                </Button>
+              )}
             </DialogActions>
           </>
         ) : (
@@ -181,12 +188,16 @@ const EngineMoveErrorDialog = ({ error, sessionId, token, boardSize, reminderTic
             </DialogContent>
             {/* M2(2026-07-11 登记):等待态原来一颗键都没有、点背景也关不掉,而解除条件是
                 「识别盘面与数字盘面整盘一致连续 N 帧」—— 反光、手影、识别不到盘面时会一直挂住。
-                给一个始终成立的出口:认输,走页面既有的确认流(与出错态同一个 handleResign,
-                同样不自行关弹层 —— 确认之后由 GamePage 清掉)。 */}
+                给始终成立的出口:认输与退出对局,走页面既有的确认流(同样不自行关弹层)。 */}
             <DialogActions>
               <Button onClick={handleResign} color="error">
                 {t('Resign', '认输')}
               </Button>
+              {onExit && (
+                <Button onClick={onExit} color="inherit">
+                  {t('game:exit_game', '退出对局')}
+                </Button>
+              )}
             </DialogActions>
           </>
         )}

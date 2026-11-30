@@ -226,4 +226,17 @@ describe('local confirmation panels', () => {
       expect(panel.getByText('已暂停')).toBeInTheDocument();
     }
   });
+  it('keeps the topbar Exit Game button enabled even while busy is true', () => {
+    const p = props();
+    render(
+      <>
+        <div id="kiosk-topbar-actions" />
+        <LocalConfirmGame {...p} busy point={{ x: 3, y: 3 }} />
+      </>,
+    );
+    const exitBtn = screen.getByRole('button', { name: '退出对局' });
+    expect(exitBtn).toBeEnabled();
+    fireEvent.click(exitBtn);
+    expect(p.onExit).toHaveBeenCalledTimes(1);
+  });
 });

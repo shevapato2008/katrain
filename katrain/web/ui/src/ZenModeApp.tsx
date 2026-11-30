@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { Box, CssBaseline, ThemeProvider, Divider, Typography, Snackbar, Alert } from '@mui/material';
-import { API, apiPost, type GameState } from './api';
+import { API, apiPost, isSessionGoneResponse, type GameState } from './api';
 import { websocketUrl, WS_POLICY_VIOLATION, WS_SESSION_GONE_REASON, SESSION_GONE_MESSAGE } from './utils/websocketUrl';
 import { requestFailureKind } from './utils/requestFailure';
 import { i18n } from './i18n';
@@ -236,7 +236,7 @@ function ZenModeApp() {
         // `'status' in data` alone is the complete discriminant (see GamePage.tsx's
         // send()/handleTimeExpired() for why `&& data.status === 'session_gone'`
         // defeats narrowing on the fall-through `data.state` read below).
-        if ('status' in data) {
+        if (isSessionGoneResponse(data)) {
           setStatusMessage(SESSION_GONE_MESSAGE);
           return;
         }

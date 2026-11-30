@@ -4447,7 +4447,7 @@ msgid "game:engine_ended_no_result"
 msgstr "星陣返回了無法識別的終局訊號 · 這盤不判斷輸贏"
 
 msgid "game:connection_dropped"
-msgstr "即時連線斷了，棋盤不會自動更新。點「退出對局」→「先離開，不認輸」，再從「繼續上一局」回來就會重新連上"
+msgstr "即時連線斷了，棋盤不會自動更新，可以點「退出對局」離開這一局"
 
 msgid "game:recalibrate_needs_empty_board"
 msgstr "重新標定會亮燈，而且要先把棋盤上的子全部拿走；棋盤沒被移動過的話，點「仍要繼續」"

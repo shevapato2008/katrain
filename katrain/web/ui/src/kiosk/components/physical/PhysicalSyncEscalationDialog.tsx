@@ -9,12 +9,13 @@ interface Props {
   onClose: () => void;
   /** 页面降级回调；传入时解绑由页面的 useVisionSync cleanup 负责。 */
   onScreenPlay?: () => void;
+  onExit?: () => void;
 }
 
 /** Review B escape hatch: after escalate_after_s of physical lag, force a decision
  * instead of stalling the game forever. '改用屏幕落子' unbinds vision (orchestrator
  * clears the lamps, detection stops) and the game continues via on-screen taps. */
-const PhysicalSyncEscalationDialog = ({ open, toPlace, toRemove, onClose, onScreenPlay }: Props) => {
+const PhysicalSyncEscalationDialog = ({ open, toPlace, toRemove, onClose, onScreenPlay, onExit }: Props) => {
   const { t } = useTranslation();
   const restored = () => {
     API.visionResetSync().catch(() => undefined);
@@ -26,7 +27,7 @@ const PhysicalSyncEscalationDialog = ({ open, toPlace, toRemove, onClose, onScre
     onClose();
   };
   return (
-    <Dialog open={open} maxWidth="xs" fullWidth className="kiosk-game-side-dialog">
+    <Dialog open={open} onClose={onClose} maxWidth="xs" fullWidth className="kiosk-game-side-dialog">
       <DialogTitle>{t('Physical board out of sync', '物理棋盘长时间未跟上对局')}</DialogTitle>
       <DialogContent>
         <Typography variant="body2">
@@ -43,6 +44,7 @@ const PhysicalSyncEscalationDialog = ({ open, toPlace, toRemove, onClose, onScre
         <Button onClick={restored} variant="contained">{t('Board restored', '已按指示恢复')}</Button>
         <Button onClick={screenPlay} color="warning">{t('Continue on screen', '改用屏幕落子')}</Button>
         <Button onClick={onClose}>{t('Keep waiting', '继续等待')}</Button>
+        {onExit && <Button color="inherit" onClick={onExit}>{t('game:exit_game', '退出对局')}</Button>}
       </DialogActions>
     </Dialog>
   );

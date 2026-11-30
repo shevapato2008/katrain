@@ -428,16 +428,48 @@ describe('VisionSyncOverlay recovery presentation', () => {
     expect(screen.getByText('盘面与对局不一致')).toBeInTheDocument();
   });
 
-  it('keeps capture ownership after 30 seconds with no manual skip until captures clear', () => {
+  it('shows CaptureGuide with exit from t=0, enables 30s skip, hides on exitConfirmationOpen, and clears on captures_cleared', () => {
     vi.useFakeTimers();
+    const onExit = vi.fn();
     const capture = event(1, 'capture_pending', { positions: [[7, 7, 2]] });
-    const { rerender } = render(<VisionSyncOverlay {...props} syncEvents={[capture]} />);
-    act(() => vi.advanceTimersByTime(30_000));
+    const { rerender } = render(<VisionSyncOverlay {...props} onExit={onExit} syncEvents={[capture]} />);
 
     expect(screen.getByText('请提走棋子')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '跳过' })).toBeNull();
-    rerender(<VisionSyncOverlay {...props} syncEvents={[capture, event(2, 'captures_cleared')]} />);
+    const exitBtn = screen.getByRole('button', { name: '退出对局' });
+    expect(exitBtn).toBeEnabled();
+    fireEvent.click(exitBtn);
+    expect(onExit).toHaveBeenCalledTimes(1);
+
+    rerender(<VisionSyncOverlay {...props} onExit={onExit} exitConfirmationOpen syncEvents={[capture]} />);
     expect(screen.queryByText('请提走棋子')).toBeNull();
+
+    rerender(<VisionSyncOverlay {...props} onExit={onExit} exitConfirmationOpen={false} syncEvents={[capture]} />);
+    act(() => vi.advanceTimersByTime(30_000));
+    const skipBtn = screen.getByRole('button', { name: '跳过' });
+    expect(skipBtn).toBeEnabled();
+    fireEvent.click(skipBtn);
+    expect(screen.queryByText('请提走棋子')).toBeNull();
+
+    rerender(<VisionSyncOverlay {...props} onExit={onExit} syncEvents={[capture, event(2, 'capture_pending', { positions: [[7, 7, 2]] })]} />);
+    expect(screen.getByText('请提走棋子')).toBeInTheDocument();
+    rerender(<VisionSyncOverlay {...props} onExit={onExit} syncEvents={[capture, event(2, 'capture_pending', { positions: [[7, 7, 2]] }), event(3, 'captures_cleared')]} />);
+    expect(screen.queryByText('请提走棋子')).toBeNull();
+  });
+
+  it('shows exit button on board_lost dialog and hides it when exitConfirmationOpen is true', () => {
+    vi.useFakeTimers();
+    const onExit = vi.fn();
+    const lost = event(1, 'board_lost');
+    const { rerender } = render(<VisionSyncOverlay {...props} onExit={onExit} syncEvents={[lost]} />);
+    act(() => vi.advanceTimersByTime(10_000));
+
+    expect(screen.getByText('棋盘检测异常')).toBeInTheDocument();
+    const exitBtn = screen.getByRole('button', { name: '退出对局' });
+    fireEvent.click(exitBtn);
+    expect(onExit).toHaveBeenCalledTimes(1);
+
+    rerender(<VisionSyncOverlay {...props} onExit={onExit} exitConfirmationOpen syncEvents={[lost]} />);
+    expect(screen.queryByText('棋盘检测异常')).toBeNull();
   });
 
   it('synced verifies recovery and clears a persistent board-loss dialog', async () => {

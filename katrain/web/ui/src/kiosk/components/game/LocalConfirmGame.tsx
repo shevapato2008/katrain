@@ -125,7 +125,7 @@ export default function LocalConfirmGame({ gameState, playerRanks, input, point,
     <strong>{t('game:local_pvp', '本地对局')}</strong>
     <span>{t('game:local_move_number', '第 {n} 手').replace('{n}', String(gameState.current_node_index))} · {t('game:board_lines', '{n} 路').replace('{n}', String(size))}</span>
     <button type="button" onClick={() => setDialog('guide')}><Icon name="speaker-high" />{t('game:local_guide', '落子说明')}</button>
-    <button type="button" disabled={busy} onClick={onExit}><Icon name="arrow-left" />{t('game:exit_game', '退出对局')}</button>
+    <button type="button" onClick={onExit}><Icon name="arrow-left" />{t('game:exit_game', '退出对局')}</button>
   </div>;
 
   const seat = (color: 'B' | 'W') => {

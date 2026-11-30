@@ -338,7 +338,7 @@ describe('leaving is unconditional (R1)', () => {
     mockHandleAction.mockRejectedValueOnce(stillLive());
     renderPage();
     openExitDialog();
-    fireEvent.click(screen.getByRole('button', { name: '退出' }));
+    fireEvent.click(screen.getByRole('button', { name: '认输并退出' }));
 
     await screen.findByText('认输没成');
     expect(screen.getByTestId('exit-leave-keep')).toBeInTheDocument();

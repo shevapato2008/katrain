@@ -20,3 +20,12 @@ it('restored resets sync; screen-play unbinds vision', async () => {
   fireEvent.click(screen.getByText('改用屏幕落子'));
   await waitFor(() => expect(unbind).toHaveBeenCalledTimes(1));
 });
+
+it('exposes an unconditional exit button when onExit is provided', () => {
+  const onExit = vi.fn();
+  render(<PhysicalSyncEscalationDialog {...base} onExit={onExit} />);
+  const exitBtn = screen.getByRole('button', { name: '退出对局' });
+  expect(exitBtn).toBeEnabled();
+  fireEvent.click(exitBtn);
+  expect(onExit).toHaveBeenCalledTimes(1);
+});

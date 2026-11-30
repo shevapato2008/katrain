@@ -737,4 +737,33 @@ describe('shared translator seam', () => {
     expect(screen.getByTestId('geometry-diagnostic-card')).toHaveTextContent('가장자리의 장애물을 치운 후 다시 시도하세요.');
     expect(relocate).toHaveBeenCalledTimes(1);
   });
+
+  it('exposes a fallback exit to onBack when cancelCalibration rejects on the lighting pause scrim', async () => {
+    const onBack = vi.fn();
+    status = {
+      ...status,
+      phase: 'lighting_paused',
+      pause_reason: 'frame_overexposed',
+    };
+    cancelCalibration.mockRejectedValueOnce(new Error('capture service unreachable'));
+    render(
+      <ThemeProvider theme={kioskTheme}>
+        <MemoryRouter>
+          <GeometryCalibrationScreen
+            backLabel="返回原局"
+            onBack={onBack}
+            title="棋盘标定"
+            sub="先把棋盘清空 · 四角和天元共 5 个定位点"
+          />
+        </MemoryRouter>
+      </ThemeProvider>,
+    );
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消标定' }));
+    expect(await within(dialog).findByRole('alert')).toBeInTheDocument();
+    const fallbackBtn = within(dialog).getByRole('button', { name: '返回原局' });
+    expect(fallbackBtn).toBeEnabled();
+    fireEvent.click(fallbackBtn);
+    expect(onBack).toHaveBeenCalledTimes(1);
+  });
 });

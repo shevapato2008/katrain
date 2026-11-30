@@ -188,9 +188,15 @@ export interface SessionGoneResponse {
   status: 'session_gone';
 }
 
-/** 这两个端点要么回常规回执,要么回「这局没了」。写成联合类型是为了让 `tsc -b` 在每个
-    读 `.state` 的调用点上强制先收窄 —— 正是漏掉的那三处缺的信号。 */
-export type EndGameResponse = SessionResponse | SessionGoneResponse;
+/** 这两个端点要么回常规回执(含 OGS 异步 `status: "pending"`),要么回「这局没了」。
+    写成联合类型是为了让 `tsc -b` 在每个读 `.state` 的调用点上强制先收窄。 */
+export type EndGameResponse = (SessionResponse & { status?: 'pending' | 'ok' }) | SessionGoneResponse;
+
+export function isSessionGoneResponse<T extends object>(
+  res: T | SessionGoneResponse | null | undefined,
+): res is SessionGoneResponse {
+  return !!res && typeof res === 'object' && 'status' in res && (res as { status?: unknown }).status === 'session_gone';
+}
 
 // --- Cross-platform play types ---
 
@@ -570,24 +576,59 @@ export function authHeaders(token?: string | null): Record<string, string> {
   return resolved ? { Authorization: `Bearer ${resolved}` } : {};
 }
 
-export async function apiPost(path: string, payload: any, token?: string | null) {
-  const headers: Record<string, string> = { "Content-Type": "application/json", ...authHeaders(token) };
-  const response = await fetch(path, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(payload || {}),
-  });
-  if (!response.ok) {
-    const body = await response.text();
-    let detail: unknown;
-    try {
-      detail = (JSON.parse(body) as { detail?: unknown }).detail;
-    } catch {
-      detail = undefined; // 不是 JSON(网关 502 页)或 JSON 是 null —— 没有 detail 可读
-    }
-    throw new ApiError(response.status, `Request failed ${response.status}: ${body}`, detail);
+async function withBoundedTimeout<T>(
+  timeoutMs: number,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const operation = run(controller.signal);
+  operation.catch(() => undefined);
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error('Request timed out'));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
-  return response.json();
+}
+
+export async function apiPost(
+  path: string,
+  payload: any,
+  token?: string | null,
+  options?: { timeoutMs?: number },
+) {
+  const headers: Record<string, string> = { "Content-Type": "application/json", ...authHeaders(token) };
+  const execute = async (signal?: AbortSignal) => {
+    const response = await fetch(path, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload || {}),
+      ...(signal ? { signal } : {}),
+    });
+    if (!response.ok) {
+      const body = await response.text();
+      let detail: unknown;
+      try {
+        detail = (JSON.parse(body) as { detail?: unknown }).detail;
+      } catch {
+        detail = undefined; // 不是 JSON(网关 502 页)或 JSON 是 null —— 没有 detail 可读
+      }
+      throw new ApiError(response.status, `Request failed ${response.status}: ${body}`, detail);
+    }
+    return response.json();
+  };
+  if (options?.timeoutMs) {
+    return withBoundedTimeout(options.timeoutMs, (signal) => execute(signal));
+  }
+  return execute();
 }
 
 export interface VisionRecoveryIdentity {
@@ -654,14 +695,17 @@ export const API = {
      研究页那两处(`useResearchSession.ts`、galaxy `ResearchPage.tsx`)是裸 fetch 且吞掉失败 ——
      那边是「离开时顺手收拾」;这里失败了**不能装作已退出**,所以抛。 */
   deleteSession: async (sessionId: string): Promise<void> => {
-    const response = await fetch(`/api/session/${encodeURIComponent(sessionId)}`, {
-      method: "DELETE",
-      headers: authHeaders(),
+    await withBoundedTimeout(10_000, async (signal) => {
+      const response = await fetch(`/api/session/${encodeURIComponent(sessionId)}`, {
+        method: "DELETE",
+        headers: authHeaders(),
+        signal,
+      });
+      if (!response.ok) {
+        const body = await response.text();
+        throw new ApiError(response.status, `Request failed ${response.status}: ${body}`);
+      }
     });
-    if (!response.ok) {
-      const body = await response.text();
-      throw new ApiError(response.status, `Request failed ${response.status}: ${body}`);
-    }
   },
   // GET /api/state requires an authenticated user (server.py: Depends(get_current_user)).
   // It used to send no Authorization header, which only worked because the server also
@@ -683,7 +727,7 @@ export const API = {
       pass_move: coords === null,
     }, token),
   confirmLocalMove: (request: LocalConfirmRequest, token?: string): Promise<SessionResponse & { accepted: boolean }> =>
-    apiPost('/api/local/confirm', request, token),
+    apiPost('/api/local/confirm', request, token, { timeoutMs: 15_000 }),
   readyLocalGame: (session_id: string, expected_game_id: string, input: 'screen' | 'physical', token?: string): Promise<SessionResponse> =>
     apiPost('/api/local/ready', { session_id, expected_game_id, input }, token),
   undo: (sessionId: string, nTimes: number | string = 1): Promise<SessionResponse> =>
@@ -728,17 +772,17 @@ export const API = {
   /* `color` 只给本地对局(pvp_local):后端对 pvp_local **必须**带、对其它模式**带了就 400**
      ⇒ 没给时 body 里绝不能出现这个键。 */
   resign: (sessionId: string, token?: string, color?: 'B' | 'W'): Promise<EndGameResponse> =>
-    apiPost("/api/resign", color ? { session_id: sessionId, color } : { session_id: sessionId }, token),
+    apiPost("/api/resign", color ? { session_id: sessionId, color } : { session_id: sessionId }, token, { timeoutMs: 15_000 }),
   timeout: (sessionId: string, token?: string, expect?: {
     expected_game_id: string; expected_node_id: number; color: 'B' | 'W';
   }): Promise<EndGameResponse> =>
-    apiPost("/api/timeout", { session_id: sessionId, ...expect }, token),
+    apiPost("/api/timeout", { session_id: sessionId, ...expect }, token, { timeoutMs: 15_000 }),
   requestCount: (sessionId: string, token?: string): Promise<any> =>
     apiPost("/api/count/request", { session_id: sessionId }, token),
   lobbyTerritory: (sessionId: string, token?: string): Promise<LobbyTerritoryResult> =>
     apiPost("/api/pvp/territory", { session_id: sessionId }, token),
   respondCount: (sessionId: string, accept: boolean, token?: string): Promise<any> =>
-    apiPost("/api/count/respond", { session_id: sessionId, accept }, token),
+    apiPost("/api/count/respond", { session_id: sessionId, accept }, token, { timeoutMs: 15_000 }),
   pauseTimer: (sessionId: string): Promise<SessionResponse> =>
     apiPost("/api/timer/pause", { session_id: sessionId }),
   rotate: (sessionId: string): Promise<SessionResponse> =>
@@ -870,9 +914,9 @@ export const API = {
   visionConfirmPoseLock: (): Promise<void> =>
     apiPost("/api/v1/vision/pose-lock/confirm", {}),
   visionBind: (sessionId: string): Promise<void> =>
-    apiPost("/api/v1/vision/bind", { session_id: sessionId }),
+    apiPost("/api/v1/vision/bind", { session_id: sessionId }, undefined, { timeoutMs: 15_000 }),
   visionUnbind: (): Promise<void> =>
-    apiPost("/api/v1/vision/unbind", {}),
+    apiPost("/api/v1/vision/unbind", {}, undefined, { timeoutMs: 10_000 }),
   // adopt='digital' (default): trust-digital recovery — re-baseline to the game, clear the
   // stuck removal/pause. adopt='physical': accept the camera board as-is (ambiguous 忽略) so
   // the ignored stone isn't re-detected.
@@ -926,16 +970,16 @@ export const API = {
   visionDetectedBoard: (): Promise<VisionDetectedBoardResponse> =>
     fetch("/api/v1/vision/detected-board").then(r => r.json()),
   visionConfirmReviewMove: (payload: VisionReviewConfirmPayload, token?: string): Promise<VisionReviewConfirmResponse> =>
-    apiPost("/api/v1/vision/review/confirm", payload, token),
+    apiPost("/api/v1/vision/review/confirm", payload, token, { timeoutMs: 15_000 }),
   visionResampleReview: (payload?: VisionReviewResamplePayload, token?: string): Promise<{ ok: boolean }> =>
-    apiPost("/api/v1/vision/review/resample", payload ?? {}, token),
+    apiPost("/api/v1/vision/review/resample", payload ?? {}, token, { timeoutMs: 10_000 }),
   // Task 9: engine-move recovery dialog actions. 200 {ok:false, recovery_token} is a
   // normal "failed again" outcome (NOT an HTTP error); a 409 (stale/consumed token) DOES
   // reject via apiPost's !response.ok throw — callers treat that as "recovery expired".
   visionEngineMoveRetry: (sessionId: string, recoveryToken: string, token?: string): Promise<EngineMoveRetryResponse> =>
-    apiPost("/api/v1/vision/engine-move/retry", { session_id: sessionId, recovery_token: recoveryToken }, token),
+    apiPost("/api/v1/vision/engine-move/retry", { session_id: sessionId, recovery_token: recoveryToken }, token, { timeoutMs: 15_000 }),
   visionEngineMoveCancel: (sessionId: string, recoveryToken: string, token?: string): Promise<EngineMoveCancelResponse> =>
-    apiPost("/api/v1/vision/engine-move/cancel", { session_id: sessionId, recovery_token: recoveryToken }, token),
+    apiPost("/api/v1/vision/engine-move/cancel", { session_id: sessionId, recovery_token: recoveryToken }, token, { timeoutMs: 15_000 }),
 
   // AI Hint API (free games only)
   hint: (sessionId: string, topN?: number, lamps?: LiveHintLease): Promise<HintResponse> =>

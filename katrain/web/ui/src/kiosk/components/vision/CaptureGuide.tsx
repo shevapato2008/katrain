@@ -19,6 +19,7 @@ import {
 interface CaptureGuideProps {
   positions: Array<{ row: number; col: number; color: number }>; // color: 1=black, 2=white
   onDismiss?: () => void;
+  onExit?: () => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -41,7 +42,7 @@ function toGTP(row: number, col: number): string {
 
 const SKIP_DELAY_MS = 30_000;
 
-const CaptureGuide = ({ positions, onDismiss }: CaptureGuideProps) => {
+const CaptureGuide = ({ positions, onDismiss, onExit }: CaptureGuideProps) => {
   const { t } = useTranslation();
   const [showSkip, setShowSkip] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -107,10 +108,18 @@ const CaptureGuide = ({ positions, onDismiss }: CaptureGuideProps) => {
         </Box>
       </DialogContent>
 
-      {showSkip && onDismiss && (
-        <DialogActions sx={{ justifyContent: 'center', pb: 2 }}>
-          <Button variant="outlined" color="warning" size="large" onClick={onDismiss}>
-            {t("跳过", "跳过")}</Button>
+      {(onExit || (showSkip && onDismiss)) && (
+        <DialogActions sx={{ justifyContent: 'center', gap: 1, pb: 2 }}>
+          {onExit && (
+            <Button variant="outlined" color="inherit" size="large" onClick={onExit}>
+              {t('game:exit_game', '退出对局')}
+            </Button>
+          )}
+          {showSkip && onDismiss && (
+            <Button variant="outlined" color="warning" size="large" onClick={onDismiss}>
+              {t("跳过", "跳过")}
+            </Button>
+          )}
         </DialogActions>
       )}
     </Dialog>

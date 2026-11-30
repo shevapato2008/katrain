@@ -107,6 +107,44 @@ describe('the session-is-gone signal', () => {
     expect(result.current.gameState).toBeNull();
   });
 
+  it('does NOT misclassify OGS resign status: "pending" as session_gone and applies its state', async () => {
+    const state = minimalState();
+    vi.mocked(API.resign).mockResolvedValue({ session_id: 'session-1', state, status: 'pending' } as never);
+    const { result } = renderHook(() => useGameSession({ token: 'token-1' }));
+    act(() => result.current.setSessionId('session-1'));
+    await waitFor(() => expect(result.current.sessionId).toBe('session-1'));
+
+    await act(async () => {
+      await result.current.handleAction('resign');
+    });
+
+    expect(result.current.connectionLost).toBeNull();
+    expect(result.current.error).toBeNull();
+    expect(result.current.gameState).toEqual(state);
+  });
+
+  it('aborts hanging resign and deleteSession requests after bounded timeout', async () => {
+    vi.useFakeTimers();
+    const { API: actualApi } = await vi.importActual<typeof import('../api')>('../api');
+    const fetchMock = vi.fn(() => new Promise(() => {}));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const resignReq = actualApi.resign('s1', 'tok');
+      const resignFail = expect(resignReq).rejects.toThrow(/timed out/i);
+      await vi.advanceTimersByTimeAsync(15_000);
+      await resignFail;
+      expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true);
+
+      const delReq = actualApi.deleteSession('s1');
+      const delFail = expect(delReq).rejects.toThrow(/timed out/i);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await delFail;
+      expect(fetchMock.mock.calls[1][1].signal.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('flags gone when the socket closes with 1008 session_gone', async () => {
     vi.mocked(API.getState).mockResolvedValue({ session_id: 'session-1', state: minimalState() });
     vi.stubGlobal('WebSocket', MockWebSocket);

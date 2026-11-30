@@ -182,4 +182,37 @@ describe('EngineMoveErrorDialog', () => {
     expect(onResign).toHaveBeenCalledTimes(1);
     expect(screen.getByText('等待拿回棋子')).toBeInTheDocument();
   });
+
+  it('keeps Exit Game enabled while busy in error phase, in waiting phase, and preserves phase across suppressed toggle', async () => {
+    let resolveRetry!: (value: { ok: boolean }) => void;
+    retry.mockReturnValueOnce(new Promise<{ ok: boolean }>((resolve) => { resolveRetry = resolve; }));
+    cancel.mockResolvedValueOnce({ ok: true, awaiting_removal: true });
+    const onExit = vi.fn();
+    const { rerender } = render(<EngineMoveErrorDialog {...base} onExit={onExit} error={baseError} />);
+
+    // Error phase while busy: Exit Game stays enabled
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    const exitInError = screen.getByRole('button', { name: '退出对局' });
+    expect(exitInError).toBeEnabled();
+    fireEvent.click(exitInError);
+    expect(onExit).toHaveBeenCalledTimes(1);
+
+    // Resolve retry as failed so dialog stays in error phase, then transition to waiting
+    resolveRetry({ ok: false });
+    await waitFor(() => expect(screen.getByRole('button', { name: '拿回棋子' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: '拿回棋子' }));
+    expect(await screen.findByText('等待拿回棋子')).toBeInTheDocument();
+
+    // Waiting phase exposes enabled Exit Game
+    const exitInWaiting = screen.getByRole('button', { name: '退出对局' });
+    expect(exitInWaiting).toBeEnabled();
+    fireEvent.click(exitInWaiting);
+    expect(onExit).toHaveBeenCalledTimes(2);
+
+    // Suppressing hides the dialog without losing waiting phase
+    rerender(<EngineMoveErrorDialog {...base} onExit={onExit} suppressed error={baseError} />);
+    await waitFor(() => expect(screen.queryByText('等待拿回棋子')).toBeNull());
+    rerender(<EngineMoveErrorDialog {...base} onExit={onExit} suppressed={false} error={baseError} />);
+    expect(await screen.findByText('等待拿回棋子')).toBeInTheDocument();
+  });
 });

@@ -1,7 +1,7 @@
 import { uiMessage, renderUiMessage, type UiMessage } from '../kiosk/utils/uiMessage';
 import { useTranslation } from './useTranslation';
 import { useState, useEffect, useLayoutEffect, useCallback, useRef, type SetStateAction } from 'react';
-import { API, verifiedSpectatorCount, type EndGameResponse, type GameState, type PhysicalEngineErrorState, type PlatformClockState, type VisionRecoveryIdentity, type RecoveryRefreshResult } from '../api';
+import { API, isSessionGoneResponse, verifiedSpectatorCount, type EndGameResponse, type GameState, type PhysicalEngineErrorState, type PlatformClockState, type VisionRecoveryIdentity, type RecoveryRefreshResult } from '../api';
 import { websocketUrl, WS_POLICY_VIOLATION, WS_SESSION_GONE_REASON, SESSION_GONE_MESSAGE } from '../utils/websocketUrl';
 import { readAudioPref } from '../utils/audioPrefs';
 import { requestFailureKind } from '../utils/requestFailure';
@@ -459,13 +459,9 @@ export const useGameSession = (options: UseGameSessionOptions = {}) => {
             else if (action === 'rotate') await API.rotate(sessionId);
             else if (action === 'mistake-prev') result = await API.findMistake(sessionId, 'undo');
             else if (action === 'mistake-next') result = await API.findMistake(sessionId, 'redo');
-            // Task 2 的 200 空回执。只看 `result?.state` 会把它当成静默成功:框关掉、棋局
-            // 永远不终局、页面完全不知道这局已经死了。它**不带**任何结果 —— 会话没了不等于
-            // 远端认输了(真正的远端认输在 gateway.py:399-420,那条路这时根本没走到)。
-            // `'status' in result` 是完整判别式:`SessionResponse` 没有 `status` 这个键。
-            // **不要**写成 `&& result.status === 'session_gone'` —— 那个复合形式会让 TS
-            // 在落空分支上收不窄,下面读 `result.state` 当场报错(GamePage 的 send() 记过)。
-            if (result && 'status' in result) {
+            // Task 2 的 200 空回执：仅 `status === 'session_gone'` 表示会话已丢失，
+            // 不能把 OGS 异步认输回执 `{ status: 'pending', state }` 误判成 session_gone。
+            if (isSessionGoneResponse(result)) {
                 setConnectionLost('gone');
                 setError(uiMessage('game:session_gone', SESSION_GONE_MESSAGE));
                 return;

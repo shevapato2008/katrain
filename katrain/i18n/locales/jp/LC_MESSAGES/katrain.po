@@ -4469,8 +4469,7 @@ msgid "game:engine_ended_no_result"
 msgstr "Golaxy から認識できない終局信号が返りました · この対局は勝敗を判定しません"
 
 msgid "game:connection_dropped"
-msgstr ""
-"リアルタイム接続が切れたため、盤面は自動更新されません。「対局を抜ける」→「投了せずに抜ける」を押し、「前回の対局を続ける」から戻ると再接続されます"
+msgstr "リアルタイム接続が切れたため、盤面は自動更新されません。「対局を抜ける」を押してこの対局を抜けられます"
 
 msgid "game:recalibrate_needs_empty_board"
 msgstr "再校正では LED が点灯し、盤上の石をすべて取り除く必要があります。碁盤が動いていなければ「このまま続ける」を押してください"

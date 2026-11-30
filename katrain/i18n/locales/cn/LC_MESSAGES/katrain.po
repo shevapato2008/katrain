@@ -4303,7 +4303,7 @@ msgid "game:engine_ended_no_result"
 msgstr "星阵返回了无法识别的终局信号 · 这盘不判断输赢"
 
 msgid "game:connection_dropped"
-msgstr "实时连接断了，棋盘不会自动更新。点「退出对局」→「先离开，不认输」，再从「继续上一局」回来就会重新连上"
+msgstr "实时连接断了，棋盘不会自动更新，可以点「退出对局」离开这一局"
 
 msgid "game:recalibrate_needs_empty_board"
 msgstr "重新标定会亮灯，而且要先把棋盘上的子全部拿走；棋盘没被挪过的话，点「仍要继续」"

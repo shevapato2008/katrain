@@ -568,7 +568,11 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen
 
       {/* ---- Capture guide (blocking) ---- */}
       {!exitConfirmationOpen && recovery.blocking?.kind === 'capture' && (
-        <CaptureGuide positions={recovery.blocking.positions} />
+        <CaptureGuide
+          positions={recovery.blocking.positions}
+          onExit={onExit}
+          onDismiss={() => setRecovery((state) => ({ ...state, blocking: null }))}
+        />
       )}
 
       {/* ---- Board mismatch dialog (blocking, diff + restore checklist) ---- */}
@@ -637,7 +641,12 @@ const VisionSyncOverlay = ({ syncEvents, onDismiss, onExit, exitConfirmationOpen
               {t('vision:board_lost_hint', '看一下摄像头有没有被挡住、棋盘有没有被挪动；挪动过的话要重新标定')}
             </Typography>
           </DialogContent>
-          <DialogActions sx={{ justifyContent: 'center', pb: 2 }}>
+          <DialogActions sx={{ justifyContent: 'center', gap: 1, pb: 2 }}>
+            {onExit && (
+              <Button variant="outlined" color="inherit" onClick={onExit}>
+                {t('game:exit_game', '退出对局')}
+              </Button>
+            )}
             <Button
               variant="contained"
               onClick={() => {

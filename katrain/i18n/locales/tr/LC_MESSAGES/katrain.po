@@ -4620,8 +4620,8 @@ msgstr ""
 
 msgid "game:connection_dropped"
 msgstr ""
-"Canlı bağlantı koptu, tahta kendiliğinden güncellenmeyecek. «Oyundan çık» → "
-"«Terk etmeden çık» deyip «Son oyuna devam et» ile geri dönün"
+"Canlı bağlantı koptu, tahta kendiliğinden güncellenmeyecek. Bu oyundan "
+"çıkmak için «Oyundan çık» düğmesine dokunun"
 
 msgid "game:recalibrate_needs_empty_board"
 msgstr ""

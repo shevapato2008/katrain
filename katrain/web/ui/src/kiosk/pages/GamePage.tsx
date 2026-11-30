@@ -35,7 +35,7 @@ import PhysicalPlayStatusChip from '../components/physical/PhysicalPlayStatusChi
 import PhysicalSyncEscalationDialog from '../components/physical/PhysicalSyncEscalationDialog';
 import EngineMoveErrorDialog from '../components/physical/EngineMoveErrorDialog';
 import HintPanel from '../components/physical/HintPanel';
-import { API, ApiError, type HintResponse, type OwnershipPoint, type JudgePoint, type AnalysisCandidate, type AnalysisPoint, type EngineItemCounts, type GameState } from '../../api';
+import { API, ApiError, isSessionGoneResponse, type HintResponse, type OwnershipPoint, type JudgePoint, type AnalysisCandidate, type AnalysisPoint, type EngineItemCounts, type GameState } from '../../api';
 import { readActiveSession, writeActiveSession, clearActiveSession } from '../utils/activeSession';
 import { requestFailureKind, type RequestFailureKind } from '../../utils/requestFailure';
 import { failureLine } from '../components/report/reviewPresentation';
@@ -157,7 +157,7 @@ const EndgameCard = ({ gameState, t, onExit, onReview, celebrating }: EndgameCar
   const [dismissed, setDismissed] = useState(false);
   if (dismissed) return null;
   return (
-    <Dialog open className="kiosk-game-side-dialog" data-testid="endgame-card">
+    <Dialog open className="kiosk-game-side-dialog" data-testid="endgame-card" onClose={() => setDismissed(true)}>
       <DialogContent sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 1 }}>
       <EmojiEvents data-testid="result-trophy" className={celebrating ? 'game-win-trophy' : undefined}
         sx={{ color: 'primary.main', fontSize: 32 }} />
@@ -274,6 +274,8 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
 
   const [showResignConfirm, setShowResignConfirm] = useState(false);
   const [showExitConfirm, setShowExitConfirm] = useState(false);
+  const [resigningConfirm, setResigningConfirm] = useState(false);
+  const [resigningExit, setResigningExit] = useState(false);
   // 升降级结算: what this game did to the player's rank. Asked once, when the game
   // ends, and only for a server-issued ladder game. The answer comes from the
   // server rather than from diffing two /api/ladder/me reads, because a game that
@@ -316,15 +318,23 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
     timeoutAttemptRef.current = null;
   }, [timeoutScope]);
 
-  // 终局是权威状态：若倒计时恰好落在「退出确认」已打开期间，不能留下看似还可继续下的旧弹窗。
+  const paidCancelRef = useRef(paid.cancel);
+  useEffect(() => {
+    paidCancelRef.current = paid.cancel;
+  }, [paid.cancel]);
+
+  // 终局是权威状态：若倒计时恰好落在「退出确认」或「认输/计费确认」已打开期间，不能留下看似还可继续下的旧弹窗。
   // This must stay above the loading return so the first game-state update never changes
   // GamePage's Hook sequence (a production build otherwise leaves the kiosk black).
   useEffect(() => {
     if (sessionIsGameOver) {
       setShowExitConfirm(false);
+      setShowResignConfirm(false);
+      setOgsNoDeadConfirm(null);
       setReminderOpen(false);
       setEscalationOpen(false);
       setCameraDisconnectToast(false);
+      paidCancelRef.current();
     }
   }, [sessionIsGameOver]);
 
@@ -573,7 +583,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
     enabled: confirmationGame?.game_type === 'pvp_local' && confirmationGame.local_confirmation?.enabled === true
       && !sessionIsGameOver && !confirmationGame.awaiting_count && !session.connectionLost
       && (!physicalPlay || physicalPreparation === 'ready'),
-    recognizing: confirmationGame?.local_confirmation?.status === 'recognizing',
+    recognizing: !session.connectionLost && confirmationGame?.local_confirmation?.status === 'recognizing',
     submit: async (request) => {
       if (!sessionId || !confirmationGame) throw new Error('No active game');
       if (!physicalPlay) {
@@ -981,14 +991,8 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
       try {
         const res = await API.timeout(sessionId, token ?? undefined, expect);
         if (!current()) return;
-        // Task 2's 200 空回执：这局在服务端已经没了。retryDelivery 重发救不回一个被
-        // 回收的会话 —— 落到这里必须直接报出去,不能再走下面的 setTimeoutError(null)
-        // (那条路以前只在真的送达成功时才走,现在会把「没了」悄悄当成「送达了」)。
-        // `'status' in res` alone is the complete discriminant: SessionResponse never
-        // has a `status` key, and `'session_gone'` is the only value SessionGoneResponse
-        // ever carries. Adding `&& res.status === 'session_gone'` here defeats TS's
-        // narrowing on the fall-through branch below (verified against tsc directly).
-        if ('status' in res) {
+        // Task 2's 200 空回执：仅 `status === 'session_gone'` 表示会话已丢失。
+        if (isSessionGoneResponse(res)) {
           session.reportSessionGone();
           return;
         }
@@ -1025,7 +1029,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
       // Same gone shape as the bound-timeout `send()` above: no `.state`, and retrying
       // cannot bring an evicted session back. Report it and stop — do not clear
       // timeoutError as if the timeout had been delivered.
-      if ('status' in res) {
+      if (isSessionGoneResponse(res)) {
         session.reportSessionGone();
         return;
       }
@@ -1152,6 +1156,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
       if (action === 'count' && ogsGame) return;
     }
     if (action === 'resign') {
+      setResignError(null);
       setShowResignConfirm(true);
       return;
     }
@@ -1599,7 +1604,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
           都会指错。 */}
       <Snackbar
         className="kiosk-game-toast"
-        open={!!session.connectionLost && !connectionNoticeDismissed}
+        open={!!session.connectionLost && !connectionNoticeDismissed && !(isGameOver && session.connectionLost === 'dropped')}
         anchorOrigin={{ vertical: 'top', horizontal: 'center' }}
       >
         <Alert severity="error" onClose={() => setConnectionNoticeDismissed(true)}>
@@ -1638,7 +1643,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
           onRetryBind={localPhysicalGame ? retryLocalRecovery : undefined}
           onEmptyCalibration={localPhysicalGame ? () => setLocalRecovery(previous => ({ ...previous, calibration: true })) : undefined}
           key={localPhysicalGame ? `${recoveryScope}|${showExitConfirm}` : String(visionStatus.poseLocked)}
-          open={recalOpen && !escalationOpen && !showExitConfirm}
+          open={recalOpen && !escalationOpen && !showExitConfirm && !showResignConfirm && !sessionGone}
           // Other modes keep their existing dismissal; local recovery exposes the
           // original game's exit flow and reopens after an exit is cancelled.
           onClose={localPhysicalGame ? handleExit : () => undefined}
@@ -1783,7 +1788,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
 
       }
       <TerritoryDialog
-        source="ranked" open={isRanked && !isGameOver && rankedTerritory.visible} phase={rankedTerritory.phase}
+        source="ranked" open={isRanked && !isGameOver && rankedTerritory.visible && !showExitConfirm && !showResignConfirm && !sessionGone} phase={rankedTerritory.phase}
         lead={rankedTerritory.result?.score_lead}
         blackArea={rankedTerritory.result?.black_area} whiteArea={rankedTerritory.result?.white_area}
         quotaNote={t('game:territory_ranked_quota', '升降级本局剩余 {n} 次 · 同局面可免费复看').replace('{n}', String(rankedTerritory.remaining ?? '—'))}
@@ -1793,7 +1798,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
         onRetry={() => { void rankedTerritory.activate(); }} onClose={rankedTerritory.dismiss}
       />
       <TerritoryDialog
-        source="star" open={engineMode && !isGameOver && !!engineTerritory?.visible} phase={engineTerritory?.phase ?? 'idle'}
+        source="star" open={engineMode && !isGameOver && !!engineTerritory?.visible && !showExitConfirm && !showResignConfirm && !sessionGone} phase={engineTerritory?.phase ?? 'idle'}
         lead={engineTerritory?.result?.delta} winrate={engineTerritory?.result?.winrate}
         quotaNote={t('game:territory_star_quota', '星阵账号领地道具剩余 {n} 次 · 同局面可免费复看').replace('{n}', String(engineItemCounts?.area ?? '—'))}
         error={t('game:territory_star_error', '请求未返回结果，请以星阵账号实际道具数为准。重新查询可能使用道具。')}
@@ -1822,7 +1827,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
       )}
 
       <Dialog
-        open={ogsNoDeadConfirm === ogsScoringScope && onlinePhase === 'scoring'}
+        open={ogsNoDeadConfirm === ogsScoringScope && onlinePhase === 'scoring' && !showExitConfirm && !showResignConfirm && !sessionGone}
         onClose={() => setOgsNoDeadConfirm(null)}
         className="kiosk-game-side-dialog"
       >
@@ -1846,13 +1851,14 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
         </DialogActions>
       </Dialog>
 
-      <Dialog open={!!opponentCountRequest} className="kiosk-game-side-dialog">
+      <Dialog open={!!opponentCountRequest && !showExitConfirm && !showResignConfirm && !sessionGone} className="kiosk-game-side-dialog">
         <DialogTitle>{t('game:opponent_count_title', '对方请求数子')}</DialogTitle>
         <DialogContent>
           <DialogContentText>{t('game:opponent_count_body', '{name}请求结束对局并数子，是否同意？').replace('{name}', () => opponentCountRequest?.requester_name ?? '')}</DialogContentText>
           {countNotice === '回应数子请求失败，请重试' && <Alert severity="error">{countNoticeText}</Alert>}
         </DialogContent>
         <DialogActions>
+          <Button color="inherit" onClick={handleExit}>{t('game:exit_game', '退出对局')}</Button>
           <Button disabled={countResponding} onClick={() => void respondToLobbyCount(false)}>{t('game:count_decline', '拒绝数子')}</Button>
           <Button disabled={countResponding} variant="contained" onClick={() => void respondToLobbyCount(true)}>{t('game:count_accept', '接受数子')}</Button>
         </DialogActions>
@@ -1861,7 +1867,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
       {/* Resign confirmation (state D) */}
       {localGame ? (
         /* 本地对局:两个人都在屏前,「认输」不能默认判轮到走的那一方(P5)—— 先问谁认输。 */
-        <Dialog open={showResignConfirm} onClose={() => setShowResignConfirm(false)} className="kiosk-game-side-dialog">
+        <Dialog open={showResignConfirm && !showExitConfirm && !sessionGone} onClose={() => { setShowResignConfirm(false); setResignError(null); }} className="kiosk-game-side-dialog">
           <DialogTitle sx={{ color: 'text.primary' }}>{t('game:which_side_resigns', '哪一方认输？')}</DialogTitle>
           <DialogContent><Typography>{t('game:resign_local_body', '对方记中盘胜，这局会存进历史对局。')}</Typography></DialogContent>
           <DialogActions disableSpacing sx={{ flexDirection: 'column', alignItems: 'stretch', gap: 1 }}>
@@ -1873,24 +1879,37 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
                 {t('game:white_resigns', '白方认输')}
               </Button>
             </Box>
-            <Button variant="outlined" fullWidth onClick={() => setShowResignConfirm(false)}>{t('Cancel', '取消')}</Button>
+            <Button variant="outlined" fullWidth onClick={() => { setShowResignConfirm(false); setResignError(null); }}>{t('Cancel', '取消')}</Button>
           </DialogActions>
         </Dialog>
       ) : (
-        <Dialog open={showResignConfirm} onClose={() => setShowResignConfirm(false)} className="kiosk-game-side-dialog">
+        <Dialog open={showResignConfirm && !showExitConfirm && !sessionGone} onClose={() => { setShowResignConfirm(false); setResignError(null); }} className="kiosk-game-side-dialog">
           <DialogTitle sx={{ color: 'text.primary' }}>{resignTitle}</DialogTitle>
+          {resignError && <DialogContent><Alert severity="error">{resignError}</Alert></DialogContent>}
           <DialogActions>
-            <Button onClick={() => setShowResignConfirm(false)}>{t('Cancel', '取消')}</Button>
+            <Button onClick={() => { setShowResignConfirm(false); setResignError(null); }}>{t('Cancel', '取消')}</Button>
+            <Button onClick={() => {
+              setShowResignConfirm(false);
+              setResignError(null);
+              navigate(onlineGame ? onlineHome : '/kiosk/play');
+            }}>
+              {t('game:leave_keep_game', '先离开，不认输')}
+            </Button>
             <Button
               color="error"
-              disabled={onlineGame && (!myColor || onlinePhase === 'finished')}
+              disabled={resigningConfirm || (onlineGame && (!myColor || onlinePhase === 'finished'))}
               onClick={async () => {
+                if (resigningConfirm) return;
+                setResigningConfirm(true);
+                setResignError(null);
                 try {
                   await session.handleAction('resign');
                   setShowResignConfirm(false);
                 } catch (error) {
                   setResignError(requestFailureKind(error));
                   return;
+                } finally {
+                  setResigningConfirm(false);
                 }
                 // Finding 2 (HIGH): a CONFIRMED resign always ends the game — whether or
                 // not it was reached via EngineMoveErrorDialog's 认输 button — so the
@@ -1908,7 +1927,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
       {/* Exit confirmation */}
       {localGame ? (
         /* 本地对局退出 = 删会话、不存谱(v2 D2)。已终局不会走到这里(handleExit 直接离开)。 */
-        <Dialog open={showExitConfirm} onClose={() => setShowExitConfirm(false)} className="kiosk-game-side-dialog">
+        <Dialog open={showExitConfirm && !sessionGone} onClose={() => setShowExitConfirm(false)} className="kiosk-game-side-dialog">
           <DialogTitle>{t('game:exit_confirm_title', '退出这局？')}</DialogTitle>
           <DialogContent><Typography>{t('game:exit_unsaved_body', '这局还没下完，退出后不会保存。')}</Typography></DialogContent>
           <DialogActions sx={{ display: 'flex', gap: 1 }}>
@@ -1919,7 +1938,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
           </DialogActions>
         </Dialog>
       ) : (
-        <Dialog open={showExitConfirm} onClose={() => setShowExitConfirm(false)} className="kiosk-game-side-dialog">
+        <Dialog open={showExitConfirm && !sessionGone} onClose={() => setShowExitConfirm(false)} className="kiosk-game-side-dialog">
           <DialogTitle>{exitResignTitle}</DialogTitle>
           {resignError && <DialogContent><Alert severity="error">{resignError}</Alert></DialogContent>}
           <DialogActions>
@@ -1932,13 +1951,18 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
             </Button>
             <Button
               color="error"
-              disabled={onlineGame && (!myColor || onlinePhase === 'finished')}
+              disabled={resigningExit || (onlineGame && (!myColor || onlinePhase === 'finished'))}
               onClick={async () => {
+                if (resigningExit) return;
+                setResigningExit(true);
+                setResignError(null);
                 try {
                   await session.handleAction('resign');
                 } catch (error) {
                   setResignError(requestFailureKind(error));
                   return;
+                } finally {
+                  setResigningExit(false);
                 }
                 // Same as the resign-confirm dialog above: this is another path that
                 // confirms a resign, so the engine-error recovery dialog (if open) must
@@ -1973,7 +1997,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
       </Dialog>
 
       {/* 星阵道具次数不足 (7003) — 本终端不代充，引导去星阵充值 */}
-      <Dialog open={insufficientKind !== null} onClose={() => setInsufficientKind(null)} className="kiosk-game-side-dialog">
+      <Dialog open={insufficientKind !== null && !showExitConfirm && !showResignConfirm && !sessionGone} onClose={() => setInsufficientKind(null)} className="kiosk-game-side-dialog">
         <DialogTitle>
           {insufficientKind && t('{item} exhausted', '{item}道具已用尽').replace('{item}', ENGINE_KIND_LABEL[insufficientKind])}
         </DialogTitle>
@@ -1990,7 +2014,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
         </DialogActions>
       </Dialog>
 
-      <Dialog open={!!judgeUndecided && judgeUndecided.positionKey === enginePositionKey && !isGameOver}
+      <Dialog open={!!judgeUndecided && judgeUndecided.positionKey === enginePositionKey && !isGameOver && !showExitConfirm && !showResignConfirm && !sessionGone}
         className="kiosk-game-side-dialog" data-testid="golaxy-judge-undecided">
         <DialogTitle>{t('game:golaxy_undecided_title', '还有归属未定的位置')}</DialogTitle>
         <DialogContent>
@@ -2019,7 +2043,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
         <VisionSyncOverlay
           syncEvents={visionSync.syncEvents}
           onExit={handleExit}
-          exitConfirmationOpen={showExitConfirm}
+          exitConfirmationOpen={showExitConfirm || showResignConfirm || sessionGone}
           sessionId={sessionId ?? null}
           gameId={session.gameState?.game_id ?? null}
           onRefreshState={session.refreshStateForRecovery}
@@ -2038,7 +2062,14 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
       )}
 
       {/* AI hint panel + error */}
-      <ConsumptionQuoteDialog kiosk quote={paid.pendingQuote} busy={paid.busy} error={paid.error} onConfirm={() => void paid.confirm()} onCancel={paid.cancel} />
+      <ConsumptionQuoteDialog
+        kiosk
+        quote={sessionIsGameOver || showExitConfirm || showResignConfirm || sessionGone ? null : paid.pendingQuote}
+        busy={paid.busy}
+        error={paid.error}
+        onConfirm={() => void paid.confirm()}
+        onCancel={paid.cancel}
+      />
       <Snackbar className="kiosk-game-toast" open={!!paid.error && !paid.pendingQuote} anchorOrigin={{ vertical: 'top', horizontal: 'center' }} message={paid.error} />
       <Snackbar className="kiosk-game-toast" open={!!hintError} autoHideDuration={5000} onClose={() => setHintError(null)}
         anchorOrigin={{ vertical: 'top', horizontal: 'center' }} message={hintError} />
@@ -2063,11 +2094,12 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
 
       {/* Physical desync escape hatch */}
       <PhysicalSyncEscalationDialog
-        open={physicalPlay && !isGameOver && escalationOpen}
+        open={physicalPlay && !isGameOver && escalationOpen && !showExitConfirm && !showResignConfirm && !sessionGone}
         toPlace={session.physicalReminder?.to_place ?? []}
         toRemove={session.physicalReminder?.to_remove ?? []}
         onClose={() => setEscalationOpen(false)}
         onScreenPlay={fallBackToScreen}
+        onExit={handleExit}
       />
 
       {/* Physical engine-move (Golaxy 隧道) bounded-retry failure — physical mode only;
@@ -2083,7 +2115,9 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
         boardSize={gameState.board_size[0]}
         reminderTick={session.awaitingRemovalReminder}
         onDismiss={session.clearPhysicalEngineError}
-        onResign={() => setShowResignConfirm(true)}
+        onResign={() => { setResignError(null); setShowResignConfirm(true); }}
+        onExit={handleExit}
+        suppressed={showExitConfirm || showResignConfirm || sessionGone}
       />
 
       {/* 数子在途 —— 服务端可能正在给这一手补分析,这几秒里屏上不能什么都不说 */}
@@ -2103,7 +2137,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
           ? t('game:timeout_not_delivered', '超时判定没有送达，请检查连接后重新进入这一局')
           : timeoutError ? failureLine(t('game:timeout_failed', '超时判定没有完成'), timeoutError.reason, t) : null}</Alert>
       </Snackbar>
-      <Snackbar className="kiosk-game-toast" open={!!resignError && !showExitConfirm} autoHideDuration={5000} onClose={() => setResignError(null)}>
+      <Snackbar className="kiosk-game-toast" open={!!resignError && !showExitConfirm && !showResignConfirm} autoHideDuration={5000} onClose={() => setResignError(null)}>
         <Alert severity="error" onClose={() => setResignError(null)}>{resignError}</Alert>
       </Snackbar>
 

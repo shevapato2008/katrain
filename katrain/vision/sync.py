@@ -8,6 +8,7 @@ Compares the observed board (from camera/YOLO) with the expected board
 from __future__ import annotations
 
 import time
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -218,7 +219,7 @@ class SyncStateMachine:
         mean_confidence: float = 1.0,
         board_detected: bool = True,
         timestamp: float | None = None,
-        legal_capture_exempt: set[tuple[int, int]] | None = None,
+        legal_capture_exempt: AbstractSet[tuple[int, int]] | None = None,
     ) -> list[SyncEvent]:
         """Process one frame and return events.
 
@@ -397,7 +398,7 @@ class SyncStateMachine:
         self,
         observed_board: np.ndarray,
         now: float,
-        legal_capture_exempt: set[tuple[int, int]] | None = None,
+        legal_capture_exempt: AbstractSet[tuple[int, int]] | None = None,
     ) -> list[SyncEvent]:
         """Compare observed board with expected board and emit sync events."""
         events: list[SyncEvent] = []

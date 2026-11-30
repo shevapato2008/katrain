@@ -134,14 +134,15 @@ class LedPlanner:
 
         # A guidance target seen with its EXACT expected stone color is satisfied FOREVER:
         # a later vision flicker on that cell must not relight the lamp. A wrong-color
-        # stone suppresses the lamp while physically sitting on the cell (via `missing`),
-        # but must NOT mark `_observed_once` so lifting the wrong stone re-lights guidance.
+        # stone neither satisfies `_observed_once` nor counts as placed — the target lamp
+        # stays lit and `caught_up` stays False until the exact expected stone is seen.
         for r, c in zip(*np.nonzero((expected != EMPTY) & (observed == expected))):
             self._observed_once.add((int(r), int(c)))
 
-        # Placement guidance: digital stone on an EMPTY physical point, never yet
-        # observed placed, and within guidance scope (AI colors + setup cells).
-        missing = {(int(r), int(c)) for r, c in zip(*np.nonzero((expected != EMPTY) & (observed == EMPTY)))}
+        # Placement guidance: digital stone not yet matched by the expected physical stone
+        # color (EMPTY or wrong color), never yet observed with the exact expected color,
+        # and within guidance scope (AI colors + setup cells).
+        missing = {(int(r), int(c)) for r, c in zip(*np.nonzero((expected != EMPTY) & (observed != expected)))}
         to_place = {p for p in missing if p not in self._observed_once and self._needs_guidance(expected, p)}
 
         # Unexpected stones (never in the digital board) debounce into blue cleanup lamps

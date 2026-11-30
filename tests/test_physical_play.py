@@ -29,22 +29,23 @@ class TestPlacementLamps:
         assert plan.points == [] and plan.caught_up is True  # 灯灭
 
     def test_any_stone_on_target_extinguishes_lamp(self, planner):
-        # 评审 E（眩光）：目标点一出现任何棋子检测，灯立即灭——即便颜色不对。
-        # 错色子由 sync 异常流（Task 5 unexpected 分支）弹对话框，不用常亮灯引导。
+        # 错色子落在引导目标点上不得熄灭应手灯，也不得满足 caught_up。
         expected = board([(3, 3, WHITE)])
         planner.on_expected(expected)
-        plan = planner.tick(expected, board([(3, 3, BLACK)]))  # 错色也算「有子」
-        assert plan.points == []
-        assert plan.caught_up is True
+        plan = planner.tick(expected, board([(3, 3, BLACK)]))  # 错色仍须引导换回白子
+        assert plan.points == [{"row": 3, "col": 3, "color": "white"}]
+        assert plan.caught_up is False
 
     def test_wrong_color_at_ai_lamp_does_not_mark_observed_once_or_caught_up(self, planner):
         planner.set_context(guided_colors={WHITE}, setup_cells=set())
         expected = board([(3, 3, WHITE)])
         planner.on_expected(expected)
-        # Wrong-color stone on the AI target must NOT satisfy _observed_once
-        planner.tick(expected, board([(3, 3, BLACK)]))
+        # Wrong-color stone on the AI target must keep lamp lit, caught_up=False, and NOT mark _observed_once
+        wrong_plan = planner.tick(expected, board([(3, 3, BLACK)]))
+        assert wrong_plan.points == [{"row": 3, "col": 3, "color": "white"}]
+        assert wrong_plan.caught_up is False
         assert (3, 3) not in planner._observed_once
-        # Once the wrong stone is lifted, the white AI lamp must re-light and block caught_up
+        # Once the wrong stone is lifted, the white AI lamp stays lit and blocks caught_up
         plan = planner.tick(expected, board())
         assert plan.points == [{"row": 3, "col": 3, "color": "white"}]
         assert plan.caught_up is False

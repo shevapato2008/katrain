@@ -50,7 +50,7 @@ from katrain.vision.ipc import CommandType, ConfirmedMove, WorkerStatus
 from katrain.vision.katrain_bridge import vision_move_to_katrain
 from katrain.vision.service import VisionService
 from katrain.web.core.engine_recovery import EngineRecoveryConfig, EngineRecoveryTracker
-from katrain.web.core.physical_play import BLACK, PhysicalPlayConfig
+from katrain.web.core.physical_play import BLACK, WHITE, PhysicalPlayConfig
 from katrain.web.core.physical_play_orchestrator import PhysicalPlayOrchestrator
 from katrain.web.platforms.gateway import PlatformCommandGateway
 from katrain.web.platforms.golaxy.adapter import EngineGameConfig, GolaxyAdapter
@@ -572,11 +572,10 @@ class TestCase6BoundarySampling:
     def test_capture_then_ai_recapture_same_point_no_false_remove_lamp(self):
         """LedPlanner-level (no gateway/poller needed): after a digital capture at a
         point, the AI immediately plays back into that SAME point while the
-        captured physical stone is still sitting there (not yet lifted). The
-        presence-only tick() check must treat this as satisfied (no misleading
-        blue 'remove' lamp) -- color mismatch is the sync/mismatch-dialog
-        subsystem's job, not LedPlanner's (see physical_play.py's tick() docstring
-        on _observed_once)."""
+        captured physical stone is still sitting there (not yet lifted). It must
+        not emit a misleading blue 'remove' lamp; instead it keeps the target
+        white lamp lit with board_caught_up=False until the physical stone is
+        replaced with WHITE."""
         led = FakeLed()
         vision = FakeVisionForOrchestrator()
         orch = PhysicalPlayOrchestrator(
@@ -599,8 +598,13 @@ class TestCase6BoundarySampling:
 
         orch.on_game_state(_state([["W", [5, 5], None, 2]]))  # AI plays back into the same point
         orch._tick_once()
-        assert orch.board_caught_up is True  # presence-only check satisfied
-        assert led.calls[-1] == ("clear",)  # no lamp at all -- in particular no false "remove"
+        assert orch.board_caught_up is False
+        assert led.calls[-1] == ("set_points", [{"row": vr, "col": vc, "color": "white"}])
+
+        vision.detected[vr][vc] = WHITE
+        orch._tick_once()
+        assert orch.board_caught_up is True
+        assert led.calls[-1] == ("clear",)
 
     @pytest.mark.asyncio
     async def test_ai_returns_already_occupied_point_is_rejected_as_engine_error(self):

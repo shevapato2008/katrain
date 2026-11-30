@@ -132,11 +132,11 @@ class LedPlanner:
         # A pending removal is done once the stone is physically gone.
         self._removal_pending = {p for p in self._removal_pending if observed[p] != EMPTY}
 
-        # A guidance target seen occupied (any stone class — wrong color surfaces via the
-        # sync anomaly flow, not a standing lamp) is satisfied FOREVER: a later vision
-        # flicker on that cell must not relight the lamp. Real disappearance is handled
-        # by the independent sync missing_anomaly -> mismatch-dialog path.
-        for r, c in zip(*np.nonzero((expected != EMPTY) & (observed != EMPTY))):
+        # A guidance target seen with its EXACT expected stone color is satisfied FOREVER:
+        # a later vision flicker on that cell must not relight the lamp. A wrong-color
+        # stone suppresses the lamp while physically sitting on the cell (via `missing`),
+        # but must NOT mark `_observed_once` so lifting the wrong stone re-lights guidance.
+        for r, c in zip(*np.nonzero((expected != EMPTY) & (observed == expected))):
             self._observed_once.add((int(r), int(c)))
 
         # Placement guidance: digital stone on an EMPTY physical point, never yet

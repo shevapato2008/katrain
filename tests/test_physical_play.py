@@ -37,6 +37,23 @@ class TestPlacementLamps:
         assert plan.points == []
         assert plan.caught_up is True
 
+    def test_wrong_color_at_ai_lamp_does_not_mark_observed_once_or_caught_up(self, planner):
+        planner.set_context(guided_colors={WHITE}, setup_cells=set())
+        expected = board([(3, 3, WHITE)])
+        planner.on_expected(expected)
+        # Wrong-color stone on the AI target must NOT satisfy _observed_once
+        planner.tick(expected, board([(3, 3, BLACK)]))
+        assert (3, 3) not in planner._observed_once
+        # Once the wrong stone is lifted, the white AI lamp must re-light and block caught_up
+        plan = planner.tick(expected, board())
+        assert plan.points == [{"row": 3, "col": 3, "color": "white"}]
+        assert plan.caught_up is False
+        # Exact color placed -> satisfied and flicker-immune
+        done = planner.tick(expected, board([(3, 3, WHITE)]))
+        assert (3, 3) in planner._observed_once
+        assert done.points == []
+        assert done.caught_up is True
+
     def test_lamp_never_relights_after_observed(self, planner):
         # 弱光抖动修复：目标点一旦观测到已摆放，之后视觉丢帧不得重亮灯——
         # 否则红灯在黑子下点亮，红光泄漏又让模型把黑子读成 led_red，形成死循环。

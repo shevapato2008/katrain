@@ -214,6 +214,50 @@ class TestSyncStateMachineBoardLost:
         lost_events = [e for e in events if e.type == SyncEventType.BOARD_LOST]
         assert len(lost_events) == 1
 
+    def test_large_legal_capture_exempt_prevents_false_board_lost(self):
+        sm = SyncStateMachine(board_size=19, board_lost_threshold=10)
+        sm.bind()
+        sm.confirm_pose_lock()
+
+        # 12-stone White group surrounded by 13 Black stones
+        white_12 = {(r, c) for r in range(4, 7) for c in range(4, 8)}
+        stones = {cell: WHITE for cell in white_12}
+        for c in range(4, 8):
+            stones[(3, c)] = BLACK
+            stones[(7, c)] = BLACK
+        for r in range(4, 7):
+            stones[(r, 3)] = BLACK
+        stones[(4, 8)] = BLACK
+        stones[(5, 8)] = BLACK
+        expected = board_with(stones)
+        sm.set_expected_board(expected)
+        sm.update(expected.copy(), mean_confidence=0.9, timestamp=1000.0)
+
+        # User places capturing stone at (6, 8) and lifts all 12 captured White stones
+        observed = expected.copy()
+        for r, c in white_12:
+            observed[r, c] = EMPTY
+        observed[6, 8] = BLACK
+
+        events = sm.update(
+            observed,
+            mean_confidence=0.9,
+            timestamp=1001.0,
+            legal_capture_exempt=white_12,
+        )
+        assert SyncEventType.BOARD_LOST not in [e.type for e in events]
+        assert sm.state != SyncState.BOARD_LOST
+
+        # Without legal_capture_exempt, the same 12 missing + 1 unexpected triggers BOARD_LOST
+        sm_no_exempt = SyncStateMachine(board_size=19, board_lost_threshold=10)
+        sm_no_exempt.bind()
+        sm_no_exempt.confirm_pose_lock()
+        sm_no_exempt.set_expected_board(expected)
+        sm_no_exempt.update(expected.copy(), mean_confidence=0.9, timestamp=1000.0)
+        events_lost = sm_no_exempt.update(observed, mean_confidence=0.9, timestamp=1001.0)
+        assert SyncEventType.BOARD_LOST in [e.type for e in events_lost]
+        assert sm_no_exempt.state == SyncState.BOARD_LOST
+
 
 class TestSyncStateMachineBoardRecovery:
     """Test 10: BOARD_LOST recovery when board is detected again with matching state."""

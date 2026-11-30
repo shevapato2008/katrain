@@ -33,6 +33,20 @@ body[data-kiosk-typography] .MuiDialog-root .MuiDialogActions-root {
   flex-wrap: wrap;
 }
 
+/* Compact 380px game side dialogs keep their 21px shrinkable title and 16px header exit action. */
+body[data-kiosk-typography] .kiosk-game-side-dialog.MuiDialog-root .MuiDialogTitle-root {
+  font-size: 21px;
+  flex-shrink: 1;
+}
+body[data-kiosk-typography] .kiosk-game-side-dialog.MuiDialog-root .kiosk-game-side-dialog__exit,
+body[data-kiosk-typography] .kiosk-game-side-dialog.MuiDialog-root .MuiDialogTitle-root + .MuiButton-root {
+  font-size: 16px;
+  min-height: 44px;
+  padding: 6px 12px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 /* Shared auth/chart components use semantic HTML rather than MUI typography.
    Scope their kiosk presentation here; their Galaxy presentation stays intact. */
 body[data-kiosk-typography] .MuiDialog-root .access-dialog h2 { font-size: 28px; }

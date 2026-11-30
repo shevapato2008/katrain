@@ -2169,7 +2169,7 @@ button.kiosk-row.figrow { flex: none; }
 .calib-light-dialog .calib-light-error { color: var(--bad); font-size: 12px; }
 .calib-light-actions { display: flex; gap: 10px; }
 .calib-light-actions .kiosk-btn { min-height: 44px; justify-content: center; padding: 0 15px; }
-.calib-light-actions .kiosk-btn--secondary { margin-right: auto; border: 1px solid var(--bad); color: var(--bad); }
+.calib-light-actions .kiosk-btn--secondary.is-danger { margin-right: auto; border: 1px solid var(--bad); color: var(--bad); }
 .calib-light-actions .kiosk-btn:disabled { opacity: .55; cursor: default; }
 
 /* 标定四步(等待稳定、曝光、五点定位、基线)。
@@ -2647,9 +2647,9 @@ button.kiosk-row.figrow { flex: none; }
   padding-right: max(16px, calc((100vw - 1024px) / 2 + 56px));
 }
 .kiosk-game-side-dialog .MuiDialog-container::before {
-  content: ''; position: absolute; top: 56px; bottom: 0;
+  content: ''; position: absolute; top: 0; bottom: 0;
   left: max(0px, calc(50% + 28px)); right: 0;
-  background: #06100ba8; pointer-events: none;
+  background: #06100bc2; pointer-events: none;
 }
 .kiosk-game-side-dialog .MuiDialog-paper {
   position: relative; width: 380px; max-width: min(380px, calc(100vw - 32px));
@@ -2657,11 +2657,16 @@ button.kiosk-row.figrow { flex: none; }
   border-radius: 15px; background: #26352e;
   box-shadow: 0 0 0 4px #b66cf229, 0 18px 38px #000c, 0 0 30px #b66cf24d;
 }
-.kiosk-game-side-dialog .MuiDialogTitle-root { padding: 14px 16px 4px; font-size: 21px; line-height: 1.25; }
+.kiosk-game-side-dialog .MuiDialogTitle-root { padding: 14px 16px 4px; font-size: 21px; line-height: 1.25; flex-shrink: 1; }
+.kiosk-game-side-dialog .kiosk-game-side-dialog__exit,
+.kiosk-game-side-dialog .MuiDialogTitle-root + .MuiButton-root {
+  font-size: 16px; min-height: 44px; padding: 6px 12px; flex-shrink: 0; white-space: nowrap;
+}
 .kiosk-game-side-dialog .MuiDialogContent-root { padding: 8px 16px; }
 .kiosk-game-side-dialog .MuiDialogActions-root { padding: 10px 16px 14px; gap: 8px; flex-wrap: wrap; }
 .kiosk-game-side-dialog .MuiDialogActions-root > :not(style) ~ :not(style) { margin-left: 0; }
 .kiosk-game-side-dialog .MuiButton-root { min-height: 42px; }
+.kiosk-game-side-dialog .MuiDialogActions-root .MuiButton-root { min-width: 0; padding: 8px 12px; }
 .kiosk-attention-point-row {
   display: flex; align-items: center; gap: 12px; margin-top: 12px;
   padding: 9px 11px; border: 1px solid #b66cf27d; border-radius: 8px;

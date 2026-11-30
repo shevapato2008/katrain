@@ -37,11 +37,17 @@ const BoardMismatchDialog = ({ open, positions, missing, boardSize, playerToMove
     positions.length === 1 && missing.length === 0 && playerToMove != null &&
     ((playerToMove === 'B' && positions[0][2] === 1) || (playerToMove === 'W' && positions[0][2] === 2));
   return (
-    <Dialog open={open} maxWidth="xs" fullWidth className="kiosk-game-side-dialog">
-      <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-        <DialogTitle sx={{ minWidth: 0 }}>{t('Board mismatch', '盘面与对局不一致')}</DialogTitle>
-        {onExit && <Button color="error" variant="outlined"
-          sx={{ mt: 1, mr: 2, px: 1, flexShrink: 0, whiteSpace: 'nowrap', fontSize: '1rem', minHeight: 44 }}
+    <Dialog
+      open={open}
+      onClose={onExit ? () => onExit() : undefined}
+      maxWidth="xs"
+      fullWidth
+      className="kiosk-game-side-dialog"
+    >
+      <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1 }}>
+        <DialogTitle sx={{ minWidth: 0, flexShrink: 1, fontSize: '21px' }}>{t('Board mismatch', '盘面与对局不一致')}</DialogTitle>
+        {onExit && <Button color="error" variant="outlined" className="kiosk-game-side-dialog__exit"
+          sx={{ mt: 1, mr: 2, px: 1.25, flexShrink: 0, whiteSpace: 'nowrap', fontSize: '1rem', minHeight: 44 }}
           onClick={onExit}>
           {t('game:exit_game', '退出对局')}
         </Button>}
@@ -76,10 +82,10 @@ const BoardMismatchDialog = ({ open, positions, missing, boardSize, playerToMove
       </DialogContent>
       <DialogActions sx={{ flexWrap: 'nowrap' }}>
         {positions.length === 1 && missing.length === 0 && (
-          <Button disabled={pending} variant="contained" sx={{ flex: 1, bgcolor: '#b66cf2', color: '#201329', '&:hover': { bgcolor: '#c486f1' } }}
+          <Button disabled={pending} variant="contained" sx={{ flex: 1, minWidth: 0, px: 1.5, bgcolor: '#b66cf2', color: '#201329', '&:hover': { bgcolor: '#c486f1' } }}
             onClick={() => onNotStone(positions[0][0], positions[0][1])}>{t('Not a move', '不是落子')}</Button>
         )}
-        <Button disabled={pending} onClick={onRestored} variant="outlined" sx={{ flex: 1 }}>
+        <Button disabled={pending} onClick={onRestored} variant="outlined" sx={{ flex: 1, minWidth: 0, px: 1.5 }}>
           {pending ? t('game:recovery_checking', '正在核对盘面…') : error ? t('game:recovery_retry', '重试核对') : t('Board restored', '已按提示调整')}
         </Button>
       </DialogActions>

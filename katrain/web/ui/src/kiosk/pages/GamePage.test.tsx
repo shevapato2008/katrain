@@ -2000,5 +2000,46 @@ describe('GamePage', () => {
       // Must NOT flash a lingering Snackbar alert after cancelling showExitConfirm
       expect(screen.queryByRole('alert')).toBeNull();
     });
+
+    it('Task E5: BoardMismatchDialog backdrop click, Escape, and Exit Game open showExitConfirm even while recovery check is pending, and cancel restores mismatch dialog', async () => {
+      mockIsVisionEnabled = true;
+      mockGameState = makeGameState({ players_info: aiVsHuman, end_result: null });
+      mockSyncEvents = [{ seq: 1, type: 'illegal_change', data: { positions: [[15, 15, 1]], missing: [] } }];
+      const verifySpy = vi.spyOn(API, 'visionVerifySync').mockReturnValueOnce(new Promise(() => {}));
+      try {
+        const { baseElement } = renderPage();
+        const mismatch = await screen.findByRole('dialog', { name: '盘面与对局不一致' });
+
+        // Put BoardMismatchDialog into pending === true
+        fireEvent.click(within(mismatch).getByRole('button', { name: '已按提示调整' }));
+        expect(await within(mismatch).findByRole('button', { name: '正在核对盘面…' })).toBeDisabled();
+
+        // Backdrop click must open showExitConfirm instead of trapping taps
+        const backdrop = baseElement.querySelector('.kiosk-game-side-dialog .MuiDialog-container')!;
+        fireEvent.mouseDown(backdrop);
+        fireEvent.click(backdrop);
+        const exitFromBackdrop = await screen.findByRole('dialog', { name: /认输并退出/ });
+        expect(screen.queryByRole('dialog', { name: '盘面与对局不一致' })).toBeNull();
+
+        // Cancel restores mismatch dialog cleanly
+        fireEvent.click(within(exitFromBackdrop).getByRole('button', { name: '取消' }));
+        const restored = await screen.findByRole('dialog', { name: '盘面与对局不一致' });
+
+        // Escape key also opens showExitConfirm
+        fireEvent.keyDown(restored, { key: 'Escape', code: 'Escape' });
+        const exitFromEsc = await screen.findByRole('dialog', { name: /认输并退出/ });
+        fireEvent.click(within(exitFromEsc).getByRole('button', { name: '取消' }));
+        const restoredAgain = await screen.findByRole('dialog', { name: '盘面与对局不一致' });
+
+        // Always-enabled Exit Game button opens showExitConfirm and lets user leave
+        const exitBtn = within(restoredAgain).getByRole('button', { name: '退出对局' });
+        expect(exitBtn).toBeEnabled();
+        fireEvent.click(exitBtn);
+        fireEvent.click(await screen.findByTestId('exit-leave-keep'));
+        expect(await screen.findByText('PLAY_PAGE')).toBeInTheDocument();
+      } finally {
+        verifySpy.mockRestore();
+      }
+    });
   });
 });

@@ -12,7 +12,6 @@ the game poller; monitor moves -> dict event fanned out over /ws/vision (Task 5 
 
 from __future__ import annotations
 
-import math
 from collections.abc import Set as AbstractSet
 from typing import Any, Sequence
 
@@ -20,7 +19,6 @@ import numpy as np
 
 from katrain.vision.board_state import EMPTY
 from katrain.vision.ipc import ConfirmedMove
-from katrain.vision.sync import candidate_capture_exempt_cells
 
 
 class HintObservationGate:
@@ -163,38 +161,6 @@ def compute_unvoted_veto_cells(
     return {(int(r), int(c), int(raw_observed[r, c])) for r, c in zip(*np.where(mask))}
 
 
-def count_neighborhood_zncc_anomalies(
-    sim: np.ndarray | None,
-    expected_board: np.ndarray | None,
-    observed_board: np.ndarray,
-    row: int,
-    col: int,
-    *,
-    lit_points: set[tuple[int, int]] | None = None,
-    reference_board: np.ndarray | None = None,
-    zncc_threshold: float = 0.90,
-    radius: int = 2,
-) -> int:
-    """Count empty non-lit cells in the (2*radius+1)x(2*radius+1) neighborhood whose ZNCC dropped/NaN."""
-    if sim is None or expected_board is None:
-        return 0
-    gs = int(expected_board.shape[0])
-    lit = lit_points or set()
-    anomalies = 0
-    for nr in range(max(0, row - radius), min(gs, row + radius + 1)):
-        for nc in range(max(0, col - radius), min(gs, col + radius + 1)):
-            if (nr, nc) == (row, col) or (nr, nc) in lit:
-                continue
-            if int(expected_board[nr, nc]) != 0 or int(observed_board[nr, nc]) != 0:
-                continue
-            if reference_board is not None and int(reference_board[nr, nc]) != 0:
-                continue
-            val = float(sim[nr, nc])
-            if math.isnan(val) or val < zncc_threshold:
-                anomalies += 1
-    return anomalies
-
-
 def build_move_conflict_event(
     conflict_id: str,
     conflict_candidates: Sequence[tuple[int, int, int]],
@@ -315,22 +281,6 @@ def move_event(bound: bool, row: int, col: int, color: int):
         # with bound=False), but if that ever changes, stamp a real observation_seq here.
         return ConfirmedMove(col=col, row=row, color=color)
     return {"type": "move_confirmed", "data": {"row": row, "col": col, "color": color}}
-
-
-def unrelated_missing_expected_cells(
-    expected_board: np.ndarray | None,
-    observed_board: np.ndarray | None,
-    row: int,
-    col: int,
-    color: int,
-) -> set[tuple[int, int]]:
-    """Return expected stones missing from ``observed_board`` that are not legal captures of ``(row, col, color)``."""
-    if expected_board is None or observed_board is None:
-        return set()
-    missing = {(int(r), int(c)) for r, c in zip(*np.where((expected_board != EMPTY) & (observed_board == EMPTY)))}
-    if not missing:
-        return set()
-    return missing - candidate_capture_exempt_cells(expected_board, observed_board, [(row, col, color)])
 
 
 def log_ambiguous_confirmation(

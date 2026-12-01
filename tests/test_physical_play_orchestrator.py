@@ -103,8 +103,9 @@ class FakeVision:
         self.paused = False
         self.calls.append("resume")
 
-    def set_lit_points(self, points):
+    def set_lit_points(self, points, *, mask_points=None):
         self.lit = points
+        self.mask_points = list(points) if mask_points is None else list(mask_points)
 
     def reset_sync(self, expected=None):
         self.reset_sync_calls.append(expected)
@@ -308,6 +309,7 @@ class TestAttention:
         async def run():
             orch.show_attention([(4, 5)], source="vision")
             assert vision.lit == [(4, 5)]
+            assert vision.mask_points == []
             assert vision.calls == []
             await asyncio.sleep(0.01)
             assert ("set_rgb_points", [{"row": 4, "col": 5, "rgb": (160, 64, 255)}]) in led.calls
@@ -316,6 +318,7 @@ class TestAttention:
         asyncio.run(run())
         assert led.calls[-1] == ("set_points", [{"row": 3, "col": 3, "color": "black"}])
         assert vision.lit == [(3, 3)]
+        assert vision.mask_points == [(3, 3)]
         assert vision.calls == []
 
     def test_same_issue_does_not_restart_until_source_clears(self):

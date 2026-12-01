@@ -308,12 +308,14 @@ class MoveDetector:
         Returns True when confirmation must pause on this frame.
         """
         same_color_active = {k for k in self._candidates if k[2] == expected_color}
+        same_color_present = same_color_active & active_current
         if len(same_color_active) >= 2:
             self._in_conflict = True
-            self._conflict_frames += 1
             self._unvoted_veto_streak = 0
-            if self._conflict_frames >= self.consistency_frames:
-                self._conflict_candidates = tuple(sorted(same_color_active))
+            if len(same_color_present) >= 2:
+                self._conflict_frames += 1
+                if self._conflict_frames >= self.consistency_frames:
+                    self._conflict_candidates = tuple(sorted(same_color_present))
             return True
 
         if len(same_color_active) == 1:

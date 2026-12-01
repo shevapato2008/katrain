@@ -109,7 +109,7 @@ class VisionServiceConfig:
     # A confirmed move below this confidence is routed to the on-screen confirmation
     # card instead of auto-playing. Far-side stones on the Mac rig meter ~0.36-0.45,
     # so a strict gate turns every far move into a manual confirmation — tune per rig.
-    ambiguous_confidence: float = 0.55
+    ambiguous_confidence: float = 0.65
     # Consecutive frames a sub-add-confidence detection must persist on an empty cell
     # before it is promoted to an ambiguous_stone confirmation prompt (a real stone
     # stuck below the add threshold otherwise has NO path onto the board).

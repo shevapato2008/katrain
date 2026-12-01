@@ -732,7 +732,7 @@ class TestIgnoreCells:
 def test_worker_config_carries_ambiguous_confidence():
     from katrain.vision.config_service import VisionServiceConfig
 
-    assert VisionServiceConfig().to_worker_config()["ambiguous_confidence"] == 0.55
+    assert VisionServiceConfig().to_worker_config()["ambiguous_confidence"] == 0.65
     assert VisionServiceConfig(ambiguous_confidence=0.42).to_worker_config()["ambiguous_confidence"] == 0.42
 
 
@@ -1107,6 +1107,34 @@ def test_persistent_two_same_color_candidates_exposes_conflict_candidates():
         assert det.detect_new_move(board, expected_color=1) is None
     assert det.in_conflict is True
     assert set(det.conflict_candidates) == {(2, 13, 1), (8, 4, 1)}
+
+
+def test_transient_phantom_vanishing_during_miss_grace_never_emits_conflict_candidates():
+    """A 1-frame phantom held in miss_grace alongside a real stone must not advance
+    _conflict_frames into a bogus move_conflict popup once only 1 candidate is present.
+    """
+    det = MoveDetector(consistency_frames=3, miss_grace=2)
+    board = np.zeros((19, 19), dtype=int)
+    det.detect_new_move(board, expected_color=1)
+
+    # Frame 1: real stone (8,4) + transient phantom (2,13) appear simultaneously
+    b_both = board.copy()
+    b_both[8, 4] = 1
+    b_both[2, 13] = 1
+    assert det.detect_new_move(b_both, expected_color=1) is None
+    assert det.conflict_candidates == ()
+
+    # Frames 2-4: phantom (2,13) is gone while real stone (8,4) stays -> never hits 3 simultaneous frames
+    b_real = board.copy()
+    b_real[8, 4] = 1
+    for _ in range(3):
+        assert det.detect_new_move(b_real, expected_color=1) is None
+        assert det.conflict_candidates == ()
+
+    # After phantom expires on frame 4 (count reset to 1), 2 more frames confirm (8,4) cleanly
+    assert det.detect_new_move(b_real, expected_color=1) is None
+    assert det.detect_new_move(b_real, expected_color=1) == (8, 4, 1)
+    assert det.conflict_candidates == ()
 
 
 def test_rapid_local_black_and_white_only_confirms_expected_color_first():

@@ -1798,10 +1798,11 @@ def test_concurrency_stale_modal_same_color_parent_switch_and_claim_failure():
 
 def test_free_ai_reach_across_g11_r17_incident_end_to_end():
     """Reproduce the live RK3562 free-mode Human(B)-vs-AI(W) reach-across G11/R17 incident end-to-end:
-    1) Hand reaches across to R17, occluding unrelated expected stones while phantom G11 appears
-       -> worker defers confirmation via unrelated_missing_expected_cells (zero G11 ConfirmedMove).
-    2) Free-mode Human-vs-AI fail-closed observation guard rejects unconfirmed/unusable/missing-parent/
-       wrong-color/early-opposite G11 submissions even if injected directly into _handle_confirmed_move.
+    1) Hand reaches across to R17, occluding unrelated expected stones while phantom G11 appears.
+       Even if the worker emits G11 (no worker deferral lockstep), the authoritative free-mode
+       fail-closed parent-board guard rejects it (`missing_unrelated`, zero committed moves) and re-arms.
+    2) Free-mode Human-vs-AI fail-closed observation guard also rejects G11 under
+       unusable/missing-parent/wrong-color conditions.
     3) Hand withdraws and real R17 settles -> InProcessAdapter confirms R17 -> server commits R17 to BaseGame.
     4) AI responds at Q17 -> LedPlanner guides exact WHITE color (rejects wrong BLACK at Q17, clears on exact WHITE).
     """
@@ -1851,8 +1852,10 @@ def test_free_ai_reach_across_g11_r17_incident_end_to_end():
         camera,
         [(f_occluded, _dets_from_board(occluded_board), 1, i + 1, float(i + 1)) for i in range(5)],
     )
-    assert not any(isinstance(e, ConfirmedMove) for e in evts_phase1)
     assert not any(isinstance(e, dict) and e.get("type") == "ambiguous_stone" for e in evts_phase1)
+    for conf_evt in [e for e in evts_phase1 if isinstance(e, ConfirmedMove)]:
+        assert asyncio.run(_handle_confirmed_move(app, vision, "s1", conf_evt, LOG)) == 0.5
+    worker._drain_commands()
     assert metrics.local_game_moves == 0
 
     # Phase 2: Defense-in-depth — free-mode Human-vs-AI fail-closed guard rejects phantom G11 under:
@@ -1868,6 +1871,7 @@ def test_free_ai_reach_across_g11_r17_incident_end_to_end():
         expected_node_id=node_id,
     )
     assert asyncio.run(_handle_confirmed_move(app, vision, "s1", phantom_g11, LOG)) == 0.5
+    worker._drain_commands()
     assert metrics.local_game_moves == 0
 
     # (b) transient unusable frame (overexposed/motion during reach-across)

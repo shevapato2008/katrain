@@ -1085,7 +1085,10 @@ class PhysicalPlayOrchestrator:
         self._attention_source = source
         self._attention_restore_points = list(self._last_points or [])
         if hasattr(self._vision, "set_lit_points"):
-            self._vision.set_lit_points(list(normalized))
+            try:
+                self._vision.set_lit_points(list(normalized), mask_points=[])
+            except TypeError:
+                self._vision.set_lit_points(list(normalized))
         self._attention_task = asyncio.get_running_loop().create_task(
             self._blink(
                 list(normalized),

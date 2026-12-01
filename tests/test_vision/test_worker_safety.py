@@ -904,82 +904,80 @@ def test_command_handlers_reset_conflict_expected_and_conf_maps(kind):
     assert w._prev_color_conf_map == {}
 
 
-def test_workers_defer_confirm_while_unrelated_expected_stones_missing_then_confirm_on_return(caplog):
+@pytest.mark.parametrize("kind", ["inprocess", "subprocess"])
+def test_workers_confirm_valid_move_when_unrelated_expected_stone_missing(kind, caplog):
     expected = _empty()
     expected[2, 14] = WHITE
     expected[3, 9] = WHITE
-    expected[3, 15] = WHITE
     expected[9, 2] = BLACK
 
-    # Frames 1-4: phantom (8,6)B arrives while (3,15)W and (9,2)B are occluded (missing).
-    # Frames 5-12: hand leaves, (3,15)W and (9,2)B return, phantom (8,6) vanishes, real (2,16)B sits cleanly.
-    occluded_stones = [(2, 14, WHITE), (3, 9, WHITE), (8, 6, BLACK)]
-    clean_stones = [(2, 14, WHITE), (3, 9, WHITE), (3, 15, WHITE), (9, 2, BLACK), (2, 16, BLACK)]
-    occluded_frame = _board_frame(occluded_stones)
-    clean_frame = _board_frame(clean_stones)
-    occluded_dets = [_det(r, c, 0 if clr == BLACK else 1, conf=0.90) for r, c, clr in occluded_stones]
-    clean_dets = [_det(r, c, 0 if clr == BLACK else 1, conf=0.90) for r, c, clr in clean_stones]
+    # Unrelated expected stone (9,2)B is briefly occluded while valid stone (2,16)B at conf=0.90 settles.
+    stones = [(2, 14, WHITE), (3, 9, WHITE), (2, 16, BLACK)]
+    frame = _board_frame(stones)
+    dets = [_det(r, c, 0 if clr == BLACK else 1, conf=0.90) for r, c, clr in stones]
 
-    # InProcessAdapter
-    inproc_entries = [(occluded_frame, 1, i + 1, float(i + 2)) for i in range(4)] + [
-        (clean_frame, 1, i + 5, float(i + 6)) for i in range(8)
-    ]
-    cam1 = _DuplicateMetadataCamera(inproc_entries)
-    w1 = _make_inprocess(cam1, consistency_frames=3)
-    w1._expected_np = expected.copy()
-    w1._expected_color = BLACK
-    w1._sync.reset(expected)
-    w1._sync.set_expected_board(expected, expected_node_id=20)
-    w1._move_detector.force_sync(expected)
-    w1._warp_frame = lambda img: (img, True)
-    idx1 = [0]
+    if kind == "inprocess":
+        cam = _DuplicateMetadataCamera([(frame, 1, i + 1, float(i + 2)) for i in range(5)])
+        w = _make_inprocess(cam, consistency_frames=3)
+        w._warp_frame = lambda img: (img, True)
+        run_loop = w._loop
+    else:
+        cam = _DuplicateIdentifiedCamera([(frame, i + 1, float(i + 2)) for i in range(5)])
+        w = _make_subprocess(cam, consistency_frames=3)
+        w._board_finder.find_focus.side_effect = lambda img, **_kw: (img, True)
+        run_loop = w._processing_loop
 
-    def det1(_img):
-        idx1[0] += 1
-        return occluded_dets if idx1[0] <= 4 else clean_dets
-
-    w1._detector.detect.side_effect = det1
-    w1._running = True
+    w._expected_np = expected.copy()
+    w._expected_color = BLACK
+    w._sync.reset(expected)
+    w._sync.set_expected_board(expected, expected_node_id=20)
+    w._move_detector.force_sync(expected)
+    w._detector.detect.return_value = dets
+    w._running = True
     with caplog.at_level("INFO"):
-        w1._loop()
+        run_loop()
 
-    evts1 = _events(w1)
-    confirmed1 = [e for e in evts1 if isinstance(e, ConfirmedMove)]
-    assert len(confirmed1) == 1
-    assert (confirmed1[0].row, confirmed1[0].col, confirmed1[0].color) == (2, 16, BLACK)
-    assert not any(isinstance(e, dict) and e.get("type") == "ambiguous_stone" for e in evts1)
-    assert "deferring confirm at (8,6) while 2 unrelated expected stone(s) are missing" in caplog.text
+    evts = _events(w)
+    confirmed = [e for e in evts if isinstance(e, ConfirmedMove)]
+    assert len(confirmed) == 1
+    assert (confirmed[0].row, confirmed[0].col, confirmed[0].color) == (2, 16, BLACK)
+    assert "deferring confirm" not in caplog.text
 
-    # _VisionWorkerLoop (subprocess worker)
-    caplog.clear()
-    sub_entries = [(occluded_frame, i + 1, float(i + 2)) for i in range(4)] + [
-        (clean_frame, i + 5, float(i + 6)) for i in range(8)
-    ]
-    cam2 = _DuplicateIdentifiedCamera(sub_entries)
-    w2 = _make_subprocess(cam2, consistency_frames=3)
-    w2._expected_np = expected.copy()
-    w2._expected_color = BLACK
-    w2._sync.reset(expected)
-    w2._sync.set_expected_board(expected, expected_node_id=20)
-    w2._move_detector.force_sync(expected)
-    w2._board_finder.find_focus.side_effect = lambda img, **_kw: (img, True)
-    idx2 = [0]
 
-    def det2(_img):
-        idx2[0] += 1
-        return occluded_dets if idx2[0] <= 4 else clean_dets
+@pytest.mark.parametrize("kind", ["inprocess", "subprocess"])
+@pytest.mark.parametrize("conf,expect_confirmed", [(0.63, False), (0.66, True)])
+def test_workers_default_065_ambiguous_gate_diverts_063_and_confirms_066(kind, conf, expect_confirmed):
+    frame = _board_frame([(6, 1, BLACK)])
+    dets = [_det(6, 1, 0, conf=conf)]
 
-    w2._detector.detect.side_effect = det2
-    w2._running = True
-    with caplog.at_level("INFO"):
-        w2._processing_loop()
+    if kind == "inprocess":
+        cam = _DuplicateMetadataCamera([(frame, 1, i + 1, float(i + 2)) for i in range(6)])
+        w = _make_inprocess(cam, consistency_frames=3)
+        w._warp_frame = lambda img: (img, True)
+        run_loop = w._loop
+    else:
+        cam = _DuplicateIdentifiedCamera([(frame, i + 1, float(i + 2)) for i in range(6)])
+        w = _make_subprocess(cam, consistency_frames=3)
+        w._board_finder.find_focus.return_value = (frame, True)
+        run_loop = w._processing_loop
 
-    evts2 = _events(w2)
-    confirmed2 = [e for e in evts2 if isinstance(e, ConfirmedMove)]
-    assert len(confirmed2) == 1
-    assert (confirmed2[0].row, confirmed2[0].col, confirmed2[0].color) == (2, 16, BLACK)
-    assert not any(isinstance(e, dict) and e.get("type") == "ambiguous_stone" for e in evts2)
-    assert "deferring confirm at (8,6) while 2 unrelated expected stone(s) are missing" in caplog.text
+    assert w._ambiguous_confidence == pytest.approx(0.65)
+    w._expected_color = BLACK
+    w._detector.detect.return_value = dets
+    w._running = True
+    run_loop()
+
+    evts = _events(w)
+    confirmed = [e for e in evts if isinstance(e, ConfirmedMove)]
+    ambigs = [e for e in evts if isinstance(e, dict) and e.get("type") == "ambiguous_stone"]
+    if expect_confirmed:
+        assert len(confirmed) == 1
+        assert (confirmed[0].row, confirmed[0].col, confirmed[0].color) == (6, 1, BLACK)
+        assert ambigs == []
+    else:
+        assert confirmed == []
+        assert len(ambigs) == 1
+        assert ambigs[0]["data"]["reason"] == "low_confidence"
 
 
 def test_workers_scope_pending_and_fast_peak_by_expected_color():
@@ -1311,7 +1309,7 @@ def test_premature_illegal_change_suppressed_for_active_pending_move_but_kept_fo
     still emit illegal_change.
     """
     frame_99 = _board_frame([(9, 9, BLACK)])
-    dets_99 = [_det(9, 9, 0, conf=0.60)]  # slow path: below fast confirm, counts full 5 frames
+    dets_99 = [_det(9, 9, 0, conf=0.67)]  # slow path: above 0.65 ambiguous gate, below 0.75 fast confirm
 
     # --- Case A (InProcessAdapter & _VisionWorkerLoop) ---
     cam1 = _DuplicateMetadataCamera([(frame_99, 1, i + 1, float(i + 2)) for i in range(6)])
@@ -1593,42 +1591,6 @@ def test_pending_illegal_change_suppression_bounded_on_out_of_phase_witness_reje
     assert not any(isinstance(e, ConfirmedMove) for e in evts)
     illegal_evts = [e for e in evts if isinstance(e, dict) and e.get("type") == "illegal_change"]
     assert len(illegal_evts) == 2, "Out-of-phase witness rejection must surface illegal_change on frames 4 and 8"
-
-
-@pytest.mark.parametrize("kind", ["inprocess", "subprocess"])
-def test_pending_illegal_change_suppression_bounded_on_repeated_missing_defer(kind):
-    """Out-of-phase Sync (illegal_change_frames=4) + MoveDetector (consistency_frames=3) with repeated
-    unrelated_missing_expected_cells deferral must surface ILLEGAL_CHANGE instead of suppressing forever."""
-    expected = _empty()
-    expected[3, 15] = WHITE
-    frame = _board_frame([(8, 6, BLACK)])
-    dets = [_det(8, 6, 0, conf=0.90)]
-
-    if kind == "inprocess":
-        cam = _DuplicateMetadataCamera([(frame, 1, i + 1, float(i + 2)) for i in range(10)])
-        w = _make_inprocess(cam, consistency_frames=3)
-        w._warp_frame = lambda img: (img, True)
-        run_loop = w._loop
-    else:
-        cam = _DuplicateIdentifiedCamera([(frame, i + 1, float(i + 2)) for i in range(10)])
-        w = _make_subprocess(cam, consistency_frames=3)
-        w._board_finder.find_focus.return_value = (frame, True)
-        run_loop = w._processing_loop
-
-    w._expected_np = expected.copy()
-    w._expected_color = BLACK
-    w._sync = SyncStateMachine(illegal_change_frames=4, missing_hold_seconds=60.0)
-    w._sync.reset(expected)
-    w._sync.set_expected_board(expected, expected_node_id=10)
-    w._move_detector.force_sync(expected)
-    w._detector.detect.return_value = dets
-    w._running = True
-    run_loop()
-
-    evts = _events(w)
-    assert not any(isinstance(e, ConfirmedMove) for e in evts)
-    illegal_evts = [e for e in evts if isinstance(e, dict) and e.get("type") == "illegal_change"]
-    assert len(illegal_evts) == 2, "Repeated missing-stone deferral must surface illegal_change on frames 4 and 8"
 
 
 @pytest.mark.parametrize("kind", ["inprocess", "subprocess"])

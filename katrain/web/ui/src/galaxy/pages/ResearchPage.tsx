@@ -12,7 +12,7 @@ import { isReplayStoneMove } from '../../hooks/useReplayStoneSound';
 import { useTranslation } from '../../hooks/useTranslation';
 import { KifuAPI } from '../../api/kifuApi';
 import { UserGamesAPI } from '../api/userGamesApi';
-import GameLibraryModal from '../components/research/CloudSGFPanel';
+import GameLibraryModal, { type LoadedGamePlayers } from '../components/research/CloudSGFPanel';
 import { useAuth } from '../../context/AuthContext';
 import AuthRequiredDialog from '../components/auth/AuthRequiredDialog';
 import { accessAllowed } from '../../components/auth/accessPolicy';
@@ -84,7 +84,16 @@ const ResearchPage = () => {
         finally { setReportBusy(false); }
     }, [createReport, identityKey, isAuthenticated, navigate, reportBusy, saveBoard, status]);
     const handleOpenFromCloud = useCallback(() => setLibraryOpen(true), []);
-    const handleLoadFromLibrary = useCallback((sgf: string) => { board.loadFromSGF(sgf); }, [board]);
+    const handleLoadFromLibrary = useCallback((sgf: string, players?: LoadedGamePlayers) => {
+        const result = board.loadFromSGF(sgf);
+        if (!result.success) return;
+        if (players?.display_player_black !== undefined) {
+            board.setPlayerBlack(players.display_player_black ?? '');
+        }
+        if (players?.display_player_white !== undefined) {
+            board.setPlayerWhite(players.display_player_white ?? '');
+        }
+    }, [board]);
     // Deep linking: load kifu from ?kifu_id=xxx query param
     const kifuLoadedRef = useRef<string | null>(null);
     const kifuRequestRef = useRef(0);
@@ -155,6 +164,13 @@ const ResearchPage = () => {
                 const result = board.loadFromSGF(detail.sgf_content);
                 if (!result.success) {
                     console.error('Failed to load user game for deep link:', result.error);
+                    return;
+                }
+                if (detail.display_player_black !== undefined) {
+                    board.setPlayerBlack(detail.display_player_black ?? '');
+                }
+                if (detail.display_player_white !== undefined) {
+                    board.setPlayerWhite(detail.display_player_white ?? '');
                 }
             })
             .catch((err) => {

@@ -26,10 +26,15 @@ import { translateResult } from '../../../utils/resultTranslation';
 
 type Category = 'my_games' | 'my_positions' | 'public_kifu';
 
+export interface LoadedGamePlayers {
+  display_player_black?: string | null;
+  display_player_white?: string | null;
+}
+
 interface GameLibraryModalProps {
   open: boolean;
   onClose: () => void;
-  onLoadGame: (sgf: string) => void;
+  onLoadGame: (sgf: string, players?: LoadedGamePlayers) => void;
 }
 
 const CATEGORY_KEYS: { key: Category; labelKey: string; labelFallback: string; icon: React.ReactNode }[] = [
@@ -94,6 +99,8 @@ export default function GameLibraryModal({ open, onClose, onLoadGame }: GameLibr
           date: item.date_played || '',
           source: 'public_kifu' as const,
           sgfContent: (item as KifuAlbumSummary & { sgf_content?: string }).sgf_content,
+          displayPlayerBlack: item.display_player_black,
+          displayPlayerWhite: item.display_player_white,
         })), resp.total);
       } else if (privateAllowed) {
         const catFilter = category === 'my_positions' ? 'position' : 'game';
@@ -141,21 +148,44 @@ export default function GameLibraryModal({ open, onClose, onLoadGame }: GameLibr
     const current = () => generation === requestGeneration.current && scopeRef.current === scopeKey && openRef.current;
     try {
       let sgf: string | undefined;
+      let players: LoadedGamePlayers | undefined;
       if (item.source === 'public_kifu') {
         // Public kifu: fetch full detail to get SGF
         if (item.sgfContent) {
           sgf = item.sgfContent;
+          if (item.displayPlayerBlack !== undefined || item.displayPlayerWhite !== undefined) {
+            players = {
+              display_player_black: item.displayPlayerBlack,
+              display_player_white: item.displayPlayerWhite,
+            };
+          }
         } else {
-          const detail = await KifuAPI.getAlbum(Number(item.id));
+          const detail = await KifuAPI.getAlbum(Number(item.id), lang);
           sgf = detail.sgf_content;
+          if (detail.display_player_black !== undefined || detail.display_player_white !== undefined) {
+            players = {
+              display_player_black: detail.display_player_black,
+              display_player_white: detail.display_player_white,
+            };
+          }
         }
       } else if (privateAllowed) {
         // Personal game: fetch detail to get SGF
         const detail = await UserGamesAPI.get(token, item.id);
         sgf = detail.sgf_content;
+        if (detail.display_player_black !== undefined || detail.display_player_white !== undefined) {
+          players = {
+            display_player_black: detail.display_player_black,
+            display_player_white: detail.display_player_white,
+          };
+        }
       }
       if (sgf && current()) {
-        onLoadGame(sgf);
+        if (players) {
+          onLoadGame(sgf, players);
+        } else {
+          onLoadGame(sgf);
+        }
         onClose();
       }
     } catch (err) {
@@ -329,4 +359,6 @@ interface GameListItem {
   date: string;
   source: Category | 'public_kifu';
   sgfContent?: string;
+  displayPlayerBlack?: string | null;
+  displayPlayerWhite?: string | null;
 }

@@ -41,8 +41,10 @@ function pointsUnit(rules: string | null | undefined, t: TFn): string {
 /**
  * 这一局里哪一方是「你」。
  *
- * 判据是**存谱时写进去的东西**,不是猜的:人机局存谱时人这一方填的是当前用户名、
- * AI 那方填的是 AI 的名字(`web/server.py:1435-1452`)。所以名字对得上就是你。
+ * 判据优先核对服务端写下来的执色(`user_color`)或存谱座位名/展示名,不靠瞎猜。
+ * 当 `user_color` 存在时,只有在当前登录账号匹配对应座位(或座位仅为未具名占位符
+ * `User`/`You`/空串)时才认成「你」;若传入别的用户名且该座位另有具体棋手名,
+ * 仍返回 `null`。
  *
  * **两类局没有「你」,而且它们在这台盒子上真会出现**:
  *   `play_local` —— 两个人面对面下的,两边都是你,没有单一视角;
@@ -53,8 +55,19 @@ function pointsUnit(rules: string | null | undefined, t: TFn): string {
 export function yourColor(game: UserGameSummary, username?: string | null): 'B' | 'W' | null {
   if (game.source !== 'play_ai' && game.source !== 'play_human') return null;
   if (!username) return null;
-  if (game.player_black === username) return 'B';
-  if (game.player_white === username) return 'W';
+  const matchesSeat = (color: 'B' | 'W') => {
+    const raw = color === 'B' ? game.player_black : game.player_white;
+    const disp = color === 'B' ? game.display_player_black : game.display_player_white;
+    return raw === username || Boolean(disp && disp === username);
+  };
+  if (game.user_color === 'B' || game.user_color === 'W') {
+    if (matchesSeat(game.user_color)) return game.user_color;
+    const rawSeat = (game.user_color === 'B' ? game.player_black : game.player_white)?.trim() ?? '';
+    if (!rawSeat || rawSeat === 'User' || rawSeat === 'You') return game.user_color;
+    return null;
+  }
+  if (matchesSeat('B')) return 'B';
+  if (matchesSeat('W')) return 'W';
   return null;
 }
 

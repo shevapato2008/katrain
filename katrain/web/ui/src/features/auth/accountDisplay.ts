@@ -3,6 +3,10 @@ const internalHandle = /^u_[0-9a-f]{20}$/i;
 const uuid = /^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const fullPhone = /^(?:(?:\+|00)?86)?1[3-9]\d{9}$/;
 
+export function isInternalAccountHandle(value: string | null | undefined): boolean {
+  return Boolean(value && internalHandle.test(value.trim()));
+}
+
 // Presentation only. Authorization, API parameters and storage keep canonical identity.
 export function displayAccountName(user: AccountName | null | undefined, fallback: string): string {
   for (const value of [user?.public_username, user?.username]) {

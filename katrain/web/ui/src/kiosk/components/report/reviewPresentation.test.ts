@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { UserGameSummary } from '../../../api/userGamesApi';
 import {
-  failureLine, failureReason, isPlaySource, outcomeLine, rowDisc, rowState, rowTitle, yourColor,
+  failureLine, failureReason, historyCardTitle, isPlaySource, outcomeLine, rowDisc, rowState, rowTitle, yourColor,
 } from './reviewPresentation';
 
 /**
@@ -36,7 +36,54 @@ describe('yourColor —— 哪一方是「你」', () => {
 
   it('名字对不上、或者压根没登录名时也不猜', () => {
     expect(yourColor(game(), '别人')).toBeNull();
+    expect(yourColor(game({ user_color: 'B' }), '别人')).toBeNull();
     expect(yourColor(game(), null)).toBeNull();
+    expect(yourColor(game({ user_color: 'B' }), null)).toBeNull();
+  });
+
+  it('带 user_color 时以权威执色为准，不依赖显示名与内部账号字符串相等，并支持占位名', () => {
+    expect(yourColor(game({
+      source: 'play_ai',
+      platform: 'golaxy',
+      player_black: '[golaxy] 星皮猴',
+      player_white: 'u_f26119dcf289dbfd5617',
+      display_player_white: 'shuang',
+      user_color: 'W',
+    }), 'shuang')).toBe('W');
+    expect(yourColor(game({
+      source: 'play_human',
+      platform: 'ogs',
+      game_type: 'pvp_online',
+      player_black: 'u_f26119dcf289dbfd5617',
+      display_player_black: 'shuang',
+      player_white: 'OGS_Rival',
+      user_color: 'B',
+    }), 'u_f26119dcf289dbfd5617')).toBe('B');
+    expect(yourColor(game({
+      source: 'play_ai',
+      game_type: 'ai_ladder_ranked',
+      player_black: 'User',
+      player_white: 'KataGo',
+      display_player_black: 'shuang',
+      user_color: 'B',
+    }), 'u_f26119dcf289dbfd5617')).toBe('B');
+    expect(yourColor(game({
+      source: 'play_ai',
+      player_black: 'You',
+      player_white: 'KataGo',
+      user_color: 'B',
+    }), 'u_f26119dcf289dbfd5617')).toBe('B');
+    expect(yourColor(game({
+      source: 'play_ai',
+      platform: 'golaxy',
+      player_black: 'golaxy_bound_nick',
+      player_white: '[golaxy] 星皮猴',
+      display_player_black: 'golaxy_bound_nick',
+      user_color: 'B',
+    }), 'u_f26119dcf289dbfd5617')).toBeNull();
+    expect(yourColor(game({ source: 'play_local', user_color: 'B' }), 'shuang')).toBeNull();
+    expect(yourColor(game({ source: 'import', user_color: 'W' }), 'shuang')).toBeNull();
+    expect(yourColor(game({ source: 'kifu_library', user_color: 'B' }), 'shuang')).toBeNull();
   });
 
   it('行首那颗子:没有「你」的用黑白各半', () => {
@@ -78,6 +125,68 @@ describe('rowTitle —— 这一行是什么局', () => {
     expect(rowTitle(game({ source: 'research', title: '柯洁 vs 申真谞' }), null, t)).toBe('研究存档 · 柯洁 vs 申真谞');
     expect(rowTitle(game({ source: 'research', title: null, player_black: null, player_white: null }), null, t))
       .toBe('研究存档');
+  });
+
+  it('跨平台局（Golaxy / OGS / Fox）和未带 platform 的在线对弈展示对应标签且不漏内部句柄', () => {
+    const golaxy = game({
+      source: 'play_ai',
+      platform: 'golaxy',
+      player_black: '[golaxy] 星皮猴',
+      player_white: 'u_f26119dcf289dbfd5617',
+      display_player_black: '[golaxy] 星皮猴',
+      display_player_white: '',
+      user_color: 'W',
+      result: 'W+R',
+    });
+    const ogs = game({
+      source: 'play_human',
+      platform: 'ogs',
+      game_type: 'pvp_online',
+      player_black: 'u_f26119dcf289dbfd5617',
+      display_player_black: 'shuang',
+      player_white: 'OGS_Rival',
+      display_player_white: 'OGS_Rival',
+      user_color: 'B',
+      result: 'B+R',
+    });
+    const fox = game({
+      source: 'play_ai',
+      platform: 'fox',
+      player_black: 'u_f26119dcf289dbfd5617',
+      display_player_black: 'shuang',
+      player_white: '[fox] 绝艺',
+      display_player_white: '[fox] 绝艺',
+      user_color: 'B',
+      result: 'W+R',
+    });
+    const unplatformedPvp = game({
+      source: 'play_human',
+      platform: null,
+      game_type: 'pvp_online',
+      player_black: 'u_f26119dcf289dbfd5617',
+      display_player_black: '',
+      player_white: 'Rival',
+      display_player_white: 'Rival',
+      white_rank: null,
+      user_color: 'B',
+      result: 'B+R',
+    });
+
+    expect(rowTitle(golaxy, 'W', t)).toBe('Cross-platform · Golaxy');
+    expect(historyCardTitle(golaxy, 'W', t)).toBe('Cross-platform · Golaxy');
+    expect(outcomeLine(golaxy, 'W', t)).toBe('你(白)中盘胜');
+
+    expect(rowTitle(ogs, 'B', t)).toBe('Cross-platform · OGS');
+    expect(historyCardTitle(ogs, 'B', t)).toBe('Cross-platform · OGS');
+    expect(outcomeLine(ogs, 'B', t)).toBe('你(黑)中盘胜');
+
+    expect(rowTitle(fox, 'B', t)).toBe('Cross-platform · Fox');
+    expect(historyCardTitle(fox, 'B', t)).toBe('Cross-platform · Fox');
+    expect(outcomeLine(fox, 'B', t)).toBe('你(黑)中盘负');
+
+    expect(rowTitle(unplatformedPvp, 'B', t)).toBe('人人对弈 · Rival');
+    expect(historyCardTitle(unplatformedPvp, 'B', t)).toBe('人人对弈');
+    expect(outcomeLine(unplatformedPvp, 'B', t)).toBe('你(黑)中盘胜');
   });
 });
 

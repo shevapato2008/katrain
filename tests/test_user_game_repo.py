@@ -430,7 +430,7 @@ def test_historical_display_uses_owner_and_saved_seat_without_changing_stored_na
     unknown = repo.create(user_id, "(;SZ[19];B[bb])", "play_human", player_black=internal, player_white="公开棋手")
     assert unknown["display_player_black"] == ""
     assert unknown["display_player_white"] == "公开棋手"
-    for source, platform in [("import", None), ("research", None), ("play_local", None), ("play_human", "ogs")]:
+    for source, platform in [("import", None), ("research", None), ("play_local", None)]:
         external = repo.create(
             user_id,
             f"(;SZ[19]GC[{source}-{platform}];B[cc])",
@@ -440,6 +440,233 @@ def test_historical_display_uses_owner_and_saved_seat_without_changing_stored_na
             platform=platform,
         )
         assert external.get("display_player_black", external["player_black"]) == internal
+    ogs = repo.create(
+        user_id,
+        "(;SZ[19]GC[play_human-ogs];B[dd])",
+        "play_human",
+        player_black=internal,
+        player_white="OGS Opponent",
+        user_color="B",
+        platform="ogs",
+        game_type="pvp_online",
+    )
+    ogs_listed = next(item for item in repo.list(user_id)["items"] if item["id"] == ogs["id"])
+    for row in (ogs, repo.get(ogs["id"], user_id), ogs_listed):
+        assert row["display_player_black"] == "公开棋手"
+        assert row["player_black"] == internal
+        assert row["display_player_white"] == "OGS Opponent"
+
+
+def test_platform_games_project_owner_public_name_and_preserve_external_seats(db_session):
+    factory, user_id = db_session
+    internal = "u_0123456789abcdefabcd"
+    external_handle = "u_bbbbbbbbbbbbbbbbbbbb"
+    with factory() as db:
+        user = db.get(models_db.User, user_id)
+        user.username = internal
+        user.public_username = "公开棋手"
+        db.commit()
+    repo = UserGameRepository(factory)
+
+    # Golaxy AI games: owner can sit on White or Black; external engine name stays verbatim.
+    golaxy_white = repo.create(
+        user_id,
+        "(;SZ[19]GC[golaxy-w];B[aa])",
+        "play_ai",
+        player_black="[golaxy] 星皮猴",
+        player_white=internal,
+        user_color="W",
+        platform="golaxy",
+    )
+    golaxy_black = repo.create(
+        user_id,
+        "(;SZ[19]GC[golaxy-b];B[ab])",
+        "play_ai",
+        player_black=internal,
+        player_white="[golaxy] 星皮猴",
+        user_color="B",
+        platform="golaxy",
+    )
+    listed_by_id = {item["id"]: item for item in repo.list(user_id)["items"]}
+    for row in (golaxy_white, repo.get(golaxy_white["id"], user_id), listed_by_id[golaxy_white["id"]]):
+        assert row["display_player_white"] == "公开棋手"
+        assert row["player_white"] == internal
+        assert row["display_player_black"] == "[golaxy] 星皮猴"
+    for row in (golaxy_black, repo.get(golaxy_black["id"], user_id), listed_by_id[golaxy_black["id"]]):
+        assert row["display_player_black"] == "公开棋手"
+        assert row["player_black"] == internal
+        assert row["display_player_white"] == "[golaxy] 星皮猴"
+
+    # OGS online PvP: owner projects public name; arbitrary external opponent handle stays untouched.
+    ogs_pvp = repo.create(
+        user_id,
+        "(;SZ[19]GC[ogs-pvp];B[ac])",
+        "play_human",
+        player_black=internal,
+        player_white=external_handle,
+        user_color="B",
+        platform="ogs",
+        game_type="pvp_online",
+    )
+    listed_by_id = {item["id"]: item for item in repo.list(user_id)["items"]}
+    for row in (ogs_pvp, repo.get(ogs_pvp["id"], user_id), listed_by_id[ogs_pvp["id"]]):
+        assert row["display_player_black"] == "公开棋手"
+        assert row["player_black"] == internal
+        assert row["display_player_white"] == external_handle
+        assert row["player_white"] == external_handle
+
+    # Platform row whose user_color seat holds a different external nick must not overwrite it with owner.public_username.
+    unrelated_seat = repo.create(
+        user_id,
+        "(;SZ[19]GC[golaxy-unrelated];B[ad])",
+        "play_ai",
+        player_black="golaxy_bound_nick",
+        player_white="[golaxy] 星皮猴",
+        user_color="B",
+        platform="golaxy",
+    )
+    listed_by_id = {item["id"]: item for item in repo.list(user_id)["items"]}
+    for row in (unrelated_seat, repo.get(unrelated_seat["id"], user_id), listed_by_id[unrelated_seat["id"]]):
+        assert row["display_player_black"] == "golaxy_bound_nick"
+        assert row["player_black"] == "golaxy_bound_nick"
+        assert row["display_player_white"] == "[golaxy] 星皮猴"
+
+
+def test_platform_owner_without_public_username_never_leaks_internal_handle(db_session):
+    factory, user_id = db_session
+    internal = "u_0123456789abcdefabcd"
+    external_handle = "u_bbbbbbbbbbbbbbbbbbbb"
+    with factory() as db:
+        user = db.get(models_db.User, user_id)
+        user.username = internal
+        user.public_username = None
+        db.commit()
+    repo = UserGameRepository(factory)
+
+    golaxy = repo.create(
+        user_id,
+        "(;SZ[19]GC[golaxy-unclaimed];B[ae])",
+        "play_ai",
+        player_black="[golaxy] 星皮猴",
+        player_white=internal,
+        user_color="W",
+        platform="golaxy",
+    )
+    ogs = repo.create(
+        user_id,
+        "(;SZ[19]GC[ogs-unclaimed];B[af])",
+        "play_human",
+        player_black=internal,
+        player_white=external_handle,
+        user_color="B",
+        platform="ogs",
+        game_type="pvp_online",
+    )
+    listed_by_id = {item["id"]: item for item in repo.list(user_id)["items"]}
+    for row in (golaxy, repo.get(golaxy["id"], user_id), listed_by_id[golaxy["id"]]):
+        assert row["display_player_white"] == ""
+        assert row["player_white"] == internal
+        assert row["display_player_black"] == "[golaxy] 星皮猴"
+    for row in (ogs, repo.get(ogs["id"], user_id), listed_by_id[ogs["id"]]):
+        assert row["display_player_black"] == ""
+        assert row["player_black"] == internal
+        assert row["display_player_white"] == external_handle
+
+
+def test_platform_fox_and_unplatformed_online_pvp_project_and_serialize_via_endpoints(db_session):
+    factory, user_id = db_session
+    internal = "u_0123456789abcdefabcd"
+    external_handle = "u_bbbbbbbbbbbbbbbbbbbb"
+    with factory() as db:
+        user = db.get(models_db.User, user_id)
+        user.username = internal
+        user.public_username = "公开棋手"
+        db.commit()
+    repo = UserGameRepository(factory)
+
+    fox = repo.create(
+        user_id,
+        "(;SZ[19]GC[fox-ai];B[ag])",
+        "play_ai",
+        player_black=internal,
+        player_white="[fox] 绝艺",
+        user_color="B",
+        platform="fox",
+    )
+    online_pvp = repo.create(
+        user_id,
+        "(;SZ[19]GC[online-pvp];B[ah])",
+        "play_human",
+        player_black=external_handle,
+        player_white=internal,
+        user_color="W",
+        platform=None,
+        game_type="pvp_online",
+    )
+    listed_by_id = {item["id"]: item for item in repo.list(user_id)["items"]}
+    for row in (fox, repo.get(fox["id"], user_id), listed_by_id[fox["id"]]):
+        assert row["display_player_black"] == "公开棋手"
+        assert row["player_black"] == internal
+        assert row["display_player_white"] == "[fox] 绝艺"
+    for row in (online_pvp, repo.get(online_pvp["id"], user_id), listed_by_id[online_pvp["id"]]):
+        assert row["display_player_black"] == external_handle
+        assert row["display_player_white"] == "公开棋手"
+        assert row["player_white"] == internal
+
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(user_game_repo=repo)))
+    current_user = SimpleNamespace(id=user_id)
+    api_listed = {
+        item["id"]: item for item in asyncio.run(list_user_games(request=request, current_user=current_user))["items"]
+    }
+    assert api_listed[fox["id"]]["display_player_black"] == "公开棋手"
+    assert api_listed[online_pvp["id"]]["display_player_white"] == "公开棋手"
+    api_detail = asyncio.run(get_user_game(game_id=fox["id"], request=request, current_user=current_user))
+    assert api_detail["display_player_black"] == "公开棋手"
+    assert api_detail["player_black"] == internal
+
+
+@pytest.mark.parametrize("public_username,expected_owner", [("公开棋手", "公开棋手"), (None, "")])
+def test_platform_without_user_color_projects_only_matching_opaque_owner_handle(
+    db_session, public_username, expected_owner
+):
+    factory, user_id = db_session
+    internal = "u_0123456789abcdefabcd"
+    external_handle = "u_bbbbbbbbbbbbbbbbbbbb"
+    with factory() as db:
+        user = db.get(models_db.User, user_id)
+        user.username = internal
+        user.public_username = public_username
+        db.commit()
+    repo = UserGameRepository(factory)
+
+    legacy_golaxy = repo.create(
+        user_id,
+        "(;SZ[19]GC[legacy-golaxy-no-color];B[ai])",
+        "play_ai",
+        player_black="[golaxy] 星皮猴",
+        player_white=internal,
+        user_color=None,
+        platform="golaxy",
+    )
+    legacy_ogs = repo.create(
+        user_id,
+        "(;SZ[19]GC[legacy-ogs-no-color];B[aj])",
+        "play_human",
+        player_black=internal,
+        player_white=external_handle,
+        user_color=None,
+        platform="ogs",
+        game_type="pvp_online",
+    )
+    listed_by_id = {item["id"]: item for item in repo.list(user_id)["items"]}
+    for row in (legacy_golaxy, repo.get(legacy_golaxy["id"], user_id), listed_by_id[legacy_golaxy["id"]]):
+        assert row["display_player_white"] == expected_owner
+        assert row["player_white"] == internal
+        assert row["display_player_black"] == "[golaxy] 星皮猴"
+    for row in (legacy_ogs, repo.get(legacy_ogs["id"], user_id), listed_by_id[legacy_ogs["id"]]):
+        assert row["display_player_black"] == expected_owner
+        assert row["player_black"] == internal
+        assert row["display_player_white"] == external_handle
 
 
 def test_new_native_multiplayer_records_keep_both_authoritative_seats(db_session):

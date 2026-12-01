@@ -275,4 +275,52 @@ describe('GameLibraryModal', () => {
     if (display) expect(document.body).not.toHaveTextContent(internal);
   });
 
+  it('passes display_player names when selecting a personal OGS game or public kifu', async () => {
+    const internal = 'u_f26119dcf289dbfd5617';
+    (UserGamesAPI.list as Mock).mockResolvedValueOnce({
+      items: [{
+        id: 'ogs-1', title: 'OGS vs Rival',
+        player_black: internal, player_white: 'OGS_Rival',
+        display_player_black: 'shuang', display_player_white: 'OGS_Rival',
+        result: 'B+R', move_count: 100, source: 'play_human', platform: 'ogs', game_type: 'pvp_online', category: 'game',
+      }],
+      total: 1, page: 1, page_size: 15,
+    });
+    (UserGamesAPI.get as Mock).mockResolvedValueOnce({
+      id: 'ogs-1',
+      sgf_content: `(;FF[4]GM[1]SZ[19]PB[${internal}]PW[OGS_Rival];B[pd];W[dp])`,
+      display_player_black: 'shuang',
+      display_player_white: 'OGS_Rival',
+    });
+
+    render(<GameLibraryModal open={true} onClose={mockOnClose} onLoadGame={mockOnLoadGame} />);
+    fireEvent.click(await screen.findByText('OGS vs Rival'));
+    await waitFor(() => {
+      expect(mockOnLoadGame).toHaveBeenCalledWith(
+        `(;FF[4]GM[1]SZ[19]PB[${internal}]PW[OGS_Rival];B[pd];W[dp])`,
+        { display_player_black: 'shuang', display_player_white: 'OGS_Rival' },
+      );
+    });
+
+    (KifuAPI.getAlbums as Mock).mockResolvedValueOnce({
+      items: [{ id: 1, display_event: 'Tournament', display_player_black: 'Lee', display_player_white: 'Ke', result: 'B+R', move_count: 100 }],
+      total: 1,
+    });
+    (KifuAPI.getAlbum as Mock).mockResolvedValueOnce({
+      id: 1,
+      sgf_content: '(;FF[4]GM[1]SZ[19]PB[BlackRaw]PW[WhiteRaw];B[pd])',
+      display_player_black: 'Lee',
+      display_player_white: 'Ke',
+    });
+    fireEvent.click(screen.getByText('大赛棋谱'));
+    fireEvent.click(await screen.findByText('Tournament'));
+    await waitFor(() => {
+      expect(KifuAPI.getAlbum).toHaveBeenCalledWith(1, 'cn');
+      expect(mockOnLoadGame).toHaveBeenCalledWith(
+        '(;FF[4]GM[1]SZ[19]PB[BlackRaw]PW[WhiteRaw];B[pd])',
+        { display_player_black: 'Lee', display_player_white: 'Ke' },
+      );
+    });
+  });
+
 });

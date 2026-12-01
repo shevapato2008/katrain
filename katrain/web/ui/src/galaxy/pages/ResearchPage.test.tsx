@@ -22,14 +22,15 @@ vi.mock('../../api', () => ({ API: {
 /* 「进入研究室」深链（`?user_game_id=`）走的是个人对局接口，与 `?kifu_id=` 的棋谱库
    不是同一个 id 空间。这里桩掉它，用例只关心 token/id 有没有原样传下去、
    取回来的 SGF 有没有装进棋盘。 */
-const { getUserGame, saveUserGame, createReport, paidApi } = vi.hoisted(() => ({
+const { getUserGame, listUserGames, saveUserGame, createReport, paidApi } = vi.hoisted(() => ({
   createReport: vi.fn(), saveUserGame: vi.fn(), paidApi: { getCatalog: vi.fn(), createQuote: vi.fn(), createPosition: vi.fn() },
+  listUserGames: vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, page_size: 15 }),
   getUserGame: vi.fn().mockResolvedValue({
     id: 'g1',
     sgf_content: '(;FF[4]GM[1]SZ[19];B[pd];W[dp])',
   }),
 }));
-vi.mock('../api/userGamesApi', () => ({ UserGamesAPI: { get: getUserGame, create: saveUserGame } }));
+vi.mock('../api/userGamesApi', () => ({ UserGamesAPI: { get: getUserGame, list: listUserGames, create: saveUserGame } }));
 
 /* `?kifu_id=` 那条深链走棋谱库（`KifuAPI.getAlbum`），与上面那条是两个 id 空间。
    `useResearchSession` 也要桩掉：这条用例要看的正是**递给 `createSession` 的那份 SGF**，
@@ -95,7 +96,28 @@ vi.mock('../../components/live/LiveBoard', () => ({
 // 统一版式把「开始研究」拆成了同一个模块的具名导出（它归右栏动作区，不跟着滚），
 // 所以这里两个导出都要给，否则页面渲染时 ResearchSetupActions 是 undefined。
 vi.mock('../components/research/ResearchSetupPanel', () => ({
-  default: ({ onToggleHints, playerBlack, onPlayerBlackChange }: { onToggleHints: () => void; playerBlack: string; onPlayerBlackChange: (name: string) => void }) => <div data-testid="mock-setup-panel"><button onClick={onToggleHints}>支招</button><input aria-label="黑方姓名" value={playerBlack} onChange={(event) => onPlayerBlackChange(event.target.value)} /></div>,
+  default: ({
+    onToggleHints,
+    playerBlack,
+    onPlayerBlackChange,
+    playerWhite,
+    onPlayerWhiteChange,
+    onOpenFromCloud,
+  }: {
+    onToggleHints: () => void;
+    playerBlack: string;
+    onPlayerBlackChange: (name: string) => void;
+    playerWhite: string;
+    onPlayerWhiteChange: (name: string) => void;
+    onOpenFromCloud: () => void;
+  }) => (
+    <div data-testid="mock-setup-panel">
+      <button onClick={onToggleHints}>支招</button>
+      <button onClick={onOpenFromCloud}>打开云端棋谱</button>
+      <input aria-label="黑方姓名" value={playerBlack} onChange={(event) => onPlayerBlackChange(event.target.value)} />
+      <input aria-label="白方姓名" value={playerWhite} onChange={(event) => onPlayerWhiteChange(event.target.value)} />
+    </div>
+  ),
   ResearchSetupActions: ({ onStartAnalysis }: { onStartAnalysis: () => void }) => (
     <button data-testid="mock-start-analysis" onClick={onStartAnalysis}>开始研究</button>
   ),
@@ -341,5 +363,86 @@ describe('ResearchPage', () => {
     await waitFor(() => expect(createReport).toHaveBeenCalledWith({ userGameId: 'owned-game', totalMoves: 1 }));
     expect(saveUserGame.mock.calls[0][1].sgf_content).toContain('B[dp]');
     expect(API.analysisScan).not.toHaveBeenCalled();
+  });
+
+  it('hydrates display_player names on ?user_game_id deep link so Galaxy Research neither displays nor re-saves u_... handles', async () => {
+    const internal = 'u_f26119dcf289dbfd5617';
+    (useAuth as Mock).mockReturnValue(confirmedAuth);
+    getUserGame.mockResolvedValueOnce({
+      id: 'ogs-g1',
+      source: 'play_human',
+      platform: 'ogs',
+      game_type: 'pvp_online',
+      sgf_content: `(;FF[4]GM[1]SZ[19]PB[${internal}]PW[OGS_Rival];B[pd];W[dp])`,
+      player_black: internal,
+      player_white: 'OGS_Rival',
+      display_player_black: 'shuang',
+      display_player_white: 'OGS_Rival',
+      user_color: 'B',
+    });
+    renderPage('/research?user_game_id=ogs-g1');
+    const blackInput = await screen.findByRole('textbox', { name: '黑方姓名' });
+    const whiteInput = await screen.findByRole('textbox', { name: '白方姓名' });
+    await waitFor(() => {
+      expect(blackInput).toHaveValue('shuang');
+      expect(whiteInput).toHaveValue('OGS_Rival');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '创建复盘报告' }));
+    await waitFor(() => expect(saveUserGame).toHaveBeenCalledTimes(1));
+    const saved = saveUserGame.mock.calls[0][1];
+    expect(saved.player_black).toBe('shuang');
+    expect(saved.player_white).toBe('OGS_Rival');
+    expect(saved.sgf_content).toContain('PB[shuang]');
+    expect(saved.sgf_content).not.toContain(internal);
+  });
+
+  it('hydrates display_player names when loading an OGS game from CloudSGFPanel library modal', async () => {
+    const internal = 'u_f26119dcf289dbfd5617';
+    (useAuth as Mock).mockReturnValue(confirmedAuth);
+    listUserGames.mockResolvedValueOnce({
+      items: [{
+        id: 'ogs-cloud-1',
+        title: 'OGS Cloud Game',
+        player_black: internal,
+        player_white: 'OGS_Rival',
+        display_player_black: 'shuang',
+        display_player_white: 'OGS_Rival',
+        result: 'B+R',
+        move_count: 2,
+        source: 'play_human',
+        platform: 'ogs',
+        game_type: 'pvp_online',
+        category: 'game',
+      }],
+      total: 1,
+      page: 1,
+      page_size: 15,
+    });
+    getUserGame.mockResolvedValueOnce({
+      id: 'ogs-cloud-1',
+      sgf_content: `(;FF[4]GM[1]SZ[19]PB[${internal}]PW[OGS_Rival];B[pd];W[dp])`,
+      display_player_black: 'shuang',
+      display_player_white: 'OGS_Rival',
+    });
+
+    renderPage('/research');
+    fireEvent.click(screen.getByRole('button', { name: '打开云端棋谱' }));
+    fireEvent.click(await screen.findByText('OGS Cloud Game'));
+
+    const blackInput = await screen.findByRole('textbox', { name: '黑方姓名' });
+    const whiteInput = await screen.findByRole('textbox', { name: '白方姓名' });
+    await waitFor(() => {
+      expect(blackInput).toHaveValue('shuang');
+      expect(whiteInput).toHaveValue('OGS_Rival');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '创建复盘报告' }));
+    await waitFor(() => expect(saveUserGame).toHaveBeenCalledTimes(1));
+    const saved = saveUserGame.mock.calls[0][1];
+    expect(saved.player_black).toBe('shuang');
+    expect(saved.player_white).toBe('OGS_Rival');
+    expect(saved.sgf_content).toContain('PB[shuang]');
+    expect(saved.sgf_content).not.toContain(internal);
   });
 });

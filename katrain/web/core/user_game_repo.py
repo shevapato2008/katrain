@@ -519,11 +519,12 @@ class UserGameRepository:
             "created_at": str(game.created_at) if game.created_at else None,
             "updated_at": str(game.updated_at) if game.updated_at else None,
         }
-        if game.source in ("play_ai", "play_human") and not game.platform and game.game_type != "pvp_online":
+        if game.source in ("play_ai", "play_human"):
             # Existing source names remain canonical and immutable. Only a stored
             # owner/seat (or ranked ledger) can project the account's public label.
+            external_platform = bool(game.platform) or game.game_type == "pvp_online"
             color = game.user_color
-            if color not in ("B", "W") and game.game_type == "ai_ladder_ranked":
+            if not external_platform and color not in ("B", "W") and game.game_type == "ai_ladder_ranked":
                 db = object_session(game)
                 ledger = (
                     db.query(models_db.AiLadderGameLedger).filter_by(game_id=game.id, user_id=game.user_id).first()
@@ -532,7 +533,8 @@ class UserGameRepository:
                 )
                 color = ledger.user_color if ledger is not None else None
             for side in ("black", "white"):
-                d[f"display_player_{side}"] = display_account_name(d[f"player_{side}"]) or ""
+                raw_name = d[f"player_{side}"]
+                d[f"display_player_{side}"] = (raw_name if external_platform else display_account_name(raw_name)) or ""
             resolved_sides = set()
             db = object_session(game)
             for side in ("black", "white"):
@@ -547,8 +549,19 @@ class UserGameRepository:
             owner_side = "black" if color == "B" else "white" if color == "W" else None
             if owner_side and owner_side not in resolved_sides and game.user is not None:
                 owner = game.user
-                side = "black" if color == "B" else "white"
-                d[f"display_player_{side}"] = display_account_name(owner.username, owner.public_username) or ""
+                seat_name = d[f"player_{owner_side}"] or ""
+                if not external_platform or not seat_name.strip() or seat_name == owner.username:
+                    d[f"display_player_{owner_side}"] = (
+                        display_account_name(owner.username, owner.public_username) or ""
+                    )
+            elif external_platform and owner_side is None and game.user is not None:
+                owner = game.user
+                if display_account_name(owner.username) is None:
+                    for side in ("black", "white"):
+                        if side not in resolved_sides and d[f"player_{side}"] == owner.username:
+                            d[f"display_player_{side}"] = (
+                                display_account_name(owner.username, owner.public_username) or ""
+                            )
         if include_sgf:
             d["sgf_content"] = game.sgf_content
         return d

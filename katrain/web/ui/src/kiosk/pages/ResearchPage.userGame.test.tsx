@@ -4,7 +4,14 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { ThemeProvider } from '@mui/material';
 import { kioskTheme } from '../theme';
 
-vi.mock('../../features/report/useReportTasks', () => ({ useReportTasks: () => ({ pendingQuote: null, quoteBusy: false, error: null }) }));
+vi.mock('../../features/report/useReportTasks', () => ({
+  useReportTasks: () => ({
+    pendingQuote: null,
+    quoteBusy: false,
+    error: null,
+    createReport: vi.fn().mockResolvedValue({ id: 99 }),
+  }),
+}));
 
 vi.mock('../../api', () => ({
   API: {
@@ -21,7 +28,16 @@ vi.mock('../../api/kifuApi', () => ({
   },
 }));
 
-const { loadFromSGF } = vi.hoisted(() => ({ loadFromSGF: vi.fn().mockReturnValue({ success: true }) }));
+const { loadFromSGF, boardPlayers, setPlayerBlack, setPlayerWhite, createGame } = vi.hoisted(() => {
+  const players = { black: '', white: '' };
+  return {
+    boardPlayers: players,
+    loadFromSGF: vi.fn().mockReturnValue({ success: true }),
+    setPlayerBlack: vi.fn((name: string) => { players.black = name; }),
+    setPlayerWhite: vi.fn((name: string) => { players.white = name; }),
+    createGame: vi.fn().mockResolvedValue({ id: 'saved-research-1', move_count: 2 }),
+  };
+});
 vi.mock('../hooks/useResearchBoard', () => ({
   useResearchBoard: () => ({
     loadFromSGF,
@@ -33,14 +49,14 @@ vi.mock('../hooks/useResearchBoard', () => ({
     rules: 'japanese',
     komi: 6.5,
     handicap: 0,
-    playerBlack: '',
-    playerWhite: '',
+    get playerBlack() { return boardPlayers.black; },
+    get playerWhite() { return boardPlayers.white; },
     showMoveNumbers: false,
     placeMode: 'alternate',
     editMode: null,
     lastLoadClamped: false,
     lastLoadedSize: null,
-    serializeToSGF: () => ({ sgf: '' }),
+    serializeToSGF: () => ({ sgf: '(;GM[1]FF[4];B[pd];W[dd])' }),
     getSnapshot: () => ({}),
     restoreSnapshot: vi.fn(),
     handleIntersectionClick: vi.fn(),
@@ -53,8 +69,8 @@ vi.mock('../hooks/useResearchBoard', () => ({
     setRules: vi.fn(),
     setKomi: vi.fn(),
     setHandicap: vi.fn(),
-    setPlayerBlack: vi.fn(),
-    setPlayerWhite: vi.fn(),
+    setPlayerBlack,
+    setPlayerWhite,
     openLocalSGF: vi.fn(),
     saveLocalSGF: vi.fn(),
     copyToClipboard: vi.fn(),
@@ -74,21 +90,31 @@ vi.mock('../../hooks/useResearchSession', () => ({
   }),
 }));
 const { auth } = vi.hoisted(() => ({
-  auth: { current: { token: 'tok' as string | null, isAuthenticated: true } },
+  auth: {
+    current: {
+      token: 'tok' as string | null,
+      isAuthenticated: true,
+      status: 'authenticated' as 'authenticated' | 'anonymous' | 'loading' | undefined,
+      identityKey: 'user:1' as string | undefined,
+      user: undefined as { id: number; username: string; public_username?: string | null } | null | undefined,
+    },
+  },
 }));
 vi.mock('../../context/AuthContext', () => ({ useAuth: () => auth.current }));
 const { get } = vi.hoisted(() => ({
   get: vi.fn().mockResolvedValue({ id: 'g1', sgf_content: '(;GM[1]FF[4])' }),
 }));
-vi.mock('../../api/userGamesApi', () => ({ UserGamesAPI: { get, list: vi.fn() } }));
+vi.mock('../../api/userGamesApi', () => ({ UserGamesAPI: { get, create: createGame, list: vi.fn() } }));
 
 import ResearchPage from './ResearchPage';
 import { getCurrentKioskActivityStorage, __resetKioskActivityStorageForTests } from '../storage/kioskActivityStorage';
 
 beforeEach(() => {
   vi.clearAllMocks();
+  boardPlayers.black = '';
+  boardPlayers.white = '';
   sessionStorage.clear();
-  auth.current = { token: 'tok', isAuthenticated: true };
+  auth.current = { token: 'tok', isAuthenticated: true, status: 'authenticated', identityKey: 'user:1', user: undefined };
   localStorage.clear();
   __resetKioskActivityStorageForTests();
 });
@@ -210,6 +236,97 @@ describe('ResearchPage local-play review entry', () => {
     await waitFor(() => expect(screen.getByTestId('research-pagebar')).toHaveTextContent(`${expected} vs 外部白方`));
     if (display) expect(document.body).not.toHaveTextContent(internal);
     expect(loadFromSGF).toHaveBeenCalledWith('(;GM[1]FF[4])');
+  });
+
+  it('hydrates display_player names after loading OGS SGF so saving research never leaks u_... handles', async () => {
+    const internal = 'u_f26119dcf289dbfd5617';
+    loadFromSGF.mockImplementationOnce(() => {
+      boardPlayers.black = internal;
+      boardPlayers.white = 'OGS_Rival';
+      return { success: true };
+    });
+    get.mockResolvedValueOnce({
+      id: 'ogs-g1',
+      source: 'play_human',
+      platform: 'ogs',
+      game_type: 'pvp_online',
+      title: null,
+      sgf_content: `(;GM[1]FF[4]PB[${internal}]PW[OGS_Rival];B[pd];W[dd])`,
+      player_black: internal,
+      player_white: 'OGS_Rival',
+      display_player_black: 'shuang',
+      display_player_white: 'OGS_Rival',
+      user_color: 'B',
+    });
+    renderAt('/kiosk/research?user_game_id=ogs-g1&from=report');
+    await waitFor(() => expect(screen.getByTestId('research-pagebar')).toHaveTextContent('shuang vs OGS_Rival'));
+    expect(setPlayerBlack).toHaveBeenCalledWith('shuang');
+    expect(setPlayerWhite).toHaveBeenCalledWith('OGS_Rival');
+
+    await act(async () => {
+      fireEvent.click(within(screen.getByTestId('research-actions')).getByRole('button', { name: /创建复盘报告/ }));
+    });
+    await waitFor(() => expect(createGame).toHaveBeenCalledTimes(1));
+    const savedPayload = createGame.mock.calls[0][1];
+    expect(savedPayload.player_black).toBe('shuang');
+    expect(savedPayload.player_white).toBe('OGS_Rival');
+    expect(savedPayload.player_black).not.toBe(internal);
+  });
+
+  it('sanitizes internal handles in kioskReviewSgf handoff for both claimed and unclaimed accounts', async () => {
+    const internal = 'u_f26119dcf289dbfd5617';
+    const sgf = `(;GM[1]FF[4]PB[${internal}]PW[KataGo];B[pd];W[dd])`;
+
+    // Claimed account -> hydrates public_username
+    auth.current = {
+      token: 'tok',
+      isAuthenticated: true,
+      status: 'authenticated',
+      identityKey: 'user:1',
+      user: { id: 1, username: internal, public_username: 'shuang' },
+    };
+    loadFromSGF.mockImplementationOnce(() => {
+      boardPlayers.black = internal;
+      boardPlayers.white = 'KataGo';
+      return { success: true };
+    });
+    getCurrentKioskActivityStorage().setItem('kioskReviewSgf', sgf);
+    const claimedView = renderAt('/kiosk/research?from=game');
+    await waitFor(() => expect(setPlayerBlack).toHaveBeenCalledWith('shuang'));
+
+    await act(async () => {
+      fireEvent.click(within(screen.getByTestId('research-actions')).getByRole('button', { name: /创建复盘报告/ }));
+    });
+    await waitFor(() => expect(createGame).toHaveBeenCalledTimes(1));
+    expect(createGame.mock.calls[0][1].player_black).toBe('shuang');
+    expect(createGame.mock.calls[0][1].player_black).not.toBe(internal);
+    claimedView.unmount();
+
+    // Unclaimed account -> clears raw u_... handle instead of leaking
+    vi.clearAllMocks();
+    boardPlayers.black = '';
+    boardPlayers.white = '';
+    auth.current = {
+      token: 'tok',
+      isAuthenticated: true,
+      status: 'authenticated',
+      identityKey: 'user:1',
+      user: { id: 1, username: internal, public_username: null },
+    };
+    loadFromSGF.mockImplementationOnce(() => {
+      boardPlayers.black = internal;
+      boardPlayers.white = 'KataGo';
+      return { success: true };
+    });
+    getCurrentKioskActivityStorage().setItem('kioskReviewSgf', sgf);
+    renderAt('/kiosk/research?from=game');
+    await waitFor(() => expect(setPlayerBlack).toHaveBeenCalledWith(''));
+
+    await act(async () => {
+      fireEvent.click(within(screen.getByTestId('research-actions')).getByRole('button', { name: /创建复盘报告/ }));
+    });
+    await waitFor(() => expect(createGame).toHaveBeenCalledTimes(1));
+    expect(createGame.mock.calls[0][1].player_black).toBeUndefined();
   });
 
 });

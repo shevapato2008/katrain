@@ -1,5 +1,13 @@
 import { expect, it } from 'vitest';
-import { displayAccountName, displayPlayerName, displayGamePlayerName } from './accountDisplay';
+import { displayAccountName, displayPlayerName, displayGamePlayerName, isInternalAccountHandle } from './accountDisplay';
+
+it('detects internal account handles while leaving normal or malformed names alone', () => {
+  expect(isInternalAccountHandle('u_0123456789abcdefabcd')).toBe(true);
+  expect(isInternalAccountHandle(' u_F26119DCF289DBFD5617 ')).toBe(true);
+  expect(isInternalAccountHandle('u_short')).toBe(false);
+  expect(isInternalAccountHandle('shuang')).toBe(false);
+  expect(isInternalAccountHandle(null)).toBe(false);
+});
 
 it('prefers public name, falls back to legacy names, and hides internal handles', () => {
   expect(displayAccountName({ username: 'u_0123456789abcdefabcd', public_username: '公开棋手' }, 'Account')).toBe('公开棋手');

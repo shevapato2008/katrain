@@ -1,4 +1,5 @@
-import { displayGamePlayerName } from '../../features/auth/accountDisplay';
+import { displayAccountName, displayGamePlayerName, isInternalAccountHandle } from '../../features/auth/accountDisplay';
+import { sgfToMoves } from '../../utils/sgfSerializer';
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 
@@ -87,7 +88,7 @@ const ResearchPage = () => {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const { t, lang } = useTranslation();
-  const { token, isAuthenticated, identityKey, status } = useAuth();
+  const { token, isAuthenticated, identityKey, status, user } = useAuth();
   const board = useResearchBoard();
   const { play } = useSound();
   const [confirmClear, setConfirmClear] = useState(false);
@@ -211,6 +212,12 @@ const ResearchPage = () => {
         failProvenance();
         return;
       }
+      if (detail.display_player_black !== undefined) {
+        board.setPlayerBlack(detail.display_player_black ?? '');
+      }
+      if (detail.display_player_white !== undefined) {
+        board.setPlayerWhite(detail.display_player_white ?? '');
+      }
       const head = () => detail.title
         || `${displayGamePlayerName(detail, 'B', t('research:black', '黑方'))} vs ${displayGamePlayerName(detail, 'W', t('research:white', '白方'))}`;
       const stamp = detail.game_date ?? detail.created_at;
@@ -240,7 +247,24 @@ const ResearchPage = () => {
     if (!sgf) return;
     reviewRef.current = true;
     store.removeItem('kioskReviewSgf');
-    board.loadFromSGF(sgf);
+    const result = board.loadFromSGF(sgf);
+    if (result.success) {
+      const sanitizeReviewPlayer = (raw?: string): string | undefined => {
+        if (!raw || !isInternalAccountHandle(raw)) return undefined;
+        if (user && raw === user.username) return displayAccountName(user, '');
+        if (!user) return '';
+        return undefined;
+      };
+      try {
+        const { metadata } = sgfToMoves(sgf);
+        const sanitizedBlack = sanitizeReviewPlayer(metadata.playerBlack);
+        if (sanitizedBlack !== undefined) board.setPlayerBlack(sanitizedBlack);
+        const sanitizedWhite = sanitizeReviewPlayer(metadata.playerWhite);
+        if (sanitizedWhite !== undefined) board.setPlayerWhite(sanitizedWhite);
+      } catch {
+        // Ignore SGF metadata parse errors in malformed test stubs
+      }
+    }
     // 这一条**只能**是 effect:出处的唯一来源是 sessionStorage 里那把随读随删的钥匙,
     // 渲染期读它就是在渲染期写外部状态。挂载时同步跑一次是对的。
     // eslint-disable-next-line react-hooks/set-state-in-effect

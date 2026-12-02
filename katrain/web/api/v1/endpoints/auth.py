@@ -252,8 +252,9 @@ def _guest_row_has_data(repo: Any, user_id: int) -> bool:
     A closed, explicit contract over the real SQLAlchemy models: covers every
     user-FK table (owned rows), one attributable non-FK column (sync_queue,
     a String not a FK), and the named User profile fields compared to their
-    exact real defaults -- NOT "any field diverging" (uuid/timestamps legitimately
-    differ) and NOT "any counter == 0" (credits defaults to 10000, not 0).
+    real defaults -- NOT "any field diverging" (uuid/timestamps legitimately
+    differ) and accepting both 0 (current models_db.User default) and 10000
+    (legacy pre-billing-rework default) for credits.
     """
     session = repo.session_factory()
     try:
@@ -264,7 +265,7 @@ def _guest_row_has_data(repo: Any, user_id: int) -> bool:
             user.rank != "20k"
             or user.net_wins != 0
             or user.elo_points != 0
-            or user.credits != 10000
+            or user.credits not in (0, 10000)
             or user.is_admin is not False
             or user.avatar_url is not None
         ):

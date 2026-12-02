@@ -489,28 +489,44 @@ async def test_guest_bootstrap_adopts_pristine_existing_guest_row(strict_app):
 
 
 @pytest.mark.asyncio
+async def test_guest_bootstrap_adopts_legacy_10000_credits_guest_row(strict_app):
+    repo = strict_app.state.user_repo
+    guest = repo.create_user(username=GUEST_USERNAME, hashed_password=SHADOW_USER_NO_LOCAL_AUTH)
+    with repo.session_factory.begin() as db:
+        db.query(models_db.User).filter_by(id=guest["id"]).update({"credits": 10000})
+
+    async with AsyncClient(transport=ASGITransport(app=strict_app), base_url="http://127.0.0.1:8081") as client:
+        response = await guest_bootstrap(client, generation=1)
+
+    assert response.status_code == 200
+    token = response.json()["access_token"]
+    payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+    assert payload["sub"] == GUEST_USERNAME
+
+
+@pytest.mark.asyncio
 async def test_guest_bootstrap_409_when_existing_guest_has_real_password(strict_app):
     from katrain.web.core.auth import get_password_hash
 
     repo = strict_app.state.user_repo
     repo.create_user(username=GUEST_USERNAME, hashed_password=get_password_hash("realpassword"))
 
-    async with AsyncClient(
-        transport=ASGITransport(app=strict_app), base_url="http://127.0.0.1:8081"
-    ) as client:
+    async with AsyncClient(transport=ASGITransport(app=strict_app), base_url="http://127.0.0.1:8081") as client:
         response = await guest_bootstrap(client, generation=1)
 
     assert response.status_code == 409
 
 
-# Named profile fields, compared to their EXACT real defaults (models_db.py:55-63).
-# credits defaults to 10000 (not 0) -- a fresh shadow user already holds 10000, so
-# treating 0 as "pristine" would 409 every guest bootstrap and break the feature.
+# Named profile fields compared to their pristine defaults (`models_db.User`):
+# credits defaults to 0 under models_db.User, and 10000 was the pre-billing-rework
+# default on legacy boxes, so both 0 and 10000 count as pristine while any other
+# balance (e.g. 100 or 9000) triggers 409 guest identity conflict.
 NON_PRISTINE_FIELD_MUTATIONS = {
     "rank": ("rank", "5d"),
     "net_wins": ("net_wins", 3),
     "elo_points": ("elo_points", 150),
     "credits": ("credits", 9000),
+    "credits_nonzero": ("credits", 100),
     "is_admin": ("is_admin", True),
     "avatar_url": ("avatar_url", "https://example.com/a.png"),
 }
@@ -725,9 +741,7 @@ async def test_register_and_login_reject_reserved_guest_username(server_mode_app
         register_response = await client.post(
             "/api/v1/auth/register", json={"username": username, "password": "pw123456"}
         )
-        login_response = await client.post(
-            "/api/v1/auth/login", json={"username": username, "password": "pw123456"}
-        )
+        login_response = await client.post("/api/v1/auth/login", json={"username": username, "password": "pw123456"})
 
     assert register_response.status_code == 400
     assert login_response.status_code == 400
@@ -736,21 +750,21 @@ async def test_register_and_login_reject_reserved_guest_username(server_mode_app
 def test_existing_guest_with_baipu_history_is_not_pristine(strict_app):
     from katrain.web.api.v1.endpoints.auth import _guest_row_has_data
     from katrain.web.core.baipu_history import BaipuHistoryRepository
+
     repo = strict_app.state.user_repo
     guest = repo.create_user(username=GUEST_USERNAME, hashed_password=SHADOW_USER_NO_LOCAL_AUTH)
-    # Isolate the owned-table guard from the historical credits-default mismatch.
-    with repo.session_factory.begin() as db:
-        db.query(models_db.User).filter_by(id=guest['id']).update({'credits': 10000})
-    assert not _guest_row_has_data(repo, guest['id'])
-    BaipuHistoryRepository(repo.session_factory).open(guest['id'], {'sgf_content': '(;SZ[19];B[aa])'})
-    assert _guest_row_has_data(repo, guest['id'])
+    assert not _guest_row_has_data(repo, guest["id"])
+    BaipuHistoryRepository(repo.session_factory).open(guest["id"], {"sgf_content": "(;SZ[19];B[aa])"})
+    assert _guest_row_has_data(repo, guest["id"])
 
 
 def test_identity_bridge_rejects_static_key_without_reading_key(strict_app, monkeypatch):
-    monkeypatch.setattr(settings, 'KATRAIN_IDENTITY_GO_SOCKET', '/not-a-real-socket', raising=False)
+    monkeypatch.setattr(settings, "KATRAIN_IDENTITY_GO_SOCKET", "/not-a-real-socket", raising=False)
     state = strict_app.state.box_sso
-    monkeypatch.setattr(type(state.bridge_key_path), 'read_text', lambda *_a, **_k: pytest.fail('read legacy bridge key'))
-    assert not state.authorize_bridge('127.0.0.1', 'bridge-test-secret')
+    monkeypatch.setattr(
+        type(state.bridge_key_path), "read_text", lambda *_a, **_k: pytest.fail("read legacy bridge key")
+    )
+    assert not state.authorize_bridge("127.0.0.1", "bridge-test-secret")
 
 
 @pytest.mark.asyncio

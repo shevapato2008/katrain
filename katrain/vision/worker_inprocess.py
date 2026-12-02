@@ -13,6 +13,7 @@ import math
 import os
 import queue
 import shutil
+import sys
 import threading
 import time
 import uuid
@@ -24,10 +25,10 @@ from typing import Any
 import cv2
 import numpy as np
 
-from katrain.vision.auto_exposure import ExposureController, meter_brightness
+from katrain.vision.auto_exposure import ExposureController, compute_ambient_proxy, meter_brightness
 from katrain.vision.board_finder import BoardFinder
 from katrain.vision.board_state import BLACK, EMPTY, SUSTAIN_RADIUS, WHITE, BoardStateExtractor
-from katrain.vision.camera import CAMERA_AUTO_EXPOSURE_MANUAL, CameraManager
+from katrain.vision.camera import CAMERA_AUTO_EXPOSURE_MANUAL, CameraManager, FrameMetadata
 from katrain.vision.config import DEFAULT_MARGIN_CELLS, BoardConfig, CameraConfig
 from katrain.vision.diagnostic_observation import diagnostic_projection
 from katrain.vision.enhance import enhance_for_inference
@@ -386,11 +387,24 @@ class InProcessAdapter:
         # Advisory-only where camera controls are inert (macOS).
         self._ae: ExposureController | None = None
         if config.get("auto_exposure", "software") == "software":
+            ae_kwargs = (
+                {"min_exposure": 2.0, "max_exposure": 1250.0, "seed_exposure": 166.0} if sys.platform == "linux" else {}
+            )
             self._ae = ExposureController(
-                target_lo=config.get("ae_target_lo", 120.0), target_hi=config.get("ae_target_hi", 170.0)
+                target_lo=config.get("ae_target_lo", 120.0),
+                target_hi=config.get("ae_target_hi", 170.0),
+                **ae_kwargs,
             )
         self._ae_advisory = False  # set once camera controls prove ineffective
         self._last_bstats = None  # latest BrightnessStats (for the periodic log line)
+        self._last_camera_metadata: FrameMetadata | None = None
+        self._ae_settle_generation: int | None = None
+        self._ae_settle_frames_remaining: int = 0
+        self._ae_probe_state: str | None = None  # None | "probing" | "adjusting" | "done"
+        self._ae_probe_exposure: float | None = None
+        self._ae_probe_steps: int = 0
+        self._ae_probe_done_key: tuple[int | None, int | None] | None = None
+        self._planned_ae_ref_generation: int | None = None
         self._detector = StoneDetector(
             config.get("model_path", ""),
             backend=config.get("backend", "ultralytics"),
@@ -488,6 +502,7 @@ class InProcessAdapter:
         self._last_camera_frame_seq: int = 0
         self._last_camera_frame_ts: float = 0.0
         self._frame_usable: bool = False
+        self._consecutive_none_frames: int = 0
         self._diag_ring: deque = deque(maxlen=10)
         self._dump_ring: deque = deque(maxlen=DUMP_MAX_FRAMES)
         self._dump_queue: queue.Queue = queue.Queue(maxsize=DUMP_QUEUE_MAXSIZE)
@@ -1127,6 +1142,14 @@ class InProcessAdapter:
         finally:
             if not adopted and attempt.spent > spent_before:
                 attempt.not_before = max(attempt.not_before, time.monotonic() + 1.0)
+            elif (
+                adopted
+                and self._planned_ae_ref_generation is not None
+                and source.metadata.controls_applied_generation == self._planned_ae_ref_generation
+            ):
+                # Planned software-AE exposure adjustments must not exhaust the witness retry cap.
+                attempt.spent = spent_before
+                self._planned_ae_ref_generation = None
 
     def _refresh_reference(self, gray, now):
         source, target = self._reference_source, self._reference_target
@@ -1292,6 +1315,13 @@ class InProcessAdapter:
                     f"({r},{c})={'ok' if x.ok else x.reason}:{x.score:.0f}/clip{clip:.3f}" for r, c, x, clip in readings
                 ),
             )
+        meta = self._last_camera_metadata
+        bstats = self._last_bstats
+        ambient_proxy = (
+            compute_ambient_proxy(bstats.median, meta.exposure, meta.auto_exposure, meta.gain)
+            if bstats is not None and isinstance(meta, FrameMetadata)
+            else None
+        )
         self._emit_event(
             {
                 "type": "led_glow",
@@ -1309,6 +1339,8 @@ class InProcessAdapter:
                     # score 全是 0.0,max 返回第一个 ⇒ **reason 恒为蓝通道的 low_signal**。于是反光、手挡住、
                     # 串口掉线、几何锁过期、整帧过曝全读成同一个字符串。真正分得开的是这个数。
                     "clipped": round(float(clipped), 4),
+                    "ambient_proxy": round(ambient_proxy, 2) if ambient_proxy is not None else None,
+                    "exposure": meta.exposure if isinstance(meta, FrameMetadata) else None,
                 },
             }
         )
@@ -1409,8 +1441,36 @@ class InProcessAdapter:
             return ""
         return f"bright={self._last_bstats.median:.0f}({self._ae.band_position(self._last_bstats)})"
 
-    def _run_ae(self, stats, *, expected_color: int | None = None, _use_active: bool = True) -> None:
-        """One software-AE step: seed, actuate, or fall back to advisory mode."""
+    UVC_SETTLE_FRAMES = 3
+
+    def _begin_ae_settle(self) -> None:
+        self._ae_settle_generation = getattr(self._camera, "controls_generation", None)
+        self._ae_settle_frames_remaining = self.UVC_SETTLE_FRAMES
+        self._averager.reset()
+        if self._ae_settle_generation is not None and (
+            self._reference is not None or self._reference_attempt is not None
+        ):
+            self._planned_ae_ref_generation = self._ae_settle_generation
+
+    def _tick_ae_settle(self, metadata) -> bool:
+        if self._ae_settle_frames_remaining <= 0:
+            return False
+        if getattr(self._camera, "controls_effective", None) is False:
+            self._ae_settle_frames_remaining = 0
+            return False
+        if isinstance(metadata, FrameMetadata):
+            if not metadata.ownership_known:
+                return True
+            if self._ae_settle_generation is not None and (
+                metadata.controls_applied_generation is None
+                or metadata.controls_applied_generation < self._ae_settle_generation
+            ):
+                return True
+        self._ae_settle_frames_remaining -= 1
+        return self._ae_settle_frames_remaining > 0
+
+    def _run_ae(self, stats, *, metadata=None, expected_color: int | None = None, _use_active: bool = True) -> None:
+        """One software-AE step: seed, safe handoff probe, actuate, or fall back to advisory mode."""
         self._last_bstats = stats
         if self._ae_advisory:
             return  # actuation proven inert (macOS) — brightness keeps flowing to the log
@@ -1423,21 +1483,111 @@ class InProcessAdapter:
         about_to_confirm = (
             md.about_to_confirm_for(active_color) if isinstance(md, MoveDetector) else md.about_to_confirm
         )
-        if about_to_confirm:
-            return  # never shift exposure on the frame that decides a confirmation
-        if self._ae.current_exposure is None:
-            self._ae.seed(getattr(self._camera, "initial_exposure", None))
-        new_exp = self._ae.update(stats, time.monotonic())
-        if new_exp is None:
-            return
+        if about_to_confirm or self._glow_pending:
+            return  # never shift exposure while confirming a move or measuring pending LED glow
         request = getattr(self._camera, "request_controls", None)
         if request is None:
             self._ae_advisory = True
             logger.info("AE: camera has no runtime controls — advisory mode only")
             return
+
+        probe_key = (
+            getattr(self._camera, "stream_generation", None),
+            getattr(self._camera, "controls_generation", None),
+        )
+
+        # If another caller / explicit camera config already supplied manual exposure metadata, mark probe done.
+        if isinstance(metadata, FrameMetadata) and metadata.exposure is not None:
+            if self._ae_probe_state is None:
+                self._ae.seed(metadata.exposure)
+                self._ae_probe_state = "done"
+                self._ae_probe_done_key = probe_key
+
+        # Re-open probe if an external 3->1 handoff (e.g. calibration) or reconnect cleared explicit exposure.
+        if (
+            isinstance(metadata, FrameMetadata)
+            and metadata.auto_exposure is not None
+            and metadata.exposure is None
+            and not metadata.advisory
+            and self._ae_probe_state == "done"
+            and (self._ae_probe_done_key is None or probe_key != self._ae_probe_done_key)
+        ):
+            self._ae_probe_state = None
+            self._ae_probe_steps = 0
+            self._ae_probe_exposure = None
+            self._ae_probe_done_key = None
+            self._ae._exposure = None
+            self._ae.reset_transient()
+
+        # Initial RK3562 3->1 handoff probe (active-camera-only): establish known manual exposure without
+        # touching gain or trusting stale V4L2 shadow readbacks like 166 / 5000.
+        if (
+            isinstance(metadata, FrameMetadata)
+            and metadata.auto_exposure is not None
+            and self._ae_probe_state != "done"
+        ):
+            if self._ae_probe_state is None and metadata.exposure is None:
+                probe_exp = float(min(self._ae.max_exposure, max(self._ae.min_exposure, 100.0)))
+                request(exposure=probe_exp, auto_exposure=CAMERA_AUTO_EXPOSURE_MANUAL)
+                self._ae_probe_state = "probing"
+                self._ae_probe_exposure = probe_exp
+                self._ae_probe_steps = 1
+                self._begin_ae_settle()
+                logger.info("AE: initial manual handoff probe -> exposure %.0f", probe_exp)
+                return
+            if self._ae_probe_state in ("probing", "adjusting"):
+                cur_exp = (
+                    float(metadata.exposure)
+                    if metadata.exposure is not None
+                    else float(self._ae_probe_exposure or 100.0)
+                )
+                target_mid = (self._ae.target_lo + self._ae.target_hi) / 2.0
+                next_exp: float | None = None
+                if (stats.median >= 245.0 or stats.clip_frac > 0.20) and self._ae_probe_steps < 3:
+                    next_exp = self._ae._quantize(max(self._ae.min_exposure, cur_exp * 0.35))
+                elif abs(stats.median - target_mid) > 15.0 and stats.median < 245.0 and self._ae_probe_steps == 1:
+                    raw_exp = cur_exp * (target_mid / max(stats.median, 1.0))
+                    next_exp = self._ae._quantize(min(self._ae.max_exposure, max(self._ae.min_exposure, raw_exp)))
+                if (
+                    next_exp is not None
+                    and abs(next_exp - cur_exp) / max(cur_exp, 1.0) > 0.15
+                    and abs(next_exp - cur_exp) >= 1.0
+                ):
+                    request(exposure=next_exp, auto_exposure=CAMERA_AUTO_EXPOSURE_MANUAL)
+                    self._ae_probe_state = "adjusting"
+                    self._ae_probe_exposure = next_exp
+                    self._ae_probe_steps += 1
+                    self._begin_ae_settle()
+                    logger.info(
+                        "AE: probe adjust median=%.0f clip=%.1f%% -> exposure %.0f",
+                        stats.median,
+                        stats.clip_frac * 100,
+                        next_exp,
+                    )
+                    return
+                self._ae.seed(cur_exp)
+                self._ae_probe_state = "done"
+                self._ae_probe_done_key = probe_key
+
+        if self._ae.current_exposure is None:
+            seed_val = (
+                metadata.exposure
+                if isinstance(metadata, FrameMetadata) and metadata.exposure is not None
+                else getattr(self._camera, "explicit_exposure", None) or getattr(self._camera, "initial_exposure", None)
+            )
+            self._ae.seed(seed_val)
+        new_exp = self._ae.update(stats, time.monotonic())
+        if new_exp is None:
+            return
         request(exposure=new_exp, auto_exposure=CAMERA_AUTO_EXPOSURE_MANUAL)
-        self._averager.reset()  # the brightness step must not blend into the average
-        logger.info("AE: median=%.0f clip=%.1f%% -> exposure %.0f", stats.median, stats.clip_frac * 100, new_exp)
+        self._begin_ae_settle()
+        logger.info(
+            "AE: median=%.0f clip=%.1f%% cell_clip=%.1f%% -> exposure %.0f",
+            stats.median,
+            stats.clip_frac * 100,
+            stats.max_cell_clip_frac * 100,
+            new_exp,
+        )
 
     def set_observer(self, callback, interval: float = 0.5) -> None:
         """Attach (or with None detach) a read-only per-batch observer, emitted at most once per interval."""
@@ -1796,6 +1946,16 @@ class InProcessAdapter:
                 # 空闲之前攒下的观测不能和现在的画面混在一起投票。
                 self._averager.reset()
                 self._motion_filter.reset()
+                self._consecutive_none_frames = 0
+                self._ae_settle_frames_remaining = 0
+                self._last_camera_metadata = None
+                self._last_raw = None
+                self._last_bstats = None
+                if self._ae_probe_state in ("probing", "adjusting"):
+                    self._ae_probe_state = None
+                    self._ae_probe_steps = 0
+                if self._ae is not None:
+                    self._ae.reset_transient()
             tr = _FrameTrace(loop_start) if os.path.exists(TRACE_FLAG) else None
 
             observer = self._observer
@@ -1817,6 +1977,7 @@ class InProcessAdapter:
                 self._last_camera_stream_generation = int(stream_generation)
                 self._last_camera_frame_seq = int(camera_seq) if camera_seq is not None else 0
                 self._last_camera_frame_ts = float(camera_ts) if camera_ts is not None else 0.0
+                self._last_camera_metadata = metadata if isinstance(metadata, FrameMetadata) else None
             if frame is not None and not self._hint_gate.allows_frame(camera_seq=camera_seq, camera_ts=camera_ts):
                 self._frame_usable = False
                 self._publish_status(None)
@@ -1857,6 +2018,8 @@ class InProcessAdapter:
 
             self._reference_source = None
             motion_stable = False
+            if frame is not None:
+                self._consecutive_none_frames = 0
             if frame is not None and (not local_active or local_inference):
                 motion_stable = self._motion_is_stable(frame)
             if frame is None or not motion_stable:
@@ -1888,10 +2051,17 @@ class InProcessAdapter:
                     h, w = warped.shape[:2]
                     window = self._local_window if not self._hint_gate.holds_moves else None
                     active_expected_color = window.expected_color if window is not None else self._expected_color
-                    if self._ae is not None:
+                    ae_settling = self._tick_ae_settle(metadata)
+                    if self._ae is not None and not ae_settling:
                         # Meter the raw warped frame (pre-average, pre-CLAHE) — the reading
                         # must reflect the actual sensor exposure, not our processing.
-                        self._run_ae(meter_brightness(warped), expected_color=active_expected_color, _use_active=False)
+                        self._run_ae(
+                            meter_brightness(warped),
+                            metadata=metadata,
+                            expected_color=active_expected_color,
+                            _use_active=False,
+                        )
+                        ae_settling = self._ae_settle_frames_remaining > 0
                     if window is not None and local_inference:
                         _ok, light_reason, light_stats = check_frame_exposure(warped)
                         # Real camera owners use None while runtime controls are unknown/pending.
@@ -1931,9 +2101,9 @@ class InProcessAdapter:
                             continue
                     if tr:
                         tr.mark("ae")
-                    if not local_inference:
-                        # Camera reads, motion, geometry and AE remain live between turns.
-                        # No average, model inference or board comparison runs while idle.
+                    if not local_inference or ae_settling:
+                        # Camera reads, motion, geometry and AE settle remain live between turns.
+                        # No average, reference capture or model inference runs while idle or settling.
                         self._maybe_send_preview(warped)
                         self._publish_status(None)
                         self._last_raw = frame
@@ -2633,6 +2803,7 @@ class InProcessAdapter:
                 # Camera dropout has no motion-frame decision to reset the average for us.
                 self._averager.reset()
                 self._frame_usable = False
+                self._consecutive_none_frames += 1
             else:
                 self._frame_usable = False
 
@@ -2644,6 +2815,7 @@ class InProcessAdapter:
                     self._game_active, self._monitor or self._sync.state == SyncState.SETUP_IN_PROGRESS, self._paused
                 )
                 and should_feed_sync_frame(frame is not None, motion_stable)
+                and (frame is not None or self._consecutive_none_frames >= 3)
             ):
                 self._record_dump_frame(
                     observation_seq=self._observation_seq,
@@ -2893,6 +3065,10 @@ class InProcessAdapter:
                 self._averager.reset()
                 self._promoter.reset()
                 self._move_detector.reset_suspicion()  # a new session starts every cell at zero
+                self._last_raw = None
+                self._last_bstats = None
+                self._last_camera_metadata = None
+                self._glow_pending.clear()
                 self._invalidate_reference("unbind")
                 self._drop_denials("unbind")
             elif cmd.action == CommandType.CONFIRM_POSE_LOCK:
@@ -3300,13 +3476,22 @@ class InProcessAdapter:
             self._denial_unlit_wait[cell] = GLOW_SETTLE_FRAMES
         self._masked_lit_points = mask | self._hint_gate.cells
         self._glow_pending &= lit
-        if measure and (lit - self._lit_points):
-            self._schedule_glow(lit - self._lit_points, self._last_raw)
+        # Separate blinking removal lamps (subset mask < ordinary) from steady guidance placements
+        # so removal toggles never cancel or poison the pre-lamp reference for steady cells.
+        blinking = (mask & ordinary) if (mask and mask < ordinary) else set()
+        added = (lit - self._lit_points) - blinking
+        if measure and added:
+            if not self._glow_pending:
+                self._schedule_glow(added, self._last_raw)
         elif not lit:
             self._glow_ref = None
         self._lit_points = lit
 
     def _schedule_glow(self, cells: set[tuple[int, int]], dark_frame) -> None:
+        if dark_frame is None:
+            self._glow_pending = set()
+            self._glow_ref = None
+            return
         self._glow_ref = dark_frame
         self._glow_pending = cells.copy()
         self._glow_lit_at = time.monotonic()

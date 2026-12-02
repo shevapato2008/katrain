@@ -2366,3 +2366,65 @@ def test_panel_link_recovery_retries_ranked_blackout_without_relighting_guidance
     assert serial.written[-3:] == ["LINK", "CLEAR", "SHOW"]
     assert service.hint_recovery_blackout_at(**lifetime) == clock()
     service._close_serial()
+
+
+def test_guidance_state_updates_only_after_hardware_show_ack_and_clears_on_recovery():
+    service, serial, clock = _reference_dark_service()
+    try:
+        initial = service.guidance_state()
+        assert initial["points"] == []
+        rev0 = initial["shown_revision"]
+
+        # Enqueue non-strict guidance: before _run_batch ACKs SHOW, guidance_state stays at rev0!
+        service.set_points([{"row": 15, "col": 3, "color": "white"}], strict=False)
+        before_ack = service.guidance_state()
+        assert before_ack["points"] == []
+        assert before_ack["shown_revision"] == rev0
+
+        clock.advance(1.0)
+        service._run_batch(service._queue.get_nowait())
+        after_ack = service.guidance_state()
+        assert after_ack["points"] == [{"row": 15, "col": 3, "color": "white"}]
+        assert after_ack["shown_revision"] == rev0 + 1
+        assert after_ack["shown_at"] == clock()
+
+        # Clear updates shown_points -> [] and bumps shown_revision only after ACK
+        service.clear(strict=False)
+        assert service.guidance_state()["shown_revision"] == rev0 + 1
+        clock.advance(1.0)
+        service._run_batch(service._queue.get_nowait())
+        cleared = service.guidance_state()
+        assert cleared["points"] == []
+        assert cleared["shown_revision"] == rev0 + 2
+        assert cleared["shown_at"] == clock()
+
+        # set_rgb_points + begin_usb_recovery clear/bump revision
+        service.set_rgb_points([{"row": 3, "col": 16, "rgb": [0, 255, 0]}], strict=False)
+        clock.advance(1.0)
+        service._run_batch(service._queue.get_nowait())
+        rgb_state = service.guidance_state()
+        assert rgb_state["points"] == [{"row": 3, "col": 16, "color": "rgb"}]
+        assert rgb_state["shown_revision"] == rev0 + 3
+
+        service._usb_request = {"event": threading.Event(), "deadline": 0.0, "acked": False}
+        service._clear_shown_guidance_locked()
+        rev_after_reset = service.guidance_state()
+        assert rev_after_reset["points"] == []
+        assert rev_after_reset["shown_revision"] == rev0 + 4
+
+        # Serial reconnect recovery re-lights _last_guidance AND populates guidance_state()["points"]
+        service._usb_request = None
+        service.set_points([{"row": 10, "col": 10, "color": "black"}], strict=False)
+        service._run_batch(service._queue.get_nowait())
+        service._close_serial()
+        assert service.guidance_state()["points"] == []
+        replacement = FakeSerial()
+        service._serial_factory = lambda: replacement
+        service._open_serial()
+        service._recovery_needed = True
+        clock.advance(1.0)
+        service._recover_guidance(reconnected=False)
+        recovered_state = service.guidance_state()
+        assert recovered_state["points"] == [{"row": 10, "col": 10, "color": "black"}]
+    finally:
+        service._close_serial()

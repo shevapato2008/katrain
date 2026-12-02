@@ -499,15 +499,25 @@ class _LiveCallbackCalibrator:
 def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
     """Run the real service/gate/calibrator; replace only hardware and final publication."""
     folder = Path(__file__).parent / "data"
-    board = cv2.imread(str(folder / (
-        "rk3562_grid_reflection_20261029.png" if scenario.startswith("reflection") else
-        "rk3562_shadow_before_20261013.jpg" if scenario == "shadow" else "rk3562_empty_board_20261013.jpg"
-    )))
+    board = cv2.imread(
+        str(
+            folder
+            / (
+                "rk3562_grid_reflection_20261029.png"
+                if scenario.startswith("reflection")
+                else "rk3562_shadow_before_20261013.jpg" if scenario == "shadow" else "rk3562_empty_board_20261013.jpg"
+            )
+        )
+    )
     # Hardware LED positions are independent of the grid detector being tested.
-    physical_quad = (np.float32([[94, 34], [553, 33], [470, 325], [179, 325]])
-                     if scenario.startswith("reflection") else find_visible_grid(board))
+    physical_quad = (
+        np.float32([[94, 34], [553, 33], [470, 325], [179, 325]])
+        if scenario.startswith("reflection")
+        else find_visible_grid(board)
+    )
     physical_h = cv2.getPerspectiveTransform(
-        np.float32([[0, 0], [18, 0], [18, 18], [0, 18]]), physical_quad[[3, 0, 1, 2]],
+        np.float32([[0, 0], [18, 0], [18, 18], [0, 18]]),
+        physical_quad[[3, 0, 1, 2]],
     )
     hand = board.copy()
     cv2.ellipse(hand, (170, 305), (55, 42), 20, 0, 360, (160, 175, 190), -1)
@@ -517,8 +527,7 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
         hand = board.copy()
         hand[130:250, 250:370] = np.random.default_rng(1).integers(70, 200, (120, 120, 3), dtype=np.uint8)
     shadow = cv2.imread(str(folder / "rk3562_shadow_during_20261013.jpg"))
-    moved = cv2.warpAffine(board, np.float32([[1, 0, 24], [0, 1, 0]]),
-                           (board.shape[1], board.shape[0]))
+    moved = cv2.warpAffine(board, np.float32([[1, 0, 24], [0, 1, 0]]), (board.shape[1], board.shape[0]))
     events, waits, builds = [], [], []
     runtime = {"geometry": prior_lock, "worker_geometry": prior_lock}
     active_gate = None
@@ -561,9 +570,13 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
             if not checking_stability and led.current is not None:
                 lit_samples += 1
             if not injected and (
-                scenario == "hand" and led.current == FIVE_POINT_ANCHORS[2]
-                or scenario == "batch_hand" and led.active == FIVE_POINT_ANCHORS and lit_samples == 2
-                or scenario == "baseline" and baseline_samples == 3
+                scenario == "hand"
+                and led.current == FIVE_POINT_ANCHORS[2]
+                or scenario == "batch_hand"
+                and led.active == FIVE_POINT_ANCHORS
+                and lit_samples == 2
+                or scenario == "baseline"
+                and baseline_samples == 3
             ):
                 injected, remaining_hand = True, 4
             label = "board"
@@ -574,13 +587,22 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
                 frame, label = shadow.copy(), "shadow"
             elif scenario == "batch_moved_before_confirmation" and lit_samples >= 5 and not led.active:
                 frame, label = moved.copy(), "moved"
-            elif scenario in (
-                "moved", "batch_moved", "reflection_moved", "reflection_slow_moved", "reflection_board_moved",
-            ) and baseline_samples >= 3:
+            elif (
+                scenario
+                in (
+                    "moved",
+                    "batch_moved",
+                    "reflection_moved",
+                    "reflection_slow_moved",
+                    "reflection_board_moved",
+                )
+                and baseline_samples >= 3
+            ):
                 frame, label = moved.copy(), "moved"
                 if scenario == "reflection_slow_moved":
-                    frame = cv2.warpAffine(board, np.float32([[1, 0, baseline_samples - 2], [0, 1, 0]]),
-                                           (board.shape[1], board.shape[0]))
+                    frame = cv2.warpAffine(
+                        board, np.float32([[1, 0, baseline_samples - 2], [0, 1, 0]]), (board.shape[1], board.shape[0])
+                    )
                 elif scenario == "reflection_board_moved":
                     mask = np.zeros(board.shape[:2], np.uint8)
                     cv2.fillConvexPoly(mask, physical_quad.astype(np.int32), 1)
@@ -590,8 +612,14 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
                 for row, col in led.active:
                     x, y = cv2.perspectiveTransform(np.float32([[[col, row]]]), physical_h)[0, 0]
                     cv2.circle(frame, (round(x), round(y)), 5, (40, 255, 40), -1)
-            record("capture", seq=seq, label=label, stability=checking_stability,
-                   settle_ms=kwargs.get("settle_ms"), frame=frame)
+            record(
+                "capture",
+                seq=seq,
+                label=label,
+                stability=checking_stability,
+                settle_ms=kwargs.get("settle_ms"),
+                frame=frame,
+            )
             return frame, seq, ts
 
     led, capture = Led(), Capture(board)
@@ -633,8 +661,14 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
         record("resume", worker_geometry=runtime["worker_geometry"])
 
     service = GeometryCalibrationService(
-        led=led, capture=capture, save_path=tmp_path / "geometry.npz", calibrator_factory=factory,
-        initial_lock=prior_lock, on_suspend=suspend, on_degraded=invalidate, on_resume=resume,
+        led=led,
+        capture=capture,
+        save_path=tmp_path / "geometry.npz",
+        calibrator_factory=factory,
+        initial_lock=prior_lock,
+        on_suspend=suspend,
+        on_degraded=invalidate,
+        on_resume=resume,
     )
     if prior_lock is not None:
         service._status.update(phase="waiting_empty", session_calibrated=True)
@@ -662,8 +696,14 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
     service._wait_stable, service._anchor_observed = wait, anchor
     try:
         service._run()
-        if scenario in ("moved", "batch_moved", "batch_moved_before_confirmation",
-                        "reflection_moved", "reflection_slow_moved", "reflection_board_moved"):
+        if scenario in (
+            "moved",
+            "batch_moved",
+            "batch_moved_before_confirmation",
+            "reflection_moved",
+            "reflection_slow_moved",
+            "reflection_board_moved",
+        ):
             assert service.status()["phase"] == "failed", service.status()
             assert service.status()["error"] == "board_moved"
             expected_phase = "verifying" if scenario == "batch_moved_before_confirmation" else "building_baseline"
@@ -697,14 +737,15 @@ def test_real_five_point_chain_keeps_stability_and_accepts_person_shadow(tmp_pat
     assert [event["coord"] for event in events if event["kind"] == "show"] == list(FIVE_POINT_ANCHORS)
     samples = [event for event in events if event["kind"] == "capture"]
     assert all(event["status"]["pause_reason"] is None for event in samples[10:])
-    assert all(event["status"]["phase"] not in ("waiting_stable", "obstructed", "lighting_paused")
-               for event in samples[10:])
+    assert all(
+        event["status"]["phase"] not in ("waiting_stable", "obstructed", "lighting_paused") for event in samples[10:]
+    )
     if scenario == "shadow":
         shaded = [i for i, event in enumerate(samples) if event["label"] == "shadow"]
         assert len(shaded) == 1
         index = shaded[0]
-        assert [event["label"] for event in samples[index - 1:index + 2]] == ["board", "shadow", "board"]
-        assert all(not event["stability"] for event in samples[index - 1:index + 2])
+        assert [event["label"] for event in samples[index - 1 : index + 2]] == ["board", "shadow", "board"]
+        assert all(not event["stability"] for event in samples[index - 1 : index + 2])
 
 
 def test_real_reflection_completes_five_point_chain_with_grid_warning(tmp_path):
@@ -745,7 +786,7 @@ def test_real_five_point_chain_motion_pauses_only_the_unconfirmed_point(tmp_path
     assert len(hands) == 4
     assert all(np.array_equal(event["frame"], hands[0]["frame"]) for event in hands)
     next_show = next(i for i in range(first + 1, len(events)) if events[i]["kind"] == "show")
-    recovery = [event for event in events[first + 1:next_show] if event["kind"] == "capture"]
+    recovery = [event for event in events[first + 1 : next_show] if event["kind"] == "capture"]
     required = waits[5][4].required_frames
     assert [event["label"] for event in recovery] == ["hand"] * 3 + ["board"] * (required + 2)
     assert all(event["stability"] for event in recovery[:-1])
@@ -753,22 +794,25 @@ def test_real_five_point_chain_motion_pauses_only_the_unconfirmed_point(tmp_path
     assert recovery[3]["status"]["phase"] == "waiting_stable"  # first frame after the movement
     assert waits[5][0:4] == ("flashing_corners", 2, False, 4 + required)
     assert [event["coord"] for event in events if event["kind"] == "show"] == [
-        *FIVE_POINT_ANCHORS[:3], *FIVE_POINT_ANCHORS[2:],
+        *FIVE_POINT_ANCHORS[:3],
+        *FIVE_POINT_ANCHORS[2:],
     ]
 
 
 def test_real_five_point_chain_discards_interrupted_baseline_without_reflashing(tmp_path):
     events, waits, builds = _run_five_point_live_chain(tmp_path, "baseline")
     assert [event["coord"] for event in events if event["kind"] == "show"] == list(FIVE_POINT_ANCHORS)
-    baseline = [event for event in events if event["kind"] == "capture"
-                and not event["stability"] and event["status"]["phase"] == "building_baseline"]
+    baseline = [
+        event
+        for event in events
+        if event["kind"] == "capture" and not event["stability"] and event["status"]["phase"] == "building_baseline"
+    ]
     assert len(baseline) == 11  # two accepted, one interruption, then a new complete set
     assert [event["label"] for event in baseline] == ["board", "board", "hand"] + ["board"] * 8
     assert all(event["settle_ms"] == 100.0 for event in baseline)
     assert [id(frame) for frame in builds[0]] == [id(event["frame"]) for event in baseline[3:]]
     assert waits[-1][0:4] == ("building_baseline", 5, False, 4 + waits[-1][4].required_frames)
-    assert all(len(event["status"]["detected_anchors"]) == 5
-               for event in events if event.get("label") == "hand")
+    assert all(len(event["status"]["detected_anchors"]) == 5 for event in events if event.get("label") == "hand")
 
 
 def test_live_baseline_rejects_stably_moved_board_after_five_anchors(tmp_path):
@@ -791,17 +835,16 @@ def test_moved_baseline_invalidates_prior_ready_lock_before_resuming_worker(tmp_
     assert resumed[0]["worker_geometry"] is None
 
 
-
 def test_live_five_point_batch_confirms_all_anchors_after_a_clean_post_clear_frame(tmp_path):
     events, _waits, _builds = _run_five_point_live_chain(tmp_path, "batch_stable")
     shows = [event for event in events if event["kind"] == "show"]
     assert [event["active"] for event in shows] == [FIVE_POINT_ANCHORS]
     show = events.index(shows[0])
-    captures = events[show + 1:show + 6]
+    captures = events[show + 1 : show + 6]
     assert all(event["kind"] == "capture" and not event["stability"] for event in captures)
     assert all(event["status"]["detected_anchors"] == [] for event in captures)
     first_anchor = next(i for i, event in enumerate(events) if event["kind"] == "anchor")
-    assert [event["kind"] for event in events[show + 6:first_anchor]] == ["clear", "capture"]
+    assert [event["kind"] for event in events[show + 6 : first_anchor]] == ["clear", "capture"]
 
 
 def test_live_five_point_batch_obstruction_recovers_with_fresh_serial_points(tmp_path, monkeypatch):
@@ -818,9 +861,10 @@ def test_live_five_point_batch_obstruction_recovers_with_fresh_serial_points(tmp
     events, waits, _builds = _run_five_point_live_chain(tmp_path, "batch_hand")
     show_indices = [index for index, event in enumerate(events) if event["kind"] == "show"]
     assert [events[index]["active"] for index in show_indices] == [
-        FIVE_POINT_ANCHORS, *((coord,) for coord in FIVE_POINT_ANCHORS),
+        FIVE_POINT_ANCHORS,
+        *((coord,) for coord in FIVE_POINT_ANCHORS),
     ]
-    recovery = events[show_indices[0]:show_indices[1]]
+    recovery = events[show_indices[0] : show_indices[1]]
     first_hand = next(index for index, event in enumerate(recovery) if event.get("label") == "hand")
     assert recovery[first_hand + 1]["kind"] == "clear"
     assert recovery[first_hand + 1]["status"]["pause_reason"] == "board_motion"
@@ -858,7 +902,9 @@ def test_live_calibration_reuses_stability_between_all_five_points_and_baseline(
                 calibrator.anchor_observer(index, index, (100.0 + index, 100.0), "green")
 
     service = GeometryCalibrationService(
-        led=FakeLed(), capture=capture, save_path=tmp_path / "geometry.npz",
+        led=FakeLed(),
+        capture=capture,
+        save_path=tmp_path / "geometry.npz",
         calibrator_factory=lambda **kwargs: _LiveCallbackCalibrator(exercise=exercise, **kwargs),
     )
     capture.status = service.status
@@ -869,8 +915,12 @@ def test_live_calibration_reuses_stability_between_all_five_points_and_baseline(
         assert len(capture.samples) - sum(count for count, _ in checkpoints) == 10
         assert [count for count, _ in checkpoints] == [1] * 6
         assert [status["phase"] for _, status in checkpoints] == [
-            "flashing_corners", "flashing_corners", "flashing_corners", "flashing_corners",
-            "verifying", "building_baseline",
+            "flashing_corners",
+            "flashing_corners",
+            "flashing_corners",
+            "flashing_corners",
+            "verifying",
+            "building_baseline",
         ]
         assert [status["progress"]["current"] for _, status in checkpoints] == list(range(6))
         assert [len(status["detected_anchors"]) for _, status in checkpoints] == list(range(6))
@@ -886,7 +936,9 @@ def test_live_calibration_reuses_stability_between_all_five_points_and_baseline(
 def test_stability_release_checks_motion_in_the_first_capture_frame(tmp_path):
     board = cv2.imread(str(Path(__file__).parent / "data" / "rk3562_empty_board_20261013.jpg"))
     service = GeometryCalibrationService(
-        led=FakeLed(), capture=_LogicalBoardCapture(board), save_path=tmp_path / "geometry.npz",
+        led=FakeLed(),
+        capture=_LogicalBoardCapture(board),
+        save_path=tmp_path / "geometry.npz",
     )
     gate = CalibrationStabilityGate()
     try:
@@ -920,7 +972,9 @@ def test_capture_guard_accepts_shadow_round_trip_without_repriming(tmp_path):
         resumed_counts.append(len(capture.samples) - previous)
 
     service = GeometryCalibrationService(
-        led=FakeLed(), capture=capture, save_path=tmp_path / "geometry.npz",
+        led=FakeLed(),
+        capture=capture,
+        save_path=tmp_path / "geometry.npz",
         calibrator_factory=lambda **kwargs: _LiveCallbackCalibrator(exercise=exercise, **kwargs),
     )
     capture.status = service.status
@@ -959,7 +1013,9 @@ def test_stability_rejects_missing_or_cached_frames(tmp_path, invalid):
             return frame, seq, ts
 
     service = GeometryCalibrationService(
-        led=FakeLed(), capture=InvalidCapture(board), save_path=tmp_path / "geometry.npz",
+        led=FakeLed(),
+        capture=InvalidCapture(board),
+        save_path=tmp_path / "geometry.npz",
     )
     try:
         with pytest.raises(RuntimeError, match="no_frames"):
@@ -1045,7 +1101,9 @@ def test_lighting_recheck_missing_frame_fails_without_reporting_underexposure(tm
 
     service.capture.grab_fresh = missing
     try:
-        with pytest.raises(CalibrationCancelled if cancelled else RuntimeError, match=None if cancelled else "no_frames"):
+        with pytest.raises(
+            CalibrationCancelled if cancelled else RuntimeError, match=None if cancelled else "no_frames"
+        ):
             service._wait_lighting("frame_overexposed", CalibrationStabilityGate())
         assert service.status()["pause_reason"] != "frame_underexposed"
     finally:
@@ -1064,7 +1122,9 @@ def test_static_missing_grid_attempts_led_and_fails_when_no_signal_exists(tmp_pa
             return {"ok": True, "shown_at": time.monotonic(), "errors": []}
 
     led = UnseenLed()
-    service = GeometryCalibrationService(led=led, capture=_LogicalBoardCapture(board), save_path=tmp_path / "geometry.npz")
+    service = GeometryCalibrationService(
+        led=led, capture=_LogicalBoardCapture(board), save_path=tmp_path / "geometry.npz"
+    )
     service.start(trigger="manual", empty_confirmed=True)
     deadline = time.monotonic() + 2
     while service.status()["phase"] != "failed" and time.monotonic() < deadline:
@@ -1085,7 +1145,8 @@ def test_bright_frame_pauses_without_flash_and_requires_recheck(tmp_path):
 
     led = NoFlashLed()
     service = GeometryCalibrationService(
-        led=led, capture=_LogicalBoardCapture(np.full((360, 640, 3), 255, np.uint8)),
+        led=led,
+        capture=_LogicalBoardCapture(np.full((360, 640, 3), 255, np.uint8)),
         save_path=tmp_path / "geometry.npz",
     )
     service.start(trigger="manual", empty_confirmed=True)
@@ -3608,4 +3669,27 @@ def test_confirm_existing_refuses_a_moved_lock_after_recalibration_is_cancelled(
     with pytest.raises(ValueError, match="no longer matches the moved board"):
         service.confirm_existing()
     assert promoted == []
+    service.stop()
+
+
+def test_calibration_seeds_guidance_score_ignoring_failed_batch_entries(tmp_path):
+    seeded = []
+    attempts = (
+        {"row": 3, "col": 3, "ok": False, "score": 0.0, "batch": True},
+        {"row": 3, "col": 15, "ok": True, "score": 18000.0},
+        {"row": 15, "col": 3, "ok": True, "score": 22000.0},
+        {"row": 15, "col": 15, "ok": True, "score": 20000.0},
+    )
+    service = GeometryCalibrationService(
+        led=FakeLed(),
+        capture=FreshFakeCapture(),
+        save_path=tmp_path / "geometry.npz",
+        calibrator_factory=lambda **kwargs: ResultCalibrator(
+            CalibrationResult(ok=True, lock=_synth(), attempts=attempts), **kwargs
+        ),
+        on_guidance_seeded=lambda score, scale: seeded.append((score, scale)),
+    )
+    service.start(trigger="manual", empty_confirmed=True)
+    assert service.wait(timeout=2) is True
+    assert seeded and seeded[0][0] == pytest.approx(20000.0)
     service.stop()

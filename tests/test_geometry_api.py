@@ -182,7 +182,7 @@ class TestGeometryEndpoint:
         assert camera.open_calls == 0
         assert snapshot_clock.sleeps == []
 
-    def test_snapshot_retries_real_hub_while_fresh_capture_is_busy(self, snapshot_clock):
+    def test_snapshot_succeeds_while_hub_grab_fresh_is_busy(self, snapshot_clock):
         from katrain.web.core.camera_hub import CameraHub, CameraHubConfig
 
         entered, release = threading.Event(), threading.Event()
@@ -198,13 +198,6 @@ class TestGeometryEndpoint:
         hub.start()
         results = []
         fresh = threading.Thread(target=lambda: results.append(hub.grab_fresh()))
-
-        def finish_fresh_capture():
-            release.set()
-            fresh.join(1)
-            assert not fresh.is_alive()
-
-        snapshot_clock.on_sleep = finish_fresh_capture
         try:
             fresh.start()
             assert entered.wait(1)
@@ -216,12 +209,51 @@ class TestGeometryEndpoint:
             image = cv2.imdecode(np.frombuffer(response.content, np.uint8), cv2.IMREAD_COLOR)
             assert image.shape[:2] == (20, 30)
             assert abs(float(np.median(image)) - 175) < 3
-            assert snapshot_clock.sleeps == pytest.approx([0.025])
-            assert results[0][1:] == (7, 123.0)
+            assert snapshot_clock.sleeps == []
             assert camera.open_calls == 1
         finally:
             release.set()
             fresh.join(2)
+            assert results[0][1:] == (7, 123.0)
+            hub.stop()
+
+    def test_snapshot_retries_real_hub_while_lifecycle_lock_is_busy(self, snapshot_clock):
+        from katrain.web.core.camera_hub import CameraHub, CameraHubConfig
+
+        entered, release = threading.Event(), threading.Event()
+        camera = SnapshotCamera()
+        hub = CameraHub(CameraHubConfig(device_id=uuid.uuid4().hex), camera=camera)
+        hub.start()
+
+        def hold_lifecycle():
+            with hub._lifecycle_lock:
+                entered.set()
+                assert release.wait(2)
+
+        holder = threading.Thread(target=hold_lifecycle)
+
+        def release_lifecycle():
+            release.set()
+            holder.join(1)
+            assert not holder.is_alive()
+
+        snapshot_clock.on_sleep = release_lifecycle
+        try:
+            holder.start()
+            assert entered.wait(1)
+            _, c = _client(capture=hub)
+
+            response = c.get("/geometry/snapshot?scale=3")
+
+            assert response.status_code == 200
+            image = cv2.imdecode(np.frombuffer(response.content, np.uint8), cv2.IMREAD_COLOR)
+            assert image.shape[:2] == (20, 30)
+            assert abs(float(np.median(image)) - 175) < 3
+            assert snapshot_clock.sleeps == pytest.approx([0.025])
+            assert camera.open_calls == 1
+        finally:
+            release.set()
+            holder.join(2)
             hub.stop()
 
     def test_snapshot_usb_paused_hub_is_not_read_or_reopened(self, monkeypatch, snapshot_clock):

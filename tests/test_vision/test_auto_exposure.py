@@ -313,9 +313,7 @@ class TestCameraRuntimeControls:
         assert cam._desired_exposure is None
         cam.close()
 
-    def test_lock_without_fixed_exposure_falls_back_to_hardware_auto_when_locked_frames_are_dark(
-        self, monkeypatch
-    ):
+    def test_lock_without_fixed_exposure_falls_back_to_hardware_auto_when_locked_frames_are_dark(self, monkeypatch):
         import cv2
 
         from katrain.vision.camera import CAMERA_AUTO_EXPOSURE_MANUAL, CAMERA_AUTO_EXPOSURE_ON, CameraManager
@@ -725,3 +723,83 @@ class TestConfigPlumbing:
         assert wc["auto_exposure"] == "off"
         assert wc["ae_target_lo"] == 100.0
         assert wc["ae_target_hi"] == 140.0
+
+
+def test_meter_brightness_cell_glare_across_non_divisible_and_tiny_resolutions():
+    for h, w in [(200, 200), (1920, 1080), (80, 120), (40, 40)]:
+        img = np.full((h, w, 3), 130, dtype=np.uint8)
+        pad_y, pad_x = int(round(h * 1.0 / 20)), int(round(w * 1.0 / 20))
+        img[pad_y : pad_y + max(8, (h - 2 * pad_y) // 19), pad_x : pad_x + max(8, (w - 2 * pad_x) // 19)] = 252
+        s = meter_brightness(img, margin_cells=1.0)
+        assert np.isfinite(s.median)
+        assert s.max_cell_clip_frac >= s.clip_frac
+
+    # Single-cell glare on a dark board must not trigger on off-board margin ring
+    ring = np.full((200, 200, 3), 250, dtype=np.uint8)
+    pad = int(round(200 * 1.0 / 20))
+    ring[pad : 200 - pad, pad : 200 - pad] = 60
+    ring_stats = meter_brightness(ring, margin_cells=1.0)
+    assert ring_stats.median == pytest.approx(60, abs=2)
+    assert ring_stats.max_cell_clip_frac == 0.0
+
+
+def test_exposure_controller_glare_hysteresis_and_post_quantize_clamp_1250():
+    c = ExposureController(
+        target_lo=120.0,
+        target_hi=170.0,
+        min_exposure=2.0,
+        max_exposure=1250.0,
+        flicker_step=100.0,
+        confirm_evals=2,
+        eval_interval=1.0,
+        holdoff=1.0,
+        max_cell_clip_frac=0.25,
+        glare_hold_evals=4,
+    )
+    c.seed(1100.0)
+    assert c.update(BrightnessStats(median=30.0, clip_frac=0.0, shadow_frac=0.0, max_cell_clip_frac=0.0), 0.0) is None
+    capped = c.update(BrightnessStats(median=30.0, clip_frac=0.0, shadow_frac=0.0, max_cell_clip_frac=0.0), 2.0)
+    assert capped == 1250.0  # non-multiple of flicker_step still strictly clamped inside [2, 1250]
+
+    # Localized per-cell glare with normal median steps exposure DOWN and suppresses immediate step-ups
+    assert (
+        c.update(BrightnessStats(median=145.0, clip_frac=0.01, shadow_frac=0.0, max_cell_clip_frac=0.50), 5.0) is None
+    )
+    stepped = c.update(BrightnessStats(median=145.0, clip_frac=0.01, shadow_frac=0.0, max_cell_clip_frac=0.50), 7.0)
+    assert stepped is not None and stepped < 1250.0
+    # Even if board appears dim right after glare step-down, glare hold suppresses immediate step-up
+    for t in (10.0, 12.0, 14.0):
+        assert c.update(BrightnessStats(median=60.0, clip_frac=0.0, shadow_frac=0.0, max_cell_clip_frac=0.0), t) is None
+
+
+def test_compute_ambient_proxy_rejects_stale_shadow_exposure_until_explicit_write():
+    from katrain.vision.auto_exposure import compute_ambient_proxy
+    from katrain.vision.camera import CAMERA_AUTO_EXPOSURE_MANUAL, CAMERA_AUTO_EXPOSURE_ON
+
+    assert compute_ambient_proxy(145.0, None, CAMERA_AUTO_EXPOSURE_MANUAL, 64.0) is None
+    assert compute_ambient_proxy(145.0, 166.0, CAMERA_AUTO_EXPOSURE_ON, 64.0) is None
+    assert compute_ambient_proxy(145.0, 0.0, CAMERA_AUTO_EXPOSURE_MANUAL, 64.0) is None
+    bright = compute_ambient_proxy(145.0, 25.0, CAMERA_AUTO_EXPOSURE_MANUAL, 64.0)
+    assert bright == pytest.approx(145.0 * (166.0 / 25.0), rel=1e-4)
+
+
+def test_frame_metadata_8_positional_args_backward_compatible_and_carries_explicit_exposure(monkeypatch):
+    from katrain.vision.camera import CAMERA_AUTO_EXPOSURE_MANUAL, CameraManager, FrameMetadata
+
+    legacy = FrameMetadata(1, 2, 3.0, 4, 4, True, 2.5, False)
+    assert (legacy.exposure, legacy.auto_exposure, legacy.gain) == (None, None, None)
+
+    cam = CameraManager(device_id=0, warmup_seconds=0, lock_exposure=True, exposure=None)
+    cap = TestCameraRuntimeControls.FakeCapture(auto_exposure=3.0, exposure=166.0)
+    TestCameraRuntimeControls.open_with_captures(monkeypatch, cam, [cap])
+    assert cam.open() is True
+    assert cam.current_auto_exposure == CAMERA_AUTO_EXPOSURE_MANUAL
+    assert cam.current_exposure == 166.0  # stale shadow readback
+    assert cam.explicit_exposure is None  # never promoted as explicit exposure
+
+    cam.request_controls(exposure=120.0, auto_exposure=CAMERA_AUTO_EXPOSURE_MANUAL)
+    cam._apply_pending_controls()
+    assert cam.explicit_exposure == 120.0
+    assert cam._explicit_auto_exposure == CAMERA_AUTO_EXPOSURE_MANUAL
+    assert cam._explicit_gain is None
+    cam.close()

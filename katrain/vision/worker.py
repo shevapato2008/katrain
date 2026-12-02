@@ -17,6 +17,7 @@ import copy
 import logging
 import multiprocessing as mp
 import queue
+import sys
 import threading
 import time
 import uuid
@@ -148,8 +149,13 @@ class _VisionWorkerLoop:
         # Advisory-only where camera controls are inert (macOS).
         self._ae: ExposureController | None = None
         if config.get("auto_exposure", "software") == "software":
+            ae_kwargs = (
+                {"min_exposure": 2.0, "max_exposure": 1250.0, "seed_exposure": 166.0} if sys.platform == "linux" else {}
+            )
             self._ae = ExposureController(
-                target_lo=config.get("ae_target_lo", 120.0), target_hi=config.get("ae_target_hi", 170.0)
+                target_lo=config.get("ae_target_lo", 120.0),
+                target_hi=config.get("ae_target_hi", 170.0),
+                **ae_kwargs,
             )
         self._ae_advisory = False
         self._last_bstats = None

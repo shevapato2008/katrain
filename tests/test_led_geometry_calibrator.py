@@ -24,8 +24,13 @@ from katrain.vision.led_geometry_calibrator import (
 
 
 def test_five_point_fit_checks_center_and_rejects_clumped_corners():
-    good = [((0, 0), (505, 977)), ((0, 18), (258, 100)),
-            ((18, 18), (1647, 101)), ((18, 0), (1395, 993)), ((9, 9), (951, 600))]
+    good = [
+        ((0, 0), (505, 977)),
+        ((0, 18), (258, 100)),
+        ((18, 18), (1647, 101)),
+        ((18, 0), (1395, 993)),
+        ((9, 9), (951, 600)),
+    ]
     # Exact perspective center, rather than the arithmetic mean of corners.
     corners = np.asarray([point for _coord, point in good[:4]], np.float32)
     H = cv2.getPerspectiveTransform(np.array([[0, 0], [949, 0], [949, 949], [0, 949]], np.float32), corners)
@@ -36,8 +41,7 @@ def test_five_point_fit_checks_center_and_rejects_clumped_corners():
     shifted[4] = ((9, 9), center + (45, 0))
     assert fit_five_point_geometry(shifted, frame_shape=(1080, 1920)).reason == "center_mismatch"
     bad = good.copy()
-    bad[:4] = [((0, 0), (361, 881)), ((0, 18), (163, 1024)),
-               ((18, 18), (179, 947)), ((18, 0), (1394, 992))]
+    bad[:4] = [((0, 0), (361, 881)), ((0, 18), (163, 1024)), ((18, 18), (179, 947)), ((18, 0), (1394, 992))]
     assert fit_five_point_geometry(bad, frame_shape=(1080, 1920)).reason == "corner_geometry_invalid"
 
 
@@ -95,7 +99,9 @@ def test_five_point_batch_discards_all_provisional_points_on_quality_failure(qua
 
     capture = UncertainBatchCapture(led, _synthetic_camera_points())
     calibrator = _batch_calibrator(
-        led, capture, anchor_observer=lambda row, col, *_args: observed.append(((row, col), len(led.shows))),
+        led,
+        capture,
+        anchor_observer=lambda row, col, *_args: observed.append(((row, col), len(led.shows))),
     )
     result = calibrator.calibrate()
 
@@ -154,7 +160,9 @@ def test_five_point_batch_does_not_publish_untrusted_samples(fault):
 def test_five_point_without_grid_roi_uses_led_measurements_and_bounded_retries(missing_led):
     led = FakeLed()
     capture = FakeCapture(
-        led, _synthetic_camera_points(), green_missing_for=FIVE_POINT_ANCHORS[0] if missing_led else None,
+        led,
+        _synthetic_camera_points(),
+        green_missing_for=FIVE_POINT_ANCHORS[0] if missing_led else None,
     )
     calibrator = FivePointLedGeometryCalibrator(led=led, capture=capture)
     calls = []
@@ -327,7 +335,8 @@ def test_five_point_rejects_untrusted_capture_frames(fault, stage):
 
     capture = UntrustedCapture(led, _synthetic_camera_points())
     calibrator = FivePointLedGeometryCalibrator(
-        led=led, capture=capture,
+        led=led,
+        capture=capture,
         anchor_observer=lambda row, col, _point, _color: seen.append((row, col)),
     )
 
@@ -341,7 +350,7 @@ def test_five_point_rejects_untrusted_capture_frames(fault, stage):
     assert not result.ok and result.lock is None
     assert result.reason == ("baseline_frames_missing" if stage == "baseline" else "no_frames")
     assert seen == list(FIVE_POINT_ANCHORS if stage == "baseline" else FIVE_POINT_ANCHORS[:2])
-    shown = FIVE_POINT_ANCHORS if stage == "baseline" else FIVE_POINT_ANCHORS[:2 if stage == "dark" else 3]
+    shown = FIVE_POINT_ANCHORS if stage == "baseline" else FIVE_POINT_ANCHORS[: 2 if stage == "dark" else 3]
     assert [coord for coord, _rgb in led.attempts] == list(shown)
     assert capture.seq == capture.fault_calls[-1]
     assert len(capture.fault_calls) == (3 if stage == "baseline" else 1)
@@ -404,7 +413,9 @@ def test_five_point_cancel_from_dark_guard_does_not_light():
     cancelled_at = []
     capture = FakeCapture(led, _synthetic_camera_points())
     calibrator = FivePointLedGeometryCalibrator(
-        led=led, capture=capture, cancel_event=cancel,
+        led=led,
+        capture=capture,
+        cancel_event=cancel,
         anchor_observer=lambda row, col, _point, _color: seen.append((row, col)),
     )
 
@@ -432,7 +443,9 @@ def test_five_point_cancel_before_anchor_confirmation(cancel_at, monkeypatch):
     cancelled_at = []
     capture = FakeCapture(led, _synthetic_camera_points())
     calibrator = FivePointLedGeometryCalibrator(
-        led=led, capture=capture, cancel_event=cancel,
+        led=led,
+        capture=capture,
+        cancel_event=cancel,
         anchor_observer=lambda row, col, _point, _color: seen.append((row, col)),
     )
 
@@ -471,7 +484,9 @@ def test_five_point_cancel_during_lock_build_does_not_succeed():
     seen = []
     cancelled_at = []
     calibrator = FivePointLedGeometryCalibrator(
-        led=led, capture=capture, cancel_event=cancel,
+        led=led,
+        capture=capture,
+        cancel_event=cancel,
         anchor_observer=lambda row, col, _point, _color: seen.append((row, col)),
     )
     build_lock = calibrator._build_lock
@@ -518,8 +533,9 @@ def test_five_point_interruption_retries_only_unconfirmed_position():
     led = FakeLed()
     capture = FakeCapture(led, _synthetic_camera_points())
     seen = []
-    calibrator = FivePointLedGeometryCalibrator(led=led, capture=capture,
-        anchor_observer=lambda row, col, _point, _color: seen.append((row, col)))
+    calibrator = FivePointLedGeometryCalibrator(
+        led=led, capture=capture, anchor_observer=lambda row, col, _point, _color: seen.append((row, col))
+    )
     interrupted = False
 
     def guard(_frame, dark):
@@ -540,7 +556,8 @@ def test_five_point_retries_one_ambiguous_flash_without_discarding_confirmed_poi
     capture = FakeCapture(led, _synthetic_camera_points())
     seen = []
     calibrator = FivePointLedGeometryCalibrator(
-        led=led, capture=capture,
+        led=led,
+        capture=capture,
         anchor_observer=lambda row, col, _point, _color: seen.append((row, col)),
     )
     locate = calibrator._locate_anchor
@@ -689,7 +706,9 @@ class FakeCapture:
 
     def grab_fresh(self, after_ts=None, settle_ms=150.0):
         self.seq += 1
-        self.last_ts = max(self.last_ts, time.monotonic() if after_ts is None else after_ts) + settle_ms / 1000.0 + 0.001
+        self.last_ts = (
+            max(self.last_ts, time.monotonic() if after_ts is None else after_ts) + settle_ms / 1000.0 + 0.001
+        )
         return self._frame(), self.seq, self.last_ts
 
     def grab_burst(self, n=8, interval=0.1):
@@ -884,13 +903,13 @@ def test_calibrate_fails_fast_on_overexposed_frame_without_flashing_any_led():
 def test_check_frame_exposure_pins_clip_frac_alone():
     """median 远低于 245,只有 clip_frac 越线 —— 单独钉住 EXPOSURE_CLIP_FRAC_MAX。"""
     frame = np.full((480, 640, 3), 100, np.uint8)
-    frame[:192] = 255                      # 192/480 = 40% 的行削顶
+    frame[:192] = 255  # 192/480 = 40% 的行削顶
 
     ok, reason, stats = check_frame_exposure(frame)
 
     assert ok is False
     assert reason == "frame_overexposed"
-    assert stats["median"] == pytest.approx(100, abs=1)      # 远在 245 之下
+    assert stats["median"] == pytest.approx(100, abs=1)  # 远在 245 之下
     assert stats["clip_frac"] == pytest.approx(0.40, abs=0.02)
 
 
@@ -899,13 +918,13 @@ def test_detect_led_centroid_ignores_a_brighter_blob_outside_the_roi():
     ROI 内没有更亮的东西时,ROI 外再亮也不许赢。"""
     dark = np.full((900, 1000, 3), 120, np.uint8)
     lit = dark.copy()
-    cv2.circle(lit, (300, 400), 8, (120, 170, 120), -1)   # 真 LED:抬 50
-    cv2.circle(lit, (900, 80), 20, (120, 240, 120), -1)   # 眩光:抬 120,更亮更大
+    cv2.circle(lit, (300, 400), 8, (120, 170, 120), -1)  # 真 LED:抬 50
+    cv2.circle(lit, (900, 80), 20, (120, 240, 120), -1)  # 眩光:抬 120,更亮更大
 
     without_roi = detect_led_centroid(dark, lit, channel=1)
     with_roi = detect_led_centroid(dark, lit, channel=1, roi=(300.0, 400.0, 60.0))
 
-    assert without_roi.centroid == pytest.approx((900, 80), abs=3.0)   # 现状:被抢走
+    assert without_roi.centroid == pytest.approx((900, 80), abs=3.0)  # 现状:被抢走
     assert with_roi.ok is True
     assert with_roi.centroid == pytest.approx((300, 400), abs=2.0)
 
@@ -922,7 +941,7 @@ def test_calibrate_uses_corner_homography_to_roi_the_star_points():
         def _frame(self):
             frame = super()._frame()
             if self.led.current is not None and self.led.current not in corners:
-                cv2.circle(frame, (970, 20), 18, (255, 255, 255), -1)   # 只在九星阶段出现
+                cv2.circle(frame, (970, 20), 18, (255, 255, 255), -1)  # 只在九星阶段出现
             return frame
 
     capture = GlareCapture(led, points)
@@ -1123,7 +1142,10 @@ def test_cancel_on_last_anchor_stops_before_baseline_capture():
             cancel_event.set()
 
     result = LedGeometryCalibrator(
-        led=led, capture=capture, cancel_event=cancel_event, progress=progress,
+        led=led,
+        capture=capture,
+        cancel_event=cancel_event,
+        progress=progress,
     ).calibrate()
 
     assert result.ok is False
@@ -1133,7 +1155,7 @@ def test_cancel_on_last_anchor_stops_before_baseline_capture():
 
 def test_check_frame_exposure_pins_median_alone():
     """clip_frac 为 0,只有 median 越线 —— 单独钉住 EXPOSURE_MEDIAN_MAX。"""
-    frame = np.full((480, 640, 3), 246, np.uint8)            # 246 < 250 ⇒ 不算削顶
+    frame = np.full((480, 640, 3), 246, np.uint8)  # 246 < 250 ⇒ 不算削顶
 
     ok, reason, stats = check_frame_exposure(frame)
 
@@ -1149,7 +1171,7 @@ def test_peak_floor_is_per_search_domain():
     同一对帧、同一个真实 peak,两个域必须给出相反的判决。"""
     dark = np.full((900, 1000, 3), 90, np.uint8)
     lit = dark.copy()
-    cv2.circle(lit, (300, 400), 8, (90, 108, 90), -1)   # 抬 18 个灰阶:落在 15 与 20 之间
+    cv2.circle(lit, (300, 400), 8, (90, 108, 90), -1)  # 抬 18 个灰阶:落在 15 与 20 之间
 
     with_roi = detect_led_centroid(dark, lit, channel=1, roi=(300.0, 400.0, 60.0))
     full_frame = detect_led_centroid(dark, lit, channel=1, roi=None)
@@ -1200,7 +1222,7 @@ def test_warns_when_the_whole_roi_prefilter_round_evaporated(monkeypatch, caplog
 
     def poisoned_predict(homography, row, col):
         cx, cy, radius = real_predict(homography, row, col)
-        return cx + 120.0, cy, radius   # 复现「四角先验被投毒」:ROI 里找不到真 LED
+        return cx + 120.0, cy, radius  # 复现「四角先验被投毒」:ROI 里找不到真 LED
 
     # --- 方向一:先验不可信,九星整批退回全画幅 ---
     led = FakeLed()
@@ -1359,3 +1381,20 @@ def test_a_one_frame_transient_off_board_does_not_become_the_corner():
     seen = {(a["row"], a["col"]): a["camera"] for a in result.lock.diag["anchors"]}
     true_x, true_y = points[(18, 0)]
     assert abs(seen[(18, 0)][0] - true_x) < 2 and abs(seen[(18, 0)][1] - true_y) < 2
+
+
+def test_five_point_calibrator_probes_exposure_and_records_batch_scores():
+    class SaturatedCapture(FakeCapture):
+        def _frame(self):
+            return np.full((900, 1000, 3), 255, np.uint8)
+
+    led_sat = FakeLed()
+    sat_result = _batch_calibrator(led_sat, SaturatedCapture(led_sat, _synthetic_camera_points())).calibrate()
+    assert sat_result.ok is False
+    assert sat_result.reason == "frame_overexposed"
+    assert led_sat.shows == []
+
+    led_ok = FakeLed()
+    ok_result = _batch_calibrator(led_ok, FakeCapture(led_ok, _synthetic_camera_points())).calibrate()
+    assert ok_result.ok is True
+    assert all("score" in attempt and attempt["score"] > 0 for attempt in ok_result.attempts)

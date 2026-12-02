@@ -29,6 +29,26 @@ class BrightnessStats:
     median: float  # median gray level of the board region (0-255)
     clip_frac: float  # fraction of pixels >= 250 (blown highlights / glare)
     shadow_frac: float  # fraction of pixels <= 10 (crushed shadows)
+    max_cell_clip_frac: float = 0.0  # worst-case grid cell fraction >= 250
+
+
+def compute_ambient_proxy(
+    median: float,
+    exposure: float | None,
+    auto_exposure: float | None,
+    gain: float | None = None,
+    ref_exposure: float = 166.0,
+    ref_gain: float = 64.0,
+) -> float | None:
+    """Normalize board-median ADU by explicitly written manual exposure & gain.
+
+    Returns None whenever exposure controls are automatic, uncalibrated, or
+    carrying a stale pre-actuation shadow readback.
+    """
+    if exposure is None or exposure <= 0 or auto_exposure is None or abs(float(auto_exposure) - 1.0) > 0.01:
+        return None
+    eff_gain = float(gain) if gain is not None and gain > 0 else float(ref_gain)
+    return float(median) * (float(ref_exposure) / float(exposure)) * (float(ref_gain) / max(eff_gain, 1.0))
 
 
 def meter_brightness(warped: np.ndarray, margin_cells: float = 1.0, grid_size: int = 19) -> BrightnessStats:
@@ -45,10 +65,21 @@ def meter_brightness(warped: np.ndarray, margin_cells: float = 1.0, grid_size: i
     inner = warped[py : h - py, px : w - px] if py or px else warped
     small = inner[::4, ::4]
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) if small.ndim == 3 else small
+    clipped = gray >= 250
+    clip_frac = float(clipped.mean())
+    gh, gw = clipped.shape[:2]
+    if gh >= grid_size and gw >= grid_size:
+        bh = gh // grid_size
+        bw = gw // grid_size
+        cells_grid = clipped[: bh * grid_size, : bw * grid_size].reshape(grid_size, bh, grid_size, bw)
+        max_cell_clip_frac = float(cells_grid.mean(axis=(1, 3)).max())
+    else:
+        max_cell_clip_frac = clip_frac
     return BrightnessStats(
         median=float(np.median(gray)),
-        clip_frac=float((gray >= 250).mean()),
+        clip_frac=clip_frac,
         shadow_frac=float((gray <= 10).mean()),
+        max_cell_clip_frac=max_cell_clip_frac,
     )
 
 
@@ -87,6 +118,8 @@ class ExposureController:
         flicker_step: float = 100.0,
         max_clip_frac: float = 0.02,
         seed_exposure: float = 300.0,
+        max_cell_clip_frac: float = 0.25,
+        glare_hold_evals: int = 4,
     ):
         self.target_lo = target_lo
         self.target_hi = target_hi
@@ -99,12 +132,21 @@ class ExposureController:
         self.flicker_step = flicker_step
         self.max_clip_frac = max_clip_frac
         self.seed_exposure = seed_exposure
+        self.max_cell_clip_frac = max_cell_clip_frac
+        self.glare_hold_evals = glare_hold_evals
 
         self._exposure: float | None = None  # current actuated value (None until seeded)
         self._last_eval: float | None = None
         self._last_action: float | None = None
         self._streak = 0
         self._streak_dir = 0
+        self._glare_hold = 0
+
+    def reset_transient(self) -> None:
+        """Reset transient streak/glare hold when resuming from idle."""
+        self._streak = 0
+        self._streak_dir = 0
+        self._glare_hold = 0
 
     @property
     def current_exposure(self) -> float | None:
@@ -117,7 +159,11 @@ class ExposureController:
 
     def band_position(self, stats: BrightnessStats) -> str:
         """'low' / 'high' / 'ok' — advisory-mode direction hint."""
-        if stats.clip_frac > self.max_clip_frac or stats.median > self.target_hi:
+        if (
+            stats.clip_frac > self.max_clip_frac
+            or stats.max_cell_clip_frac > self.max_cell_clip_frac
+            or stats.median > self.target_hi
+        ):
             return "high"
         if stats.median < self.target_lo:
             return "low"
@@ -133,7 +179,14 @@ class ExposureController:
 
         position = self.band_position(stats)
         direction = {"low": 1, "high": -1, "ok": 0}[position]
+        if direction == 1 and self._glare_hold > 0:
+            self._glare_hold -= 1
+            self._streak = 0
+            self._streak_dir = 0
+            return None
         if direction == 0:
+            if self._glare_hold > 0:
+                self._glare_hold -= 1
             self._streak = 0
             self._streak_dir = 0
             return None
@@ -147,13 +200,19 @@ class ExposureController:
 
         target_mid = (self.target_lo + self.target_hi) / 2.0
         factor = (target_mid / max(stats.median, 1.0)) ** self.damping
+        glare_triggered = direction < 0 and (
+            stats.clip_frac > self.max_clip_frac or stats.max_cell_clip_frac > self.max_cell_clip_frac
+        )
         if direction < 0 and factor >= 1.0:
             factor = 0.7  # highlight guard fired with an in-band median: fixed step down
         factor = min(2.0, max(0.5, factor))
 
         cur = self._exposure if self._exposure is not None else self.seed_exposure
-        new = min(self.max_exposure, max(self.min_exposure, cur * factor))
-        new = self._quantize(new)
+        raw_new = cur * factor
+        if raw_new >= self.max_exposure:
+            new = float(self.max_exposure)
+        else:
+            new = self._quantize(max(self.min_exposure, raw_new))
         if abs(new - cur) < 1e-6:
             self._streak = 0  # clamped/quantized into place — nothing further to do
             return None
@@ -162,9 +221,13 @@ class ExposureController:
         self._last_action = now
         self._streak = 0
         self._streak_dir = 0
+        if glare_triggered:
+            self._glare_hold = self.glare_hold_evals
         return new
 
     def _quantize(self, exposure: float) -> float:
         if exposure >= self.flicker_step:
-            return max(self.flicker_step, round(exposure / self.flicker_step) * self.flicker_step)
-        return max(self.min_exposure, round(exposure))
+            quantized = max(self.flicker_step, round(exposure / self.flicker_step) * self.flicker_step)
+        else:
+            quantized = float(round(exposure))
+        return float(min(self.max_exposure, max(self.min_exposure, quantized)))

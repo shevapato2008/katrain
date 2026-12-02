@@ -21,8 +21,8 @@ logger = logging.getLogger(__name__)
 #   01:32 暗处成功那次盘面中位 ≈150、逐锚点 peak 94-198;
 #   白天 bright=254(60% 像素 ≥250)时 13 颗里 12 颗定位到噪声。
 # 这两个数不是审美偏好,是「亮减暗差分还剩不剩信号」的边界。
-EXPOSURE_MEDIAN_MAX = 245.0   # 高于此:盘面接近削顶,lit-dark 差分趋近 0
-EXPOSURE_MEDIAN_MIN = 35.0    # RK3562 2026-10-13 median=23 时网格不可见，不能误报遮挡
+EXPOSURE_MEDIAN_MAX = 245.0  # 高于此:盘面接近削顶,lit-dark 差分趋近 0
+EXPOSURE_MEDIAN_MIN = 35.0  # RK3562 2026-10-13 median=23 时网格不可见，不能误报遮挡
 EXPOSURE_CLIP_FRAC_MAX = 0.35  # >=250 的像素占比上限
 # 探针帧数。单帧会被一帧噪声、或者曝光逐帧离散生效时的那一帧中间态骗到
 # (camera.py 在 reader 线程两次 read 之间写 V4L2,中间态最多一帧)。
@@ -240,9 +240,7 @@ def detect_led_centroid(
     second_score = blobs[1][0] if len(blobs) > 1 else 0.0
     margin = score / max(second_score, 1.0)
     if len(blobs) > 1 and margin < 1.3:
-        return LedCentroidResult(
-            ok=False, peak=peak, area=area, margin=margin, reason="ambiguous_blobs", score=score
-        )
+        return LedCentroidResult(ok=False, peak=peak, area=area, margin=margin, reason="ambiguous_blobs", score=score)
 
     ys, xs = np.where(labels == label)
     weights = np.maximum(delta[ys, xs], 0.0)
@@ -270,9 +268,15 @@ def fit_five_point_geometry(anchors, *, frame_shape: tuple[int, int], out_size: 
     if center_error > size / 18 * 0.25:
         return GeometryFitResult(ok=False, reason="center_mismatch", max_residual=center_error)
     Minv = np.linalg.inv(M)
-    return GeometryFitResult(ok=True, M=M, Minv=Minv, inlier_mask=np.ones(5, np.uint8),
-                             inlier_count=5, rms_residual=center_error / np.sqrt(5),
-                             max_residual=center_error)
+    return GeometryFitResult(
+        ok=True,
+        M=M,
+        Minv=Minv,
+        inlier_mask=np.ones(5, np.uint8),
+        inlier_count=5,
+        rms_residual=center_error / np.sqrt(5),
+        max_residual=center_error,
+    )
 
 
 def fit_geometry_from_anchors(
@@ -358,8 +362,7 @@ def predict_anchor_roi(homography: np.ndarray, row: int, col: int) -> tuple[floa
     """用四角拟出的临时单应预测某锚点的像素位置,半径按**该处局部**格距算 ——
     透视下近端格子比远端大,用全局常数会在一端过紧、另一端过松。"""
     here = cv2.perspectiveTransform(np.array([[[float(col), float(row)]]], np.float32), homography)[0][0]
-    diag = cv2.perspectiveTransform(
-        np.array([[[float(col) + 1.0, float(row) + 1.0]]], np.float32), homography)[0][0]
+    diag = cv2.perspectiveTransform(np.array([[[float(col) + 1.0, float(row) + 1.0]]], np.float32), homography)[0][0]
     local_cell = float(np.hypot(diag[0] - here[0], diag[1] - here[1])) / float(np.sqrt(2.0))
     return float(here[0]), float(here[1]), max(ROI_RADIUS_MIN_PX, ROI_CELLS * local_cell)
 
@@ -441,7 +444,10 @@ class LedGeometryCalibrator:
             ok, reason, stats = probed
             logger.info(
                 "geometry exposure gate: ok=%s reason=%s median=%.0f clip=%.3f",
-                ok, reason, stats["median"], stats["clip_frac"],
+                ok,
+                reason,
+                stats["median"],
+                stats["clip_frac"],
             )
             if not ok:
                 return CalibrationResult(ok=False, reason=reason, exposure_stats=stats)
@@ -507,9 +513,7 @@ class LedGeometryCalibrator:
             except Exception:
                 pass
 
-    def _locate_anchor(
-        self, row: int, col: int, attempts: list[dict], roi: tuple[float, float, float] | None = None
-    ):
+    def _locate_anchor(self, row: int, col: int, attempts: list[dict], roi: tuple[float, float, float] | None = None):
         # 复用最近一次成功抓到的 (dark, lit) 帧对做 ROI 回退,不必为回退再多闪一次灯(D2③)。
         last_capture: tuple[np.ndarray, np.ndarray, int, str, int] | None = None
         for channel, color_name in self.COLOR_CHANNELS:
@@ -518,51 +522,79 @@ class LedGeometryCalibrator:
                     return None
                 cleared = self.led.clear(strict=True)
                 if not cleared.get("ok"):
-                    attempts.append({"row": row, "col": col, "color": color_name,
-                                     "level": level, "reason": "clear_failed"})
+                    attempts.append(
+                        {"row": row, "col": col, "color": color_name, "level": level, "reason": "clear_failed"}
+                    )
                     logger.warning(
-                        "geometry anchor (%d,%d) %s@%d: reason=clear_failed", row, col, color_name, level,
+                        "geometry anchor (%d,%d) %s@%d: reason=clear_failed",
+                        row,
+                        col,
+                        color_name,
+                        level,
                     )
                     break
-                dark, _seq, _ts = self._grab_fresh(
-                    after_ts=cleared.get("shown_at"), settle_ms=self.settle_ms)
+                dark, _seq, _ts = self._grab_fresh(after_ts=cleared.get("shown_at"), settle_ms=self.settle_ms)
                 if dark is not None:
                     self._guard_frame(dark, dark=True)
                 self._check_cancel()
                 shown = self.led.set_rgb_points(
-                    [{"row": row, "col": col, "rgb": self._rgb_for(channel, level)}], strict=True)
+                    [{"row": row, "col": col, "rgb": self._rgb_for(channel, level)}], strict=True
+                )
                 if not shown.get("ok"):
-                    attempts.append({"row": row, "col": col, "color": color_name,
-                                     "level": level, "reason": "show_failed"})
+                    attempts.append(
+                        {"row": row, "col": col, "color": color_name, "level": level, "reason": "show_failed"}
+                    )
                     logger.warning(
-                        "geometry anchor (%d,%d) %s@%d: reason=show_failed", row, col, color_name, level,
+                        "geometry anchor (%d,%d) %s@%d: reason=show_failed",
+                        row,
+                        col,
+                        color_name,
+                        level,
                     )
                     break
-                lit, _seq, lit_ts = self._grab_fresh(
-                    after_ts=shown.get("shown_at"), settle_ms=self.settle_ms)
+                lit, _seq, lit_ts = self._grab_fresh(after_ts=shown.get("shown_at"), settle_ms=self.settle_ms)
                 if lit is not None:
                     self._guard_frame(lit, dark=False)
                 lit = self._hold_min(lit, lit_ts)
                 self._check_cancel()
                 if dark is None or lit is None:
-                    attempts.append({"row": row, "col": col, "color": color_name,
-                                     "level": level, "reason": "no_frame"})
+                    attempts.append({"row": row, "col": col, "color": color_name, "level": level, "reason": "no_frame"})
                     logger.warning(
-                        "geometry anchor (%d,%d) %s@%d: reason=no_frame", row, col, color_name, level,
+                        "geometry anchor (%d,%d) %s@%d: reason=no_frame",
+                        row,
+                        col,
+                        color_name,
+                        level,
                     )
                     break
                 last_capture = (dark, lit, channel, color_name, level)
                 result = detect_led_centroid(dark, lit, channel=channel, roi=roi)
                 self._check_cancel()
-                attempts.append({
-                    "row": row, "col": col, "color": color_name, "level": level,
-                    "ok": result.ok, "peak": result.peak, "area": result.area,
-                    "margin": result.margin, "reason": result.reason,
-                })
+                attempts.append(
+                    {
+                        "row": row,
+                        "col": col,
+                        "color": color_name,
+                        "level": level,
+                        "ok": result.ok,
+                        "peak": result.peak,
+                        "area": result.area,
+                        "margin": result.margin,
+                        "reason": result.reason,
+                        "score": result.score,
+                    }
+                )
                 logger.info(
                     "geometry anchor (%d,%d) %s@%d: ok=%s peak=%.1f area=%s margin=%s reason=%s",
-                    row, col, color_name, level, result.ok, result.peak,
-                    result.area, result.margin, result.reason,
+                    row,
+                    col,
+                    color_name,
+                    level,
+                    result.ok,
+                    result.peak,
+                    result.area,
+                    result.margin,
+                    result.reason,
                 )
                 if result.ok:
                     point = (float(result.centroid[0]), float(result.centroid[1]))
@@ -580,15 +612,32 @@ class LedGeometryCalibrator:
             # 已经拍到的帧再试一次 —— 不需要再多闪一次灯。
             dark, lit, channel, color_name, level = last_capture
             result = detect_led_centroid(dark, lit, channel=channel, roi=None)
-            attempts.append({
-                "row": row, "col": col, "color": color_name, "level": level,
-                "ok": result.ok, "peak": result.peak, "area": result.area,
-                "margin": result.margin, "reason": result.reason, "roi_fallback": True,
-            })
+            attempts.append(
+                {
+                    "row": row,
+                    "col": col,
+                    "color": color_name,
+                    "level": level,
+                    "ok": result.ok,
+                    "peak": result.peak,
+                    "area": result.area,
+                    "margin": result.margin,
+                    "reason": result.reason,
+                    "roi_fallback": True,
+                    "score": result.score,
+                }
+            )
             logger.info(
                 "geometry anchor (%d,%d) %s@%d: roi_fallback ok=%s peak=%.1f area=%s margin=%s reason=%s",
-                row, col, color_name, level, result.ok, result.peak,
-                result.area, result.margin, result.reason,
+                row,
+                col,
+                color_name,
+                level,
+                result.ok,
+                result.peak,
+                result.area,
+                result.margin,
+                result.reason,
             )
             if result.ok:
                 point = (float(result.centroid[0]), float(result.centroid[1]))
@@ -663,7 +712,9 @@ class LedGeometryCalibrator:
             empty_black=empty_black,
             empty_white=empty_white,
             diag={
-                "source": "led_five_point" if getattr(self, "anchors", None) == FIVE_POINT_ANCHORS else "led_anchor_ransac",
+                "source": (
+                    "led_five_point" if getattr(self, "anchors", None) == FIVE_POINT_ANCHORS else "led_anchor_ransac"
+                ),
                 "orientation": "seated_human",
                 "anchors": [
                     {"row": row, "col": col, "camera": [float(point[0]), float(point[1])]}
@@ -745,10 +796,7 @@ class FivePointLedGeometryCalibrator(LedGeometryCalibrator):
                 if not (0 <= x < width and 0 <= y < height):
                     return None
             rois.append((x, y, max(1, radius)))
-        if any(
-            np.hypot(ax - bx, ay - by) <= ar + br
-            for (ax, ay, ar), (bx, by, br) in itertools.combinations(rois, 2)
-        ):
+        if any(np.hypot(ax - bx, ay - by) <= ar + br for (ax, ay, ar), (bx, by, br) in itertools.combinations(rois, 2)):
             return None
         return rois
 
@@ -784,10 +832,12 @@ class FivePointLedGeometryCalibrator(LedGeometryCalibrator):
         level = self.FLASH_LEVELS[0]
         rgb = self._rgb_for(channel, level)
         shown = self.led.set_rgb_points(
-            [{"row": row, "col": col, "rgb": rgb} for row, col in self.anchors], strict=True,
+            [{"row": row, "col": col, "rgb": rgb} for row, col in self.anchors],
+            strict=True,
         )
         lit, _, ts = self._grab_fresh(
-            after_ts=self._ack_time(shown, "led_show_failed"), settle_ms=self.settle_ms,
+            after_ts=self._ack_time(shown, "led_show_failed"),
+            settle_ms=self.settle_ms,
         )
         self._guard_frame(lit, dark=False)
         held = self._hold_min(lit, ts)
@@ -799,11 +849,21 @@ class FivePointLedGeometryCalibrator(LedGeometryCalibrator):
         for (row, col), roi in zip(self.anchors, rois):
             result = detect_led_centroid(dark, held, channel=channel, roi=roi)
             self._check_cancel()
-            attempts.append({
-                "row": row, "col": col, "color": color, "level": level, "batch": True,
-                "ok": result.ok, "peak": result.peak, "area": result.area,
-                "margin": result.margin, "reason": result.reason,
-            })
+            attempts.append(
+                {
+                    "row": row,
+                    "col": col,
+                    "color": color,
+                    "level": level,
+                    "batch": True,
+                    "ok": result.ok,
+                    "peak": result.peak,
+                    "area": result.area,
+                    "margin": result.margin,
+                    "reason": result.reason,
+                    "score": result.score,
+                }
+            )
             if result.ok:
                 detected.append(((row, col), result.centroid))
         fit = fit_five_point_geometry(detected, frame_shape=self._frame_shape, out_size=self.out_size)
@@ -823,7 +883,8 @@ class FivePointLedGeometryCalibrator(LedGeometryCalibrator):
             self.anchor_observer(row, col, point, color)
         logger.info(
             "geometry five-point batch located in %.2fs, center residual %.2fpx",
-            time.monotonic() - started_at, fit.max_residual,
+            time.monotonic() - started_at,
+            fit.max_residual,
         )
         return detected, fit
 
@@ -834,6 +895,21 @@ class FivePointLedGeometryCalibrator(LedGeometryCalibrator):
         self._frame_shape = None
         try:
             self._check_cancel()
+            probed = probe_frame_exposure(self.capture, cancel_event=self.cancel_event)
+            if self.cancel_event.is_set():
+                return CalibrationResult(ok=False, reason="cancelled")
+            if probed is None:
+                return CalibrationResult(ok=False, reason="no_frames")
+            ok, reason, stats = probed
+            logger.info(
+                "geometry five-point exposure gate: ok=%s reason=%s median=%.0f clip=%.3f",
+                ok,
+                reason,
+                stats["median"],
+                stats["clip_frac"],
+            )
+            if not ok:
+                return CalibrationResult(ok=False, reason=reason, exposure_stats=stats)
             batch = None
             if self._batch_rois() is None:
                 logger.info("geometry five-point batch needs distinct grid ROIs; using serial capture")
@@ -875,8 +951,9 @@ class FivePointLedGeometryCalibrator(LedGeometryCalibrator):
                         if point is None:
                             failed_flashes += 1
                             if failed_flashes >= 2:
-                                return CalibrationResult(ok=False, reason=f"anchor_not_found:{row},{col}",
-                                                         attempts=tuple(attempts))
+                                return CalibrationResult(
+                                    ok=False, reason=f"anchor_not_found:{row},{col}", attempts=tuple(attempts)
+                                )
                             logger.info("geometry anchor (%d,%d) unresolved; retrying the unconfirmed point", row, col)
                             continue
                         self._check_cancel()
@@ -902,8 +979,7 @@ class FivePointLedGeometryCalibrator(LedGeometryCalibrator):
                 try:
                     cleared = self.led.clear(strict=True)
                     if not cleared.get("ok"):
-                        return CalibrationResult(ok=False, reason="led_clear_failed", fit=fit,
-                                                 attempts=tuple(attempts))
+                        return CalibrationResult(ok=False, reason="led_clear_failed", fit=fit, attempts=tuple(attempts))
                     # Check every sample before asking the camera for another;
                     # interruptions discard this whole set but retain the five anchors.
                     frames = []
@@ -912,21 +988,24 @@ class FivePointLedGeometryCalibrator(LedGeometryCalibrator):
                         try:
                             for _ in range(8):
                                 self._check_cancel()
-                                frame, _seq, _ts = self._grab_fresh(
-                                    after_ts=cleared.get("shown_at"), settle_ms=100.0)
+                                frame, _seq, _ts = self._grab_fresh(after_ts=cleared.get("shown_at"), settle_ms=100.0)
                                 self._guard_frame(frame, dark=True)
                                 self._check_cancel()
                                 frames.append(frame)
                         except _UntrustedFrame:
-                            logger.warning("geometry baseline set %d/3 returned %d/8 trusted frames",
-                                           burst_attempt + 1, len(frames))
+                            logger.warning(
+                                "geometry baseline set %d/3 returned %d/8 trusted frames",
+                                burst_attempt + 1,
+                                len(frames),
+                            )
                             continue
                         if len(frames) == 8:
                             break
                     self._check_cancel()
                     if len(frames) != 8:
-                        return CalibrationResult(ok=False, reason="baseline_frames_missing", fit=fit,
-                                                 attempts=tuple(attempts))
+                        return CalibrationResult(
+                            ok=False, reason="baseline_frames_missing", fit=fit, attempts=tuple(attempts)
+                        )
                     self._check_cancel()
                     lock = self._build_lock(fit, frames, detected, attempts)
                     self._check_cancel()
@@ -936,8 +1015,9 @@ class FivePointLedGeometryCalibrator(LedGeometryCalibrator):
                     baseline_failures += 1
                     if baseline_failures >= 3:
                         raise
-                    logger.warning("geometry baseline unstable (%d/3): %s; retrying without reflashing",
-                                   baseline_failures, exc)
+                    logger.warning(
+                        "geometry baseline unstable (%d/3): %s; retrying without reflashing", baseline_failures, exc
+                    )
                 except LightingInterrupted as exc:
                     self.on_lighting(exc.reason)
                 except CalibrationInterrupted:

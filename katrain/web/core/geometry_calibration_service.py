@@ -22,8 +22,11 @@ from katrain.vision.camera import (
 from katrain.vision.geometry_lock import save_geometry_lock
 from katrain.vision.calibration_stability import CalibrationStabilityGate, check_grid_lighting
 from katrain.vision.led_geometry_calibrator import (
-    CalibrationInterrupted, FivePointLedGeometryCalibrator, LightingInterrupted,
-    check_frame_exposure, probe_frame_exposure,
+    CalibrationInterrupted,
+    FivePointLedGeometryCalibrator,
+    LightingInterrupted,
+    check_frame_exposure,
+    probe_frame_exposure,
 )
 from katrain.web.core.hardware_vision_state import CAMERA_STRATEGY_HARDWARE_AUTO_THEN_LOCK
 
@@ -74,9 +77,18 @@ def _hardware_transaction(method):
 
 
 class GeometryCalibrationService:
-    ACTIVE_PHASES = {"waiting_empty", "waiting_stable", "converging_exposure", "dark_reference",
-                     "flashing_corners", "verifying", "building_baseline", "obstructed",
-                     "lighting_paused", "lighting_rechecking"}
+    ACTIVE_PHASES = {
+        "waiting_empty",
+        "waiting_stable",
+        "converging_exposure",
+        "dark_reference",
+        "flashing_corners",
+        "verifying",
+        "building_baseline",
+        "obstructed",
+        "lighting_paused",
+        "lighting_rechecking",
+    }
 
     # 标定入口那次曝光收敛的边界。用户正站在标定屏前等,不能无限等:超了就带着当前
     # 曝光继续往下走 —— 真收不回来,后面的曝光闸会诚实拒绝,不会伪装成功。
@@ -122,12 +134,14 @@ class GeometryCalibrationService:
         restore_auto_exposure_on_success=False,
         allow_existing_reuse=True,
         recovery_gate=None,
+        on_guidance_seeded=None,
     ):
         self.recovery_gate = recovery_gate
         self.led = led
         self.capture = capture
         self.restore_auto_exposure_on_success = restore_auto_exposure_on_success
         self.allow_existing_reuse = allow_existing_reuse
+        self.on_guidance_seeded = on_guidance_seeded
         self._full_calibration_completed = False
         # 有人用摄像头时才做漂移检测(每次 ~0.5 s CPU)。None = 一直检测(旧行为)。
         self._drift_needed = drift_needed
@@ -285,11 +299,7 @@ class GeometryCalibrationService:
     def board_operation_in_progress(self) -> bool:
         """Whether the board is reserved for geometry capture or verification."""
         with self._lock:
-            return (
-                (self._thread is not None and self._thread.is_alive())
-                or self._relocating
-                or self._preflighting
-            )
+            return (self._thread is not None and self._thread.is_alive()) or self._relocating or self._preflighting
 
     def status(self) -> dict:
         with self._lock:
@@ -876,7 +886,9 @@ class GeometryCalibrationService:
             self._converge_exposure(force_auto=True)
             gate.reset()
             frame = self._grab_stability_frame(
-                gate, after_ts=max(time.monotonic(), cleared["shown_at"]), settle_ms=0.0,
+                gate,
+                after_ts=max(time.monotonic(), cleared["shown_at"]),
+                settle_ms=0.0,
             )
             whole_ok, whole_reason, _ = check_frame_exposure(frame)
             if not whole_ok:
@@ -891,7 +903,12 @@ class GeometryCalibrationService:
         raise CalibrationCancelled("calibration cancelled during lighting recheck")
 
     def _wait_stable(
-        self, gate: CalibrationStabilityGate, resume_phase: str, current: int, *, reset: bool = True,
+        self,
+        gate: CalibrationStabilityGate,
+        resume_phase: str,
+        current: int,
+        *,
+        reset: bool = True,
     ) -> None:
         if self._cancel_event.is_set():
             raise CalibrationCancelled("calibration cancelled before stability wait")
@@ -917,8 +934,14 @@ class GeometryCalibrationService:
             if not ready:
                 now = time.monotonic()
                 if now - last_logged >= 2.0:
-                    logger.info("geometry stability wait phase=%s point=%d reason=%s stable=%d motion=%s",
-                                resume_phase, current, reason, gate.stable_frames, gate.last_motion_ratios)
+                    logger.info(
+                        "geometry stability wait phase=%s point=%d reason=%s stable=%d motion=%s",
+                        resume_phase,
+                        current,
+                        reason,
+                        gate.stable_frames,
+                        gate.last_motion_ratios,
+                    )
                     last_logged = now
                 with self._lock:
                     self._status["phase"] = "obstructed" if reason == "board_occluded" else "waiting_stable"
@@ -935,8 +958,9 @@ class GeometryCalibrationService:
                     self._status["phase"] = resume_phase
                 raise CalibrationBoardMoved("board_moved")
             self._progress(resume_phase, current, 5)
-            logger.info("geometry stability ready phase=%s point=%d motion=%s",
-                        resume_phase, current, gate.last_motion_ratios)
+            logger.info(
+                "geometry stability ready phase=%s point=%d motion=%s", resume_phase, current, gate.last_motion_ratios
+            )
             return
         raise CalibrationCancelled("calibration cancelled during stability wait")
 
@@ -953,8 +977,13 @@ class GeometryCalibrationService:
         if reason == "board_moved":
             raise CalibrationBoardMoved("board_moved")
         if reason is not None:
-            logger.info("geometry capture interrupted phase=%s point=%d reason=%s dark=%s",
-                        self._status["phase"], self._status["progress"]["current"], reason, dark)
+            logger.info(
+                "geometry capture interrupted phase=%s point=%d reason=%s dark=%s",
+                self._status["phase"],
+                self._status["progress"]["current"],
+                reason,
+                dark,
+            )
             gate.reset()
             with self._lock:
                 self._status["phase"] = "obstructed" if reason == "board_occluded" else "waiting_stable"
@@ -1102,6 +1131,16 @@ class GeometryCalibrationService:
                 self.on_success(result.lock)
             except Exception as exc:
                 logger.warning("geometry calibration on_success failed after commit: %s", exc)
+            seed_scores = [
+                float(a["score"]) for a in result.attempts if a.get("ok") and float(a.get("score") or 0.0) > 0.0
+            ]
+            if seed_scores and self.on_guidance_seeded is not None:
+                try:
+                    self.on_guidance_seeded(
+                        float(np.median(seed_scores)), float(getattr(self.led, "guidance_scale", 1.0))
+                    )
+                except Exception as exc:
+                    logger.warning("on_guidance_seeded failed after commit: %s", exc)
         except CalibrationCancelled:
             with self._lock:
                 self._status["stopped_phase"] = self._status["phase"]
@@ -1110,7 +1149,10 @@ class GeometryCalibrationService:
             with self._lock:
                 self._status["stopped_phase"] = self._status["phase"]
                 self._status.update(
-                    phase="failed", error="board_moved", session_calibrated=False, lock_moved=True,
+                    phase="failed",
+                    error="board_moved",
+                    session_calibrated=False,
+                    lock_moved=True,
                 )
             # Invalidate the old runtime warp before on_resume can re-arm the worker.
             try:

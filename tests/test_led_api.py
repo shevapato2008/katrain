@@ -135,3 +135,23 @@ class TestLedEndpoints:
         r = c.post("/led/point", json={"row": 9, "col": 9, "color": "hint"})
         assert r.status_code == 200
         assert fake.calls[0] == ("set_points", [{"row": 9, "col": 9, "color": "hint"}], False)
+
+    def test_guidance_returns_led_guidance_state_without_changing_status(self):
+        fake = FakeLed()
+        expected = {
+            "points": [{"row": 15, "col": 3, "color": "white"}],
+            "shown_revision": 4,
+            "shown_at": 123.5,
+            "connected": True,
+        }
+        fake.guidance_state = lambda: expected
+        c = _client(fake)
+        assert c.get("/led/guidance").json() == expected
+        assert c.get("/led/status").json() == {
+            "connected": True,
+            "transport_connected": True,
+            "board_link": None,
+            "cc": None,
+            "ack": None,
+            "last_errors": [],
+        }

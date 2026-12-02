@@ -169,6 +169,84 @@ def test_grab_fresh_waits_for_preview_and_only_spends_remaining_timeout(timeout)
         hub.stop()
 
 
+def test_read_frame_with_metadata_succeeds_while_grab_fresh_waits():
+    from katrain.vision.camera import FrameMetadata
+
+    grab_entered, grab_release = threading.Event(), threading.Event()
+    meta = FrameMetadata(1, 2, 10.0, 1, 1, True, 9.0, False)
+
+    class BlockingGrabCamera(FakeCamera):
+        def read_frame_with_metadata(self):
+            return self.frame.copy(), meta
+
+        def grab_fresh(self, after_ts=None, settle_ms=150.0, timeout=2.0):
+            grab_entered.set()
+            assert grab_release.wait(2)
+            return super().grab_fresh(after_ts=after_ts, settle_ms=settle_ms, timeout=timeout)
+
+    camera = BlockingGrabCamera()
+    hub = CameraHub(CameraHubConfig(device_id=uuid.uuid4().hex), camera=camera)
+    hub.start()
+    fresh_results = []
+    fresh = threading.Thread(target=lambda: fresh_results.append(hub.grab_fresh(timeout=1.0)))
+    try:
+        fresh.start()
+        assert grab_entered.wait(1)
+        frame = hub.read_frame()
+        pair = hub.read_frame_with_metadata()
+        assert frame is not None and frame.shape == camera.frame.shape
+        assert pair[0] is not None and pair[1] is meta
+        assert hub._lifecycle_lock.acquire(blocking=False)
+        hub._lifecycle_lock.release()
+    finally:
+        grab_release.set()
+        fresh.join(2)
+        hub.stop()
+    assert fresh_results and fresh_results[0][1:] == (7, 123.0)
+
+
+def test_usb_recovery_aborts_inflight_grab_fresh_within_budget(monkeypatch):
+    monkeypatch.setattr(CameraHub, "RECOVERY_INTERVAL_S", 0.01, raising=False)
+    grab_entered, grab_aborted, close_during_grab = threading.Event(), threading.Event(), threading.Event()
+
+    class AbortableGrabCamera(RecoveringCamera):
+        def abort_grab_fresh(self):
+            grab_aborted.set()
+
+        def grab_fresh(self, after_ts=None, settle_ms=150.0, timeout=2.0):
+            grab_entered.set()
+            assert grab_aborted.wait(timeout)
+            return None, 0, 0.0
+
+        def close(self):
+            if not grab_aborted.is_set():
+                close_during_grab.set()
+            super().close()
+
+    camera = AbortableGrabCamera()
+    camera.available = True
+    hub = CameraHub(CameraHubConfig(device_id=uuid.uuid4().hex), camera=camera)
+    hub.start()
+    fresh_results = []
+    fresh = threading.Thread(target=lambda: fresh_results.append(hub.grab_fresh(timeout=2.0)))
+    try:
+        fresh.start()
+        assert grab_entered.wait(1)
+        started = time.monotonic()
+        assert hub.begin_usb_recovery(timeout=0.5) is True
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.3
+        assert grab_aborted.is_set()
+        assert not close_during_grab.is_set()
+        fresh.join(1)
+        assert not fresh.is_alive()
+        assert fresh_results == [(None, 0, 0.0)]
+    finally:
+        grab_aborted.set()
+        fresh.join(1)
+        hub.stop()
+
+
 def test_grab_fresh_times_out_waiting_for_lifecycle_lock():
     camera = FakeCamera()
     hub = CameraHub(CameraHubConfig(device_id=uuid.uuid4().hex), camera=camera)
@@ -1043,3 +1121,31 @@ def test_owner_loop_kills_usb_reset_at_eight_seconds_without_waiting_full_poll(t
         stop.set()
         worker.join(1)
         hub.stop()
+
+
+def test_ack_usb_recovery_drain_timeout_clears_grab_abort_for_future_grabs():
+    import numpy as np
+    from katrain.vision.camera import CameraManager
+
+    cam = CameraManager(device_id=0)
+    cam._connected = True
+    cam._stop_event.clear()
+    cam._grab_abort.clear()
+
+    # Keep a synthetic active grab so _drain_active_grabs_locked times out without closing cam
+    hub = CameraHub(CameraHubConfig(device_id=uuid.uuid4().hex), camera=cam)
+    hub._started = True
+    hub._active_grabs = 1
+    req = {"event": threading.Event(), "deadline": time.monotonic() + 0.02, "acked": False}
+    hub._usb_request = req
+    hub._ack_usb_recovery(req)
+    assert req["acked"] is False
+    assert not cam._grab_abort.is_set()
+
+    # Also simulate subsequent grab_fresh seeing live connected frame rather than immediate None abort
+    with cam._frame_lock:
+        cam._latest_frame = np.zeros((4, 4, 3), dtype=np.uint8)
+        cam._frame_seq = 7
+        cam._frame_ts = time.monotonic() + 1.0
+    frame, seq, _ = cam.grab_fresh(after_ts=0.0, settle_ms=0.0, timeout=0.05)
+    assert frame is not None and seq == 7

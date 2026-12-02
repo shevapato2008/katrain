@@ -47,6 +47,8 @@ class CameraHub:
         self._usb_startup_check = None
         self._usb_lock = threading.Lock()
         self._usb_request = None
+        self._reads_cond = threading.Condition()
+        self._active_grabs = 0
 
     def set_usb_startup_check(self, callback) -> None:
         self._usb_startup_check = callback
@@ -93,6 +95,29 @@ class CameraHub:
         self._recovery_wake.set()
         return False
 
+    def _drain_active_grabs_locked(self, deadline: float | None = None, timeout_s: float | None = None) -> bool:
+        """Abort and wait for any in-flight grab_fresh calls before closing the camera."""
+        abort = getattr(self._camera, "abort_grab_fresh", None)
+        if callable(abort):
+            try:
+                abort()
+            except Exception:
+                logger.exception("Failed to abort in-flight grab_fresh for %s", self.config.device_id)
+        with self._reads_cond:
+            if self._active_grabs <= 0:
+                return True
+            if deadline is None and timeout_s is not None:
+                deadline = time.monotonic() + max(0.0, timeout_s)
+            while self._active_grabs > 0:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    self._reads_cond.wait(timeout=remaining)
+                else:
+                    self._reads_cond.wait(timeout=0.5)
+        return True
+
     def _ack_usb_recovery(self, request) -> None:
         # Caller owns the hub lifecycle; close() keeps a blocked native reader
         # responsible for its capture. Its mere close request is not an ACK.
@@ -103,13 +128,23 @@ class CameraHub:
                 self._usb_request = None
                 request["event"].set()
                 return
-        try:
-            self._camera.close()
-            reader = getattr(self._camera, "_reader_thread", None)
-            stopped = reader is None or not reader.is_alive()
-        except Exception:
-            logger.exception("Camera could not quiesce for USB recovery")
+        if not self._drain_active_grabs_locked(deadline=request["deadline"]):
             stopped = False
+            if self._started and not self._recovery_stop.is_set():
+                clear_abort = getattr(self._camera, "clear_grab_abort", None)
+                if callable(clear_abort):
+                    try:
+                        clear_abort()
+                    except Exception:
+                        logger.exception("Failed to clear grab_fresh abort for %s", self.config.device_id)
+        else:
+            try:
+                self._camera.close()
+                reader = getattr(self._camera, "_reader_thread", None)
+                stopped = reader is None or not reader.is_alive()
+            except Exception:
+                logger.exception("Camera could not quiesce for USB recovery")
+                stopped = False
         with self._usb_lock:
             if self._usb_request is request:
                 request["acked"] = bool(
@@ -269,6 +304,7 @@ class CameraHub:
                     self._device_monitor.stop()
                     self._device_monitor = None
                 recovery, self._recovery_thread = self._recovery_thread, None
+                self._drain_active_grabs_locked(timeout_s=2.0)
                 try:
                     self._camera.close()
                 finally:
@@ -349,15 +385,27 @@ class CameraHub:
         deadline = time.monotonic() + timeout
         if not self._lifecycle_lock.acquire(timeout=timeout):
             return None, 0, 0.0
+        lock_held = True
+        registered = False
         try:
             if not self._can_read():
                 return None, 0, 0.0
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None, 0, 0.0
+            with self._reads_cond:
+                self._active_grabs += 1
+                registered = True
+            self._lifecycle_lock.release()
+            lock_held = False
             return self._camera.grab_fresh(after_ts=after_ts, settle_ms=settle_ms, timeout=remaining)
         finally:
-            self._lifecycle_lock.release()
+            if lock_held:
+                self._lifecycle_lock.release()
+            if registered:
+                with self._reads_cond:
+                    self._active_grabs -= 1
+                    self._reads_cond.notify_all()
 
     def _can_read(self) -> bool:
         # Disconnected CameraManager read/grab methods can reconnect internally.
@@ -383,10 +431,26 @@ class CameraHub:
     # 永久落进 advisory 模式(见 worker_inprocess.py:222/229/233)。CameraHub 是
     # board 模式下真正传给 VisionService 的对象(server.py:546),所以转发必须在这里。
 
-    def request_controls(self, exposure: float | None = None, auto_exposure: float | None = None) -> None:
+    def request_controls(
+        self,
+        exposure: float | None = None,
+        auto_exposure: float | None = None,
+        gain: float | None = None,
+    ) -> None:
         if self._camera is None:
             return
-        self._camera.request_controls(exposure=exposure, auto_exposure=auto_exposure)
+        if gain is not None:
+            self._camera.request_controls(exposure=exposure, auto_exposure=auto_exposure, gain=gain)
+        else:
+            self._camera.request_controls(exposure=exposure, auto_exposure=auto_exposure)
+
+    @property
+    def controls_generation(self) -> int:
+        return getattr(self._camera, "controls_generation", 0) if self._camera is not None else 0
+
+    @property
+    def explicit_exposure(self) -> float | None:
+        return getattr(self._camera, "explicit_exposure", None) if self._camera is not None else None
 
     @property
     def controls_effective(self) -> bool | None:

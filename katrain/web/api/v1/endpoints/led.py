@@ -87,3 +87,9 @@ async def led_clear(request: Request):
 async def led_status(request: Request):
     led = _get_led(request)
     return {**led.board_status(), "transport_connected": led.is_connected(), "last_errors": led.last_errors}
+
+
+@router.get("/guidance")
+async def led_guidance(request: Request):
+    led = _get_led(request)
+    return led.guidance_state()

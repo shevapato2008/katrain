@@ -150,6 +150,7 @@ class _Batch:
         "hint_handoff",
         "hint_display",
         "io_started",
+        "display_points",
     )
 
     def __init__(self, commands: List[str], strict: bool):
@@ -167,6 +168,7 @@ class _Batch:
         self.finished = False
         self.request_revision = None
         self.io_started = False
+        self.display_points: Optional[List[Dict]] = None
         # Only a known, completely dark frame followed by a final SHOW can
         # authenticate reference capture. An intermediate blackout cannot.
         lit = None
@@ -256,6 +258,25 @@ class LedService:
         self._reference_shown_at = None
         self._reference_all_dark = False
         self._reference_stopping = False
+        self._shown_points: List[Dict] = []
+        self._shown_revision = 0
+        self._shown_at: Optional[float] = None
+
+    def _clear_shown_guidance_locked(self) -> None:
+        """Caller holds _usb_lock; clear published ACKed guidance and bump revision."""
+        self._shown_points = []
+        self._shown_revision += 1
+        self._shown_at = None
+
+    def guidance_state(self) -> Dict:
+        """Return the last hardware-ACKed LED display state and monotonic revision."""
+        with self._usb_lock:
+            return {
+                "points": [dict(p) for p in self._shown_points],
+                "shown_revision": self._shown_revision,
+                "shown_at": self._shown_at,
+                "connected": self._connected,
+            }
 
     def _invalidate_reference_lighting(self) -> None:
         """Caller holds _usb_lock; revoke ACK authority without doing I/O."""
@@ -336,6 +357,7 @@ class LedService:
             self._hint_lighting = self._hint_handoff = None
             self._generation += 1
             self._invalidate_reference_lighting()
+            self._clear_shown_guidance_locked()
             self._guidance_revision += 1
             self._last_guidance = None
             self._recovery_needed = False
@@ -635,10 +657,15 @@ class LedService:
             self._last_guidance = [dict(point) for point in points] if not strict else None
             self._recovery_needed = bool(self._last_guidance)
             scale = self._guidance_scale
+            display_points = self._display_points(points)
             commands = self._guidance_commands(points)
             if not strict:
-                return self._submit(commands, strict=False, guidance_revision=revision, hint_display=hint)
-        result = self._submit(commands, strict=True, guidance_revision=revision, hint_display=hint)
+                return self._submit(
+                    commands, strict=False, guidance_revision=revision, hint_display=hint, display_points=display_points
+                )
+        result = self._submit(
+            commands, strict=True, guidance_revision=revision, hint_display=hint, display_points=display_points
+        )
         if hint is not None and result.get("ok") and result.get("shown_at") is not None:
             with self._intent_lock:
                 if not self.hint_is_current(hint) or revision != self._guidance_revision:
@@ -648,6 +675,17 @@ class LedService:
                 if self._guidance_scale != scale:
                     self._reshow_guidance()
         return result
+
+    @staticmethod
+    def _display_points(points: List[Dict]) -> List[Dict]:
+        return [
+            {"row": int(p["row"]), "col": int(p["col"]), "color": str(p.get("color", "black"))}
+            for p in points
+            if p.get("row") is not None
+            and p.get("col") is not None
+            and 0 <= int(p["row"]) <= 18
+            and 0 <= int(p["col"]) <= 18
+        ]
 
     def _guidance_commands(self, points: List[Dict]) -> List[str]:
         scale = self._guidance_scale
@@ -691,6 +729,7 @@ class LedService:
             self._last_guidance = None
             self._recovery_needed = False
         commands = ["CLEAR", "SHOW", "CLEAR"] if blank_before else ["CLEAR"]
+        display_points = []
         for point in points:
             row, col = point.get("row"), point.get("col")
             rgb = point.get("rgb")
@@ -700,8 +739,9 @@ class LedService:
                 continue
             red, green, blue = (max(0, min(255, int(value))) for value in rgb)
             commands.append(f"SETI {self._lut(row, col)} {red} {green} {blue}")
+            display_points.append({"row": int(row), "col": int(col), "color": "rgb"})
         commands.append("SHOW")
-        return self._submit(commands, strict=strict, guidance_revision=revision)
+        return self._submit(commands, strict=strict, guidance_revision=revision, display_points=display_points)
 
     def clear(self, *, strict: bool = False, hint: Optional[HintLighting] = None, preserve_hint: bool = False) -> Dict:
         with self._intent_lock:
@@ -712,12 +752,18 @@ class LedService:
             self._last_guidance = None
             self._recovery_needed = False
             if not strict:
-                return self._submit(["CLEAR", "SHOW"], strict=False, guidance_revision=revision)
-        return self._submit(["CLEAR", "SHOW"], strict=True, guidance_revision=revision)
+                return self._submit(["CLEAR", "SHOW"], strict=False, guidance_revision=revision, display_points=[])
+        return self._submit(["CLEAR", "SHOW"], strict=True, guidance_revision=revision, display_points=[])
 
     # -- queue plumbing ---------------------------------------------------- #
     def _submit(
-        self, commands: List[str], *, strict: bool, guidance_revision=None, hint_display: Optional[HintLighting] = None
+        self,
+        commands: List[str],
+        *,
+        strict: bool,
+        guidance_revision=None,
+        hint_display: Optional[HintLighting] = None,
+        display_points: Optional[List[Dict]] = None,
     ) -> Dict:
         with self._intent_lock, self._usb_lock:
             if guidance_revision is not None and guidance_revision != self._guidance_revision:
@@ -729,6 +775,7 @@ class LedService:
             batch = _Batch(commands, strict)
             batch.hint_handoff = self._hint_handoff
             batch.hint_display = hint_display
+            batch.display_points = [dict(p) for p in display_points] if display_points is not None else None
             self._register_reference_request(batch)
             if self._usb_request is not None or self._usb_close_failed or self._stop.is_set():
                 return self._usb_rejected()
@@ -1080,6 +1127,7 @@ class LedService:
             batch = _Batch(commands, strict=False)
             batch.hint_display = self._hint_lighting
             batch.hint_handoff = handoff
+            batch.display_points = self._display_points(self._last_guidance) if restore_guidance else []
             with self._usb_lock:
                 self._register_reference_request(batch)
             batch.guidance_revision = self._guidance_revision
@@ -1150,6 +1198,15 @@ class LedService:
                 self._reference_shown_revision = batch.request_revision if shown_at is not None else None
                 self._reference_shown_at = shown_at
                 self._reference_all_dark = batch.final_dark and shown_at is not None
+            if (
+                ok
+                and shown_at is not None
+                and batch.generation == self._generation
+                and batch.display_points is not None
+            ):
+                self._shown_points = [dict(p) for p in batch.display_points]
+                self._shown_revision += 1
+                self._shown_at = shown_at
             if self._current_batch is batch:
                 self._current_batch = None
             self._last_errors = list(errors)
@@ -1322,6 +1379,7 @@ class LedService:
                 self._generation += 1
             self._connected = False
             self._invalidate_reference_lighting()
+            self._clear_shown_guidance_locked()
         self._recovery_needed = bool(self._last_guidance)
         self._board_link = None
         self._link_response_pending = False

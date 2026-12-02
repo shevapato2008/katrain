@@ -336,3 +336,178 @@ def test_without_a_hardware_vision_dir_nothing_is_persisted_and_nothing_breaks()
     _read(app, 4 * LED_GLOW_TARGET)
     assert app.state.led.guidance_scale < 1.0  # 内存里照常生效
     _load_guidance_scale(app, logging.getLogger("t"))  # 不抛
+
+
+def test_mtime_expired_nighttime_guidance_resets_to_daylight_safe_start_while_preserving_json_schema(tmp_path):
+    import os
+    import time
+    from katrain.web.server import DAYLIGHT_SAFE_START_SCALE, GUIDANCE_STATE_MAX_AGE_S
+
+    led_dir = tmp_path / "led"
+    led_dir.mkdir()
+    path = led_dir / "guidance.json"
+    path.write_text(json.dumps({"guidance_scale": 0.20, "settled": True, "settled_score": 35000.0}), encoding="utf-8")
+    stale_ts = time.time() - (GUIDANCE_STATE_MAX_AGE_S + 120.0)
+    os.utime(path, (stale_ts, stale_ts))
+
+    fresh = _app(1.0, hardware_vision_dir=str(tmp_path))
+    _load_guidance_scale(fresh, logging.getLogger("t"))
+    assert fresh.state.led.guidance_scale == pytest.approx(DAYLIGHT_SAFE_START_SCALE)
+    assert fresh.state.led_glow_settled is False
+
+
+def test_consecutive_not_ok_raises_scale_only_when_daylight_ambient_proxy_confirmed():
+    from katrain.web.server import DAYLIGHT_AMBIENT_THRESHOLD, DAYLIGHT_SAFE_START_SCALE
+
+    # Nighttime / unknown ambient_proxy: repeated not-ok must NEVER ratchet above white-stone ceiling
+    night_app = _app(0.25, settled=False)
+    for i in range(4):
+        night_app.state.led.set_calls = []
+        _adjust_led_brightness(
+            night_app,
+            {
+                "row": i,
+                "col": 3,
+                "lit_at": float(i + 1),
+                "ok": False,
+                "score": 0.0,
+                "clipped": 0.0,
+                "area": 0,
+                "ambient_proxy": 120.0,
+            },
+            logging.getLogger("t"),
+        )
+        assert night_app.state.led.guidance_scale == pytest.approx(0.25)
+
+    # Daylight confirmed via high ambient_proxy: 2 consecutive distinct not-ok readings lift scale to safe start
+    day_app = _app(0.25, settled=True)
+    _adjust_led_brightness(
+        day_app,
+        {
+            "row": 15,
+            "col": 3,
+            "lit_at": 10.0,
+            "ok": False,
+            "score": 0.0,
+            "clipped": 0.0,
+            "area": 0,
+            "ambient_proxy": DAYLIGHT_AMBIENT_THRESHOLD + 50.0,
+        },
+        logging.getLogger("t"),
+    )
+    assert day_app.state.led.guidance_scale == pytest.approx(0.25)  # 1st sample waits
+    _adjust_led_brightness(
+        day_app,
+        {
+            "row": 16,
+            "col": 4,
+            "lit_at": 12.0,
+            "ok": False,
+            "score": 0.0,
+            "clipped": 0.0,
+            "area": 0,
+            "ambient_proxy": DAYLIGHT_AMBIENT_THRESHOLD + 50.0,
+        },
+        logging.getLogger("t"),
+    )
+    assert day_app.state.led.guidance_scale == pytest.approx(DAYLIGHT_SAFE_START_SCALE)
+    assert day_app.state.led_glow_settled is False
+
+
+def test_high_ambient_proxy_keeps_daylight_floor_unless_image_adu_exceeds_target():
+    from katrain.web.server import DAYLIGHT_AMBIENT_THRESHOLD, DAYLIGHT_SAFE_START_SCALE
+
+    app = _app(0.30, settled=False)
+    # 1) Dim daylight reading at stale 0.30 lifts fast to daylight floor (0.75)
+    _adjust_led_brightness(
+        app,
+        {
+            "row": 3,
+            "col": 16,
+            "lit_at": 1.0,
+            "ok": True,
+            "score": 0.5 * LED_GLOW_TARGET,
+            "clipped": 0.0,
+            "area": 200,
+            "ambient_proxy": DAYLIGHT_AMBIENT_THRESHOLD + 100.0,
+        },
+        logging.getLogger("t"),
+    )
+    assert app.state.led.guidance_scale == pytest.approx(DAYLIGHT_SAFE_START_SCALE)
+    assert app.state.led_glow_settled is False
+
+    # 2) Bright reading at 0.75 dims down to 0.375
+    _adjust_led_brightness(
+        app,
+        {
+            "row": 3,
+            "col": 16,
+            "lit_at": 2.0,
+            "ok": True,
+            "score": 4.0 * LED_GLOW_TARGET,
+            "clipped": 0.0,
+            "area": 200,
+            "ambient_proxy": DAYLIGHT_AMBIENT_THRESHOLD + 100.0,
+        },
+        logging.getLogger("t"),
+    )
+    dimmed = app.state.led.guidance_scale
+    assert dimmed < DAYLIGHT_SAFE_START_SCALE
+
+    # 3) Next move on-target at dimmed scale converges & locks without bouncing back to 0.75
+    _adjust_led_brightness(
+        app,
+        {
+            "row": 3,
+            "col": 16,
+            "lit_at": 3.0,
+            "ok": True,
+            "score": LED_GLOW_TARGET,
+            "clipped": 0.0,
+            "area": 200,
+            "ambient_proxy": DAYLIGHT_AMBIENT_THRESHOLD + 100.0,
+        },
+        logging.getLogger("t"),
+    )
+    assert app.state.led.guidance_scale == pytest.approx(dimmed)
+    assert app.state.led_glow_settled is True
+
+
+def test_daylight_dim_then_slightly_dim_reading_steps_smoothly_without_bouncing_to_floor():
+    from katrain.web.server import DAYLIGHT_AMBIENT_THRESHOLD, DAYLIGHT_SAFE_START_SCALE
+
+    app = _app(DAYLIGHT_SAFE_START_SCALE, settled=False)
+    # Dim down from 0.75 in daylight
+    _adjust_led_brightness(
+        app,
+        {
+            "row": 4,
+            "col": 4,
+            "lit_at": 1.0,
+            "ok": True,
+            "score": 4.0 * LED_GLOW_TARGET,
+            "clipped": 0.0,
+            "area": 200,
+            "ambient_proxy": DAYLIGHT_AMBIENT_THRESHOLD + 80.0,
+        },
+        logging.getLogger("t"),
+    )
+    assert app.state.led.guidance_scale == pytest.approx(0.375)
+
+    # Slightly dim reading afterwards steps smoothly via sqrt(2.0), never bouncing straight back to 0.75
+    _adjust_led_brightness(
+        app,
+        {
+            "row": 4,
+            "col": 4,
+            "lit_at": 2.0,
+            "ok": True,
+            "score": 0.5 * LED_GLOW_TARGET,
+            "clipped": 0.0,
+            "area": 200,
+            "ambient_proxy": DAYLIGHT_AMBIENT_THRESHOLD + 80.0,
+        },
+        logging.getLogger("t"),
+    )
+    assert app.state.led.guidance_scale == pytest.approx(0.375 * (2.0**0.5))
+    assert app.state.led.guidance_scale < DAYLIGHT_SAFE_START_SCALE

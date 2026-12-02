@@ -1129,6 +1129,11 @@ async def _initialize_board(app: FastAPI, log):
             if vision_service is not None and hasattr(vision_service, "set_geometry"):
                 vision_service.set_geometry(app.state.geometry)
 
+        def seed_guidance_brightness(score: float, scale: float) -> None:
+            app.state.led_glow_settled = False
+            app.state.led_glow_settled_score = float(score)
+            _save_guidance_scale(app, scale, False, float(score), log)
+
         app.state.geometry_calibration = GeometryCalibrationService(
             led=app.state.led,
             capture=app.state.capture,
@@ -1142,6 +1147,7 @@ async def _initialize_board(app: FastAPI, log):
             drift_needed=lambda: _vision_needs_frames(app),
             restore_auto_exposure_on_success=runtime_hardware_ae,
             recovery_gate=app.state.hardware_recovery_gate,
+            on_guidance_seeded=seed_guidance_brightness,
         )
     else:
         app.state.geometry_calibration = None
@@ -5262,12 +5268,10 @@ LED_GLARE_CLIPPED_FRAC = 0.02
 # 所以这一步是**一次性的盲抬**,抬完就解锁让干净读数把亮度收回目标 —— 不是一个逐步逼近的过程。
 # (下面 `glare and settled` 那条闸堵死的正是「连续调亮」,而那条路本来就走不通。)
 LED_GLARE_BRIGHTEN_STEP = 1.25
-# 但**光有步长上限不够**:调亮是在「灯根本看不见」时盲抬的一步,它必须按**收敛时那次读数**算,
-# 不能按目标值算。收敛态并不停在 35000 —— 死区是 ratio∈[0.8,1.25],读数可以停在 43750;
-# 从那里抬 1.25 步就是 43750×1.25²=68359,**越过 60000 那条白子认不出的实测线**(仿真里复现了)。
-# 所以真正的闸是这个读数天花板:抬完之后的预测读数不许超过它。取 50000 —— 落在 35000(实测能认)
-# 与 60000(实测认不出)之间并留出余量;真实边界在这两个锚点之间的什么位置,现场还没测过。
 LED_GLARE_MAX_GLOW = 50000.0
+DAYLIGHT_SAFE_START_SCALE = 0.75
+GUIDANCE_STATE_MAX_AGE_S = 1800.0
+DAYLIGHT_AMBIENT_THRESHOLD = 220.0
 
 
 def _guidance_state_path(app: FastAPI):
@@ -5299,6 +5303,11 @@ def _load_guidance_scale(app: FastAPI, log) -> None:
         settled_score = float(saved.get("settled_score", 0.0) or 0.0)
         if not math.isfinite(settled_score) or settled_score < 0:
             settled_score = 0.0  # 缺/坏就当没有:反光那一步退回只受 STEP 约束,不会更危险
+        age_s = max(0.0, time.time() - path.stat().st_mtime)
+        if age_s > GUIDANCE_STATE_MAX_AGE_S and scale < DAYLIGHT_SAFE_START_SCALE:
+            scale = DAYLIGHT_SAFE_START_SCALE
+            settled = False
+            settled_score = 0.0
 
     except Exception as exc:  # 坏文件不该挡住开机:回落到默认亮度,像没有这个文件一样
         log.warning("Ignoring unreadable LED guidance state at %s: %s", path, exc)
@@ -5360,10 +5369,17 @@ def _adjust_led_brightness(app: FastAPI, data: dict, log) -> None:
     # **确实看见了光、只是分不清是哪一团**。那条路上 peak>=PEAK_MIN_ROI,「两帧都饱和」的不等式
     # 不成立,判据在它上面失去意义。判在 score 上而不是 reason 字符串上:reason 在失败时是常量。
     glare = not data.get("ok") and score <= 0 and float(data.get("clipped") or 0.0) >= LED_GLARE_CLIPPED_FRAC
+    ambient_raw = data.get("ambient_proxy")
+    ambient_proxy = float(ambient_raw) if ambient_raw is not None else None
+    in_daylight = (
+        ambient_proxy is not None and math.isfinite(ambient_proxy) and ambient_proxy >= DAYLIGHT_AMBIENT_THRESHOLD
+    )
     ratio = LED_GLOW_TARGET / score if score > 0 else 0.0
     after, now_settled, why = before, settled, "no-op"
 
     if glare and settled:
+        app.state.led_consecutive_unusable = 0
+        app.state.led_daylight_dimmed = False
         # 规则 3+4:这盏灯落在镜面反光上,相机看不见它 ⇒ 调亮**全局**并**解锁**。
         # `and settled` 是承重的:抬完就解锁 ⇒ **一次收敛之后最多只抬一次**,棘轮在结构上不可能存在。
         # 没有它:0.665 →1.25→ 0.831 →1.25→ 1.00,两次误判就回到 09-24 那个卡死 16 分钟的亮度并落盘,
@@ -5377,24 +5393,66 @@ def _adjust_led_brightness(app: FastAPI, data: dict, log) -> None:
         now_settled = False
         why = "glare"
     elif not usable:
-        # 手挡住了 / 灯没亮 / 串口掉线 / 两团光分不清:不是反光,什么都不做。
-        # 还在收敛途中撞上反光也走这里 —— 手上还没有一个「调好了的值」可以往上抬一步。
-        why = "glare-unsettled" if glare else "unusable"
-    elif settled and LED_GLOW_RELATCH[0] <= ratio <= LED_GLOW_RELATCH[1]:
-        why = "settled"  # 规则 1:调好了,小偏差就别再动它
-    else:
-        if LED_GLOW_DEADBAND[0] <= ratio <= LED_GLOW_DEADBAND[1]:
-            now_settled = True  # 落进死区 = 收敛完成,从此锁定
-            why = "converged"
+        unusable_key = (data.get("row"), data.get("col"), data.get("lit_at"))
+        if (
+            not glare
+            and in_daylight
+            and int(data.get("area") or 0) <= LED_GLOW_MAX_AREA
+            and unusable_key != getattr(app.state, "led_last_unusable_key", None)
+        ):
+            app.state.led_last_unusable_key = unusable_key
+            app.state.led_consecutive_unusable = int(getattr(app.state, "led_consecutive_unusable", 0)) + 1
         else:
-            # The glow grows faster than the brightness (the lit patch widens as well; ~brightness^2 on the
-            # RK3562), so step by the square root of the ratio: stepping by the ratio itself overshot every
-            # time. One reading per lamp, taken as it comes on: re-measuring the same lamp at each new
-            # brightness swung it bright/dim/bright, and later readings caught the stone already on it.
-            step = min(LED_GLOW_STEP[1], max(LED_GLOW_STEP[0], ratio**0.5))
-            after = min(1.0, max(MIN_GUIDANCE_SCALE, before * step))
-            now_settled = False  # 偏到 RELATCH 之外 = 条件真的变了,重新开环
-            why = "reopened" if settled else "converging"
+            app.state.led_consecutive_unusable = 0
+        if (
+            not glare
+            and in_daylight
+            and int(getattr(app.state, "led_consecutive_unusable", 0)) >= 2
+            and before < DAYLIGHT_SAFE_START_SCALE
+        ):
+            after = DAYLIGHT_SAFE_START_SCALE
+            now_settled = False
+            why = "daylight-unusable-boost"
+            app.state.led_consecutive_unusable = 0
+            app.state.led_daylight_dimmed = False
+        else:
+            # 手挡住了 / 灯没亮 / 串口掉线 / 两团光分不清:不是反光,什么都不做。
+            # 还在收敛途中撞上反光也走这里 —— 手上还没有一个「调好了的值」可以往上抬一步。
+            why = "glare-unsettled" if glare else "unusable"
+    else:
+        app.state.led_consecutive_unusable = 0
+        app.state.led_last_unusable_key = None
+        if not in_daylight:
+            app.state.led_daylight_dimmed = False
+        if settled and LED_GLOW_RELATCH[0] <= ratio <= LED_GLOW_RELATCH[1]:
+            why = "settled"  # 规则 1:调好了,小偏差就别再动它
+        else:
+            if LED_GLOW_DEADBAND[0] <= ratio <= LED_GLOW_DEADBAND[1]:
+                now_settled = True  # 落进死区 = 收敛完成,从此锁定
+                why = "converged"
+            else:
+                # The glow grows faster than the brightness (the lit patch widens as well; ~brightness^2 on the
+                # RK3562), so step by the square root of the ratio: stepping by the ratio itself overshot every
+                # time. One reading per lamp, taken as it comes on: re-measuring the same lamp at each new
+                # brightness swung it bright/dim/bright, and later readings caught the stone already on it.
+                step = min(LED_GLOW_STEP[1], max(LED_GLOW_STEP[0], ratio**0.5))
+                after = min(1.0, max(MIN_GUIDANCE_SCALE, before * step))
+                now_settled = False  # 偏到 RELATCH 之外 = 条件真的变了,重新开环
+                why = "reopened" if settled else "converging"
+                if (
+                    in_daylight
+                    and ratio > LED_GLOW_DEADBAND[1]
+                    and before < DAYLIGHT_SAFE_START_SCALE
+                    and after < DAYLIGHT_SAFE_START_SCALE
+                    and not getattr(app.state, "led_daylight_dimmed", False)
+                ):
+                    after = DAYLIGHT_SAFE_START_SCALE
+                    now_settled = False
+                    why = f"{why}+daylight-floor"
+        if in_daylight and after < before - 1e-6:
+            app.state.led_daylight_dimmed = True
+        elif now_settled or not in_daylight:
+            app.state.led_daylight_dimmed = False
     log.info(
         "LED glow at (%s,%s): ok=%s reason=%s clipped=%.3f score=%.0f peak=%s area=%s "
         "-> guidance brightness %.2f -> %.2f (%s, target %.0f, settled %s -> %s)",

@@ -132,6 +132,9 @@ class FrameMetadata:
     controls_completed_at: float | None
     ownership_known: bool
     advisory: bool = False
+    exposure: float | None = None
+    auto_exposure: float | None = None
+    gain: float | None = None
 
 
 class CameraManager:
@@ -206,7 +209,12 @@ class CameraManager:
         # reconnect does not depend on process- or driver-persisted UVC state.
         self._desired_auto_exposure: float | None = None
         self._desired_exposure: float | None = None
+        self._desired_gain: float | None = None
+        self._explicit_auto_exposure: float | None = None
+        self._explicit_exposure: float | None = None
+        self._explicit_gain: float | None = None
         self._stop_event = threading.Event()
+        self._grab_abort = threading.Event()
         self._lifecycle_lock = threading.RLock()
 
     @property
@@ -238,6 +246,10 @@ class CameraManager:
             open_generation = self._controls_generation
             desired_auto_exposure = self._desired_auto_exposure
             desired_exposure = self._desired_exposure
+            desired_gain = self._desired_gain
+            self._explicit_auto_exposure = None
+            self._explicit_exposure = None
+            self._explicit_gain = None
         cap = cv2.VideoCapture(self._capture_arg)
         if cap.isOpened():
             # Use MJPEG to reduce USB bandwidth (critical for USB cameras on SBC)
@@ -324,6 +336,26 @@ class CameraManager:
                 current_auto_exposure = None
             if current_exposure is not None and not np.isfinite(current_exposure):
                 current_exposure = None
+            gain_write_ok = True
+            current_gain: float | None = None
+            gain_ok = True
+            if replaying_runtime_controls and desired_gain is not None:
+                try:
+                    gain_write_ok = bool(cap.set(cv2.CAP_PROP_GAIN, desired_gain))
+                except cv2.error as exc:
+                    logger.warning("Camera %s gain restore failed: %s", self._device_id, exc)
+                    gain_write_ok = False
+                try:
+                    current_gain = float(cap.get(cv2.CAP_PROP_GAIN))
+                except (cv2.error, TypeError, ValueError):
+                    current_gain = None
+                if current_gain is not None and not np.isfinite(current_gain):
+                    current_gain = None
+                gain_ok = bool(
+                    gain_write_ok
+                    and current_gain is not None
+                    and _exposure_readback_matches(desired_gain, current_gain)
+                )
             replay_ok = False
             if replaying_runtime_controls:
                 replay_ok = bool(
@@ -338,6 +370,8 @@ class CameraManager:
                         and current_exposure is not None
                         and _exposure_readback_matches(exposure, current_exposure)
                     )
+                if desired_gain is not None:
+                    replay_ok = bool(replay_ok and gain_ok)
             with self._controls_lock:
                 self._current_auto_exposure = current_auto_exposure
                 self._current_exposure = current_exposure
@@ -348,12 +382,18 @@ class CameraManager:
                         CAMERA_AUTO_EXPOSURE_MANUAL if lock_verified else CAMERA_AUTO_EXPOSURE_ON
                     )
                     self._desired_exposure = None
+                    self._explicit_auto_exposure = self._desired_auto_exposure
+                    self._explicit_exposure = None
                 elif (
                     replaying_runtime_controls
                     and open_generation == self._controls_generation
                     and not self._pending_controls
                 ):
                     self._controls_effective = replay_ok
+                    if replay_ok:
+                        self._explicit_auto_exposure = _canonical_auto_exposure(auto_exposure)
+                        self._explicit_exposure = float(exposure) if exposure is not None else None
+                        self._explicit_gain = float(desired_gain) if desired_gain is not None else None
                 elif (
                     not self._lock_exposure
                     and open_generation == self._controls_generation
@@ -364,6 +404,25 @@ class CameraManager:
                         and current_auto_exposure is not None
                         and _auto_exposure_readback_matches(CAMERA_AUTO_EXPOSURE_ON, current_auto_exposure)
                     )
+                    self._explicit_auto_exposure = CAMERA_AUTO_EXPOSURE_ON if self._controls_effective else None
+                    self._explicit_exposure = None
+                elif (
+                    self._lock_exposure
+                    and exposure is not None
+                    and open_generation == self._controls_generation
+                    and not self._pending_controls
+                ):
+                    fixed_ok = bool(
+                        auto_write_ok
+                        and exposure_write_ok
+                        and current_auto_exposure is not None
+                        and _auto_exposure_readback_matches(CAMERA_AUTO_EXPOSURE_MANUAL, current_auto_exposure)
+                        and current_exposure is not None
+                        and _exposure_readback_matches(exposure, current_exposure)
+                    )
+                    if fixed_ok:
+                        self._explicit_auto_exposure = CAMERA_AUTO_EXPOSURE_MANUAL
+                        self._explicit_exposure = float(exposure)
                 self._controls_applied_generation = open_generation
                 self._controls_completed_at = time.monotonic()
                 self._controls_advisory = bool(
@@ -387,6 +446,7 @@ class CameraManager:
 
             # Start background reader thread
             self._stop_event = threading.Event()
+            self._grab_abort.clear()
             self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True, name="cam-reader")
             self._reader_thread.start()
             return True
@@ -401,6 +461,7 @@ class CameraManager:
 
     def _close_locked(self) -> None:
         self._stop_event.set()
+        self._grab_abort.set()
         with self._frame_lock:
             self._connected = False
             self._latest_frame = None
@@ -592,6 +653,7 @@ class CameraManager:
             with self._controls_lock, self._frame_lock:
                 stream_generation = self._stream_generation
                 controls = self._controls_snapshot_locked()
+                exp_meta = (self._explicit_exposure, self._explicit_auto_exposure, self._explicit_gain)
             try:
                 ret, frame = cap.read()
             except cv2.error as exc:
@@ -615,6 +677,7 @@ class CameraManager:
                 ownership_known = (
                     stream_generation == self._stream_generation and controls == self._controls_snapshot_locked()
                 )
+                exp_val, auto_val, gain_val = exp_meta
                 self._latest_metadata = FrameMetadata(
                     stream_generation=stream_generation,
                     frame_seq=self._frame_seq,
@@ -625,6 +688,9 @@ class CameraManager:
                     controls_completed_at=completed,
                     ownership_known=ownership_known,
                     advisory=advisory and ownership_known,
+                    exposure=exp_val if ownership_known else None,
+                    auto_exposure=auto_val if ownership_known else None,
+                    gain=gain_val if ownership_known else None,
                 )
 
     # ------------------------------------------------------------------
@@ -683,13 +749,20 @@ class CameraManager:
             return False
         return True
 
-    def request_controls(self, exposure: float | None = None, auto_exposure: float | None = None) -> None:
+    def request_controls(
+        self,
+        exposure: float | None = None,
+        auto_exposure: float | None = None,
+        gain: float | None = None,
+    ) -> None:
         """Queue camera control changes; the reader thread applies them between reads."""
         requested = {}
         if auto_exposure is not None:
             requested["auto_exposure"] = float(auto_exposure)
         if exposure is not None:
             requested["exposure"] = float(exposure)
+        if gain is not None:
+            requested["gain"] = float(gain)
         if not requested:
             return
         with self._controls_lock:
@@ -704,6 +777,16 @@ class CameraManager:
             # Do not let a caller mistake the preceding control batch's result for
             # this queued request. The reader thread replaces None with its readback.
             self._controls_effective = None
+
+    @property
+    def controls_generation(self) -> int:
+        with self._controls_lock:
+            return self._controls_generation
+
+    @property
+    def explicit_exposure(self) -> float | None:
+        with self._controls_lock:
+            return self._explicit_exposure
 
     @property
     def controls_effective(self) -> bool | None:
@@ -761,6 +844,7 @@ class CameraManager:
             return
         auto_write_ok = "auto_exposure" not in pending
         exposure_write_ok = "exposure" not in pending
+        gain_write_ok = "gain" not in pending
         hardware_lock_request = bool(
             self._lock_exposure
             and self._exposure is None
@@ -783,6 +867,13 @@ class CameraManager:
             except cv2.error as exc:
                 logger.warning("Camera %s exposure apply failed: %s", self._device_id, exc)
                 exposure_write_ok = False
+        if "gain" in pending:
+            target = pending["gain"]
+            try:
+                gain_write_ok = bool(self._cap.set(cv2.CAP_PROP_GAIN, target))
+            except cv2.error as exc:
+                logger.warning("Camera %s gain apply failed: %s", self._device_id, exc)
+                gain_write_ok = False
         try:
             auto_readback = float(self._cap.get(cv2.CAP_PROP_AUTO_EXPOSURE))
         except (cv2.error, TypeError, ValueError) as exc:
@@ -793,6 +884,15 @@ class CameraManager:
         except (cv2.error, TypeError, ValueError) as exc:
             logger.warning("Camera %s exposure readback failed: %s", self._device_id, exc)
             exposure_readback = None
+        gain_readback: float | None = None
+        gain_valid = True
+        if "gain" in pending:
+            try:
+                gain_readback = float(self._cap.get(cv2.CAP_PROP_GAIN))
+            except (cv2.error, TypeError, ValueError) as exc:
+                logger.warning("Camera %s gain readback failed: %s", self._device_id, exc)
+                gain_readback = None
+            gain_valid = gain_readback is not None and bool(np.isfinite(gain_readback))
         auto_valid = auto_readback is not None and bool(np.isfinite(auto_readback))
         exposure_valid = exposure_readback is not None and bool(np.isfinite(exposure_readback))
         auto_ok = (
@@ -807,11 +907,14 @@ class CameraManager:
             "exposure" not in pending
             or (exposure_valid and _exposure_readback_matches(pending["exposure"], exposure_readback))
         )
+        gain_ok = gain_write_ok and (
+            "gain" not in pending or (gain_valid and _exposure_readback_matches(pending["gain"], gain_readback))
+        )
         manual_without_exposure = (
             pending.get("auto_exposure") == CAMERA_AUTO_EXPOSURE_MANUAL and "exposure" not in pending
         )
         legacy_manual_needs_readback = manual_without_exposure and not hardware_lock_request
-        batch_ok = auto_ok and exposure_ok and (not legacy_manual_needs_readback or exposure_valid)
+        batch_ok = auto_ok and exposure_ok and gain_ok and (not legacy_manual_needs_readback or exposure_valid)
         advisory_backend = self._known_advisory_backend(self._cap) if not batch_ok else False
         with self._controls_lock:
             self._current_auto_exposure = auto_readback if auto_valid else None
@@ -819,13 +922,30 @@ class CameraManager:
             if batch_ok:
                 desired_auto_exposure = pending.get("auto_exposure", auto_readback)
                 self._desired_auto_exposure = _canonical_auto_exposure(desired_auto_exposure)
+                self._explicit_auto_exposure = self._desired_auto_exposure
                 if "exposure" in pending:
                     self._desired_exposure = pending["exposure"]
-                elif manual_without_exposure:
+                    self._explicit_exposure = float(pending["exposure"])
+                elif manual_without_exposure or self._desired_auto_exposure == CAMERA_AUTO_EXPOSURE_ON:
                     self._desired_exposure = None
+                    self._explicit_exposure = None
+                if "gain" in pending:
+                    self._desired_gain = float(pending["gain"])
+                    self._explicit_gain = float(pending["gain"])
             elif hardware_lock_request:
                 self._desired_auto_exposure = CAMERA_AUTO_EXPOSURE_ON
                 self._desired_exposure = None
+                self._explicit_auto_exposure = CAMERA_AUTO_EXPOSURE_ON
+                self._explicit_exposure = None
+            else:
+                if "exposure" in pending or "auto_exposure" in pending:
+                    self._explicit_exposure = None
+                if "auto_exposure" in pending:
+                    self._explicit_auto_exposure = (
+                        _canonical_auto_exposure(pending["auto_exposure"]) if auto_ok else None
+                    )
+                if "gain" in pending:
+                    self._explicit_gain = None
             self._controls_applied_generation = batch_generation
             self._controls_completed_at = time.monotonic()
             if batch_generation == self._controls_generation:
@@ -835,6 +955,15 @@ class CameraManager:
     # ------------------------------------------------------------------
     # Fresh-frame grab (capture path)
     # ------------------------------------------------------------------
+
+    def abort_grab_fresh(self) -> None:
+        """Wake any thread waiting inside ``grab_fresh`` (used by shutdown / USB recovery)."""
+        self._grab_abort.set()
+
+    def clear_grab_abort(self) -> None:
+        """Clear a prior grab_fresh abort signal when the camera remains open."""
+        if not self._stop_event.is_set():
+            self._grab_abort.clear()
 
     def grab_fresh(
         self, after_ts: float | None = None, settle_ms: float = 150.0, timeout: float = 2.0
@@ -847,18 +976,24 @@ class CameraManager:
         lit and settled — regardless of any OpenCV buffer depth (plan §3.1). On
         timeout it returns ``(None, seq, ts)``; an old frame is never fresh.
         """
+        if self._grab_abort.is_set() or self._stop_event.is_set():
+            with self._frame_lock:
+                return None, self._frame_seq, self._frame_ts
         self._request_frame()
         if after_ts is None:
             after_ts = time.monotonic()
         target = max(after_ts + settle_ms / 1000.0, self._fresh_after)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            if self._grab_abort.is_set() or self._stop_event.is_set():
+                break
             self._request_frame()
             with self._frame_lock:
                 frame, seq, ts = self._latest_frame, self._frame_seq, self._frame_ts
             if frame is not None and ts > target:
                 return frame.copy(), seq, ts
-            time.sleep(0.005)
+            if self._grab_abort.wait(0.005) or self._stop_event.is_set():
+                break
         with self._frame_lock:
             return None, self._frame_seq, self._frame_ts
 

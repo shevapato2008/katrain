@@ -261,3 +261,65 @@ def test_the_real_producer_drives_the_real_consumer_through_the_event(caplog):
     covered = np.zeros((H, W, 3), np.uint8)
     scale, settled = brightness_after(one_event(_glare_reference(5, 7), covered))
     assert scale == 0.6 and settled is True
+
+
+def test_blinking_removal_cell_does_not_drop_steady_guidance_glow_measurement():
+    adapter = _adapter()
+    adapter._last_raw = DARK
+    # Steady cell (5,7) turns on alongside blinking removal cell (9,9)
+    adapter._cmd_queue.put(
+        WorkerCommand(
+            action=CommandType.SET_LIT_POINTS,
+            data={"points": [[5, 7], [9, 9]], "mask_points": [[9, 9]]},
+        )
+    )
+    adapter._drain_commands()
+    assert adapter._glow_pending == {(5, 7)}
+    # Removal cell blinks OFF, then blinks ON with a newer _last_raw -> steady (5,7) must stay pending on DARK!
+    adapter._last_raw = _lamp(5, 7, 120)
+    adapter._cmd_queue.put(
+        WorkerCommand(
+            action=CommandType.SET_LIT_POINTS,
+            data={"points": [[5, 7]], "mask_points": []},
+        )
+    )
+    adapter._drain_commands()
+    adapter._cmd_queue.put(
+        WorkerCommand(
+            action=CommandType.SET_LIT_POINTS,
+            data={"points": [[5, 7], [9, 9]], "mask_points": [[9, 9]]},
+        )
+    )
+    adapter._drain_commands()
+    assert adapter._glow_pending == {(5, 7)}
+    assert adapter._glow_ref is DARK
+    adapter._measure_pending_glow(_lamp(5, 7, 120))
+    [event] = _glow_events(adapter)
+    assert (event["row"], event["col"]) == (5, 7) and event["ok"]
+
+
+def test_skipped_measurement_when_last_raw_is_none_and_carries_ambient_proxy():
+    from katrain.vision.auto_exposure import BrightnessStats
+    from katrain.vision.camera import CAMERA_AUTO_EXPOSURE_MANUAL, FrameMetadata
+
+    adapter = _adapter()
+    adapter._last_raw = None
+    adapter._cmd_queue.put(WorkerCommand(action=CommandType.SET_LIT_POINTS, data={"points": [[5, 7]]}))
+    adapter._drain_commands()
+    assert adapter._glow_pending == set()
+    adapter._measure_pending_glow(_lamp(5, 7, 120))
+    assert _glow_events(adapter) == []
+
+    # Next move/lamp with explicit manual exposure + bstats includes ambient_proxy & exposure
+    adapter._last_raw = DARK
+    adapter._last_bstats = BrightnessStats(median=145.0, clip_frac=0.0, shadow_frac=0.0, max_cell_clip_frac=0.0)
+    adapter._last_camera_metadata = FrameMetadata(
+        1, 2, 10.0, 1, 1, True, 9.0, True, False, 25.0, CAMERA_AUTO_EXPOSURE_MANUAL, 64.0
+    )
+    adapter._cmd_queue.put(WorkerCommand(action=CommandType.SET_LIT_POINTS, data={"points": [[6, 8]]}))
+    adapter._drain_commands()
+    adapter._measure_pending_glow(_lamp(6, 8, 120))
+    [event] = _glow_events(adapter)
+    assert (event["row"], event["col"]) == (6, 8)
+    assert event["exposure"] == 25.0
+    assert event["ambient_proxy"] is not None and event["ambient_proxy"] > 900.0

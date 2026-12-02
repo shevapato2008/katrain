@@ -40,6 +40,8 @@ class BaipuStep(BaseModel):
 class BaipuMeta(BaseModel):
     player_black: str = ""
     player_white: str = ""
+    player_black_rank: Optional[str] = None
+    player_white_rank: Optional[str] = None
     result: str = ""
     handicap: int = 0
     komi: float = 0.0

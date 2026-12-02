@@ -40,6 +40,18 @@ class TestBaipuLoad:
         assert s0["removed"] == []
         assert s0["board_hash"]
 
+    def test_load_returns_player_ranks(self, client):
+        resp = client.post(
+            "/baipu/load",
+            json={"sgf": "(;SZ[19]PB[佐田笃史]PW[大西龙平]BR[七段]WR[七段];B[pd];W[dp])"},
+        )
+        assert resp.status_code == 200
+        meta = resp.json()["meta"]
+        assert meta["player_black"] == "佐田笃史"
+        assert meta["player_white"] == "大西龙平"
+        assert meta["player_black_rank"] == "七段"
+        assert meta["player_white_rank"] == "七段"
+
     def test_load_capture_removed_coerced(self, client):
         resp = client.post("/baipu/load", json={"sgf": "(;SZ[19];W[aa];B[ba];B[ab])"})
         assert resp.status_code == 200

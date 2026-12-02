@@ -134,20 +134,25 @@ export function usePhysicalBaipu(opts: PhysicalBaipuOptions): PhysicalBaipuState
   // Reconcile cursor / pause boundaries before consuming this render's camera events.
   useEffect(() => {
     if (!activeRef.current) return;
-    if (previousRef.current?.key !== key) {
+    const keyChanged = previousRef.current?.key !== key;
+    const pauseChanged = paused !== prevPaused.current;
+    if (keyChanged) {
       const prev = previousRef.current;
       const verified = !!prev && k === prev.k + 1 && machineRef.current.phase === 'advancing';
       previousRef.current = { key, k }; genRef.current += 1;
       start(prev && k < prev.k ? 'undo' : 'entry', verified);
       if (paused) dispatch({ type: 'PAUSE', leds: optsRef.current.hintLeds });
+      else if (pauseChanged) enqueue([{ kind: 'pause', paused: false }]);
+      prevPaused.current = paused;
+      return;
     }
-    if (paused !== prevPaused.current) {
+    if (pauseChanged) {
       genRef.current += 1;
       if (paused) dispatch({ type: 'PAUSE', leds: optsRef.current.hintLeds });
       else dispatch({ type: 'RESUME' });
       prevPaused.current = paused;
     }
-  }, [key, k, paused, start, dispatch]);
+  }, [key, k, paused, start, dispatch, enqueue]);
   useEffect(() => {
     if (!enabled) return;
     for (const event of syncEvents) {

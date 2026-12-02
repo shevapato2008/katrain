@@ -23,11 +23,11 @@ describe('replayBaipuSteps —— 照 steps 播,不算规则', () => {
       step({ row: 0, col: 1, color: 'W' }),
       step({ row: 0, col: 0, color: 'B', pre_removed: [{ row: 0, col: 0 }, { row: 0, col: 1 }], requires_placement: true }),
     ];
-    expect(replayBaipuSteps(steps, 3, 9)).toEqual({ black: ['A9'], white: [], last: 'A9' });
+    expect(replayBaipuSteps(steps, 3, 9)).toEqual({ black: ['A9'], white: [], last: 'A9', numbers: { A9: '3' } });
     expect(replayBaipuMatrix(steps, 3, 9)[0].slice(0, 2)).toEqual([1, 0]);
 
     const selfCapture = [...steps, step({ row: 0, col: 0, color: 'B', requires_placement: false, removed: [{ row: 0, col: 0 }] })];
-    expect(replayBaipuSteps(selfCapture, 4, 9)).toEqual({ black: [], white: [], last: 'A9' });
+    expect(replayBaipuSteps(selfCapture, 4, 9)).toEqual({ black: [], white: [], last: 'A9', numbers: {} });
     expect(replayBaipuMatrix(selfCapture, 4, 9)[0][0]).toBe(0);
   });
 
@@ -98,6 +98,16 @@ describe('replayBaipuSteps —— 照 steps 播,不算规则', () => {
       step({ kind: 'clear', property: 'AE', removed: [{ row: 0, col: 0 }] }),
     ];
     expect(replayBaipuSteps(steps, 2, 19).last).toBe('Q16');
+  });
+
+  test('numbers 按 move/pass 顺序编号，跳过 setup 并在提子时清除', () => {
+    const steps = [
+      step({ kind: 'setup', row: 2, col: 2, color: 'B', property: 'AB' }),
+      step({ kind: 'move', row: 3, col: 15, color: 'B', property: 'B' }),
+      step({ kind: 'pass', property: 'W', color: 'W' }),
+      step({ kind: 'move', row: 15, col: 3, color: 'B', property: 'B', removed: [{ row: 3, col: 15 }] }),
+    ];
+    expect(replayBaipuSteps(steps, 4, 19).numbers).toEqual({ D4: '3' });
   });
 });
 

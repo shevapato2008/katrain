@@ -15,6 +15,7 @@ import { LED_HEX } from '../constants/ledColors';
 import { replayBaipuMatrix, replayBaipuSteps } from '../../utils/baipuReplay';
 import { GoBoardSvg } from '../shell/GoBoardSvg';
 import { colsFor, rowsFor } from '../shell/goBoard';
+import { Icon } from '../shell/icons';
 import { KioskActions, type KioskAction } from '../shell/KioskActions';
 import { KioskFold } from '../shell/KioskFold';
 import { KioskPagebar } from '../shell/KioskPagebar';
@@ -109,6 +110,7 @@ const BaipuSessionPage = ({ collect }: { collect: boolean }) => {
   const [k, setK] = useState(0);                       // 已经摆到实体盘上的手数
   const [exitOpen, setExitOpen] = useState(false);
   const [railTab, setRailTab] = useState<'moves' | 'info'>('moves');
+  const [showMoveNumbers, setShowMoveNumbers] = useState(false);
   const [undoOpen, setUndoOpen] = useState(false);
   const [resumePrompt, setResumePrompt] = useState<number | null>(null);
   const [ledOk, setLedOk] = useState<boolean | null>(null);
@@ -677,6 +679,7 @@ const BaipuSessionPage = ({ collect }: { collect: boolean }) => {
             atari={atari}
             remove={removeMarks}
             hint={hintMarks}
+            numbers={showMoveNumbers ? board.numbers : undefined}
             label={t('baipu:board_label', '摆谱盘面：圈是下一手该落的点')}
           />
           {phase === 'done' && (
@@ -871,9 +874,20 @@ const BaipuSessionPage = ({ collect }: { collect: boolean }) => {
           </div>
         </div>}
 
-        <div className="baipu-tabs" role="tablist" aria-label={t('baipu:panel_tabs', '摆谱信息')}>
-          <button type="button" role="tab" id="baipu-tab-moves" aria-controls="baipu-panel-moves" aria-selected={railTab === 'moves'} onClick={() => setRailTab('moves')}>{t('baipu:moves_tab', '着法')}</button>
-          <button type="button" role="tab" id="baipu-tab-info" aria-controls="baipu-panel-info" aria-selected={railTab === 'info'} onClick={() => setRailTab('info')}>{t('baipu:info_tab', '棋谱')}</button>
+        <div className="baipu-tabs-bar">
+          <div className="baipu-tabs" role="tablist" aria-label={t('baipu:panel_tabs', '摆谱信息')}>
+            <button type="button" role="tab" id="baipu-tab-moves" aria-controls="baipu-panel-moves" aria-selected={railTab === 'moves'} onClick={() => setRailTab('moves')}>{t('baipu:moves_tab', '着法')}</button>
+            <button type="button" role="tab" id="baipu-tab-info" aria-controls="baipu-panel-info" aria-selected={railTab === 'info'} onClick={() => setRailTab('info')}>{t('baipu:info_tab', '棋谱')}</button>
+          </div>
+          <button
+            type="button"
+            className="baipu-numbers-toggle"
+            aria-pressed={showMoveNumbers}
+            onClick={() => setShowMoveNumbers((v) => !v)}
+          >
+            <Icon name="list-numbers" />
+            {t('report:move_numbers', '手数')}
+          </button>
         </div>
         <div id="baipu-panel-moves" role="tabpanel" aria-labelledby="baipu-tab-moves" className="baipu-tab-panel" hidden={railTab !== 'moves'}>
         {/* ── 已经摆过的 ── */}

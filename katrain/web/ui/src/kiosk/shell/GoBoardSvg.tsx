@@ -222,6 +222,7 @@ export function GoBoardSvg({
           <text
             key={`nm${c}`} className={onBlack(c) ? 'num on-b' : 'num on-w'}
             x={p.x} y={p.y} data-at={c}
+            fontSize={n.length >= 3 ? 40 : undefined}
           >{n}</text>
         );
       })}

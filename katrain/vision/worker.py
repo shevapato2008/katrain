@@ -641,12 +641,39 @@ class _VisionWorkerLoop:
                         if move_result is not None:
                             row, col, color = move_result
                             if not self._game_active:
-                                # Monitor (physical tsumego): emit the confirmed move as a dict for
+                                # Monitor (physical tsumego/baipu): emit the confirmed move as a dict for
                                 # /ws/vision and advance the baseline (develop's MoveDetector no longer
                                 # self-advances) so the placed stone isn't re-detected every frame.
-                                logger.info("monitor move confirmed: (%d,%d) color=%d", row, col, color)
-                                self._emit_event(move_event(self._game_active, row, col, color))
-                                self._move_detector.force_sync(observed_board)
+                                witness_ok = True
+                                should_witness = (
+                                    raw_warped is not None
+                                    and isinstance(self._averager, FrameAverager)
+                                    and self._averager.n > 1
+                                    and len(self._averager._frames) > 1
+                                )
+                                if should_witness:
+                                    witness_min_conf = min(
+                                        self._add_threshold,
+                                        getattr(self, "_keep_threshold", self._add_threshold),
+                                    )
+                                    witness_ok, witness_conf = self._witness_cell_unaveraged(
+                                        raw_warped, row, col, color, min_conf=witness_min_conf
+                                    )
+                                    if not witness_ok:
+                                        logger.info(
+                                            "monitor move at (%d,%d) color=%d rejected by unaveraged witness "
+                                            "(conf=%.2f < %.2f)",
+                                            row,
+                                            col,
+                                            color,
+                                            witness_conf,
+                                            witness_min_conf,
+                                        )
+                                        self._averager.reset()
+                                if witness_ok:
+                                    logger.info("monitor move confirmed: (%d,%d) color=%d", row, col, color)
+                                    self._emit_event(move_event(self._game_active, row, col, color))
+                                    self._move_detector.force_sync(observed_board)
                             else:
                                 if isinstance(extractor, BoardStateExtractor):
                                     assignment = assignments.get((row, col))
@@ -1110,6 +1137,9 @@ class _VisionWorkerLoop:
                     self._move_detector.prev_board, board
                 )
                 force_rearm = bool(cmd.data.get("force_rearm"))
+                was_setup = self._sync.state == SyncState.SETUP_IN_PROGRESS or isinstance(
+                    getattr(self._sync, "_target_board", None), np.ndarray
+                )
                 self._sync.set_expected_board(
                     board,
                     expected_node_id=new_node_id,
@@ -1119,14 +1149,27 @@ class _VisionWorkerLoop:
                 node_changed = new_node_id is not None and new_node_id != prev_node_id
                 rev_changed = bool(revision and revision != prev_revision)
                 color_changed = prev_expected_color != self._expected_color
-                if node_changed or rev_changed or color_changed or (force_rearm and "recovery_id" not in cmd.data):
+                if (
+                    was_setup
+                    or node_changed
+                    or rev_changed
+                    or color_changed
+                    or (force_rearm and "recovery_id" not in cmd.data)
+                ):
                     self._move_detector.clear_candidates()
                     if getattr(self, "_conf_peak", None) is not None:
                         self._conf_peak.observe(None, {})
                     self._clear_conflict_state()
-                if node_changed or rev_changed or color_changed or force_rearm or not (unchanged and baseline_ok):
+                if (
+                    was_setup
+                    or node_changed
+                    or rev_changed
+                    or color_changed
+                    or force_rearm
+                    or not (unchanged and baseline_ok)
+                ):
                     self._clear_suppressed_pending_illegal()
-                if not (unchanged and baseline_ok):
+                if was_setup or not (unchanged and baseline_ok):
                     self._move_detector.force_sync(board)
                     self._expected_np = board
                 self._maybe_publish_status(force=True)

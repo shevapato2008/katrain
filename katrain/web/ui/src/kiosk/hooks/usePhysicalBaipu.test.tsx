@@ -79,4 +79,14 @@ describe('physical transaction IO', () => {
     expect(setupId()).not.toBe(id); calls.length = 0; unmount(); await settle();
     expect(calls).toEqual(['arm', 'pause', 'monitor']); expect(ledClear).toHaveBeenCalled();
   });
+  it('simultaneous cursor change and unpause dispatches setupMode and unpauses without aborting setup', async () => {
+    const opts = { ...base(), paused: true };
+    const { rerender } = renderHook(p => usePhysicalBaipu(p), { initialProps: opts });
+    await settle(); const pausedId = setupId(); calls.length = 0;
+    const nextStep: BaipuStep = { ...step, move_index: 1, row: 0, col: 0, color: 'W', property: 'W' };
+    rerender({ ...base(), k: 1, step: nextStep, next: { row: 0, col: 0, color: 2 }, paused: false });
+    await settle();
+    expect(calls).toEqual(['arm', 'setup', 'pause']);
+    expect(setupId()).not.toBe(pausedId);
+  });
 });

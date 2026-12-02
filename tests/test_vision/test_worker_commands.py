@@ -1658,3 +1658,224 @@ def test_scoped_expected_command_preserves_b17_token_and_carries_recovery_ack(in
     drain()
     events = w._sync.update(physical)
     assert any(e.data == {"expected_node_id": 17, "recovery_id": "restore"} for e in events)
+
+
+@pytest.mark.parametrize("kind", ["inprocess", "subprocess"])
+def test_set_expected_board_unblocks_setup_deadlock_in_monitor_mode(kind):
+    from katrain.vision.board_state import WHITE
+    from katrain.vision.gating import should_detect_moves
+    from katrain.vision.move_detector import MoveDetector
+    from katrain.vision.sync import SyncState, SyncStateMachine
+    from katrain.vision.worker import _VisionWorkerLoop
+
+    if kind == "inprocess":
+        w = _inprocess_worker()
+        drain = w._drain_commands
+    else:
+        w = _VisionWorkerLoop.__new__(_VisionWorkerLoop)
+        w._cmd_queue = queue.Queue()
+        w._running = True
+        w._bound = False
+        w._monitor = False
+        w._paused = False
+        w._move_armed = False
+        w._binding_epoch = 0
+        w._expected_revision = 0
+        w._expected_node_id = None
+        w._expected_color = None
+        w._expected_np = None
+        w._conf_peak = None
+        w._clear_conflict_state = lambda: None
+        w._clear_suppressed_pending_illegal = lambda: None
+        w._maybe_publish_status = lambda force=False: None
+        drain = w._process_commands
+
+    w._sync = SyncStateMachine()
+    w._sync.bind()
+    w._sync.confirm_pose_lock()
+    w._move_detector = MoveDetector(consistency_frames=3)
+    before = np.zeros((19, 19), dtype=int)
+    before[5, 2] = WHITE
+    w._expected_np = before.copy()
+    w._move_detector.force_sync(before)
+
+    w._cmd_queue.put(WorkerCommand(CommandType.SET_MONITOR, {"active": True}))
+    w._cmd_queue.put(
+        WorkerCommand(CommandType.ENTER_SETUP_MODE, {"target_board": before.tolist(), "setup_id": "baipu:1"})
+    )
+    drain()
+    assert w._sync.state == SyncState.SETUP_IN_PROGRESS
+
+    # Reproduce frontend witness promotion advancing without setup_complete: push expected_board + re-arm.
+    expected_after = before.copy()
+    expected_after[4, 2] = BLACK
+    w._cmd_queue.put(WorkerCommand(CommandType.SET_EXPECTED_BOARD, {"board": expected_after.tolist()}))
+    w._cmd_queue.put(WorkerCommand(CommandType.SET_MOVE_ARMED, {"armed": True}))
+    drain()
+
+    assert w._sync.state == SyncState.SYNCED
+    assert w._sync._target_board is None
+    assert np.array_equal(w._move_detector.prev_board, expected_after)
+    assert should_detect_moves(False, w._monitor, w._paused, w._move_armed, w._sync.state.value) is True
+
+    # Confirm the next move cleanly against the synced baseline.
+    observed = expected_after.copy()
+    observed[5, 3] = WHITE
+    move = None
+    for _ in range(3):
+        move = w._move_detector.detect_new_move(observed)
+    assert move == (5, 3, WHITE)
+
+
+@pytest.mark.parametrize("kind", ["inprocess", "subprocess"])
+def test_monitor_mode_rejects_unaveraged_witness_phantom(kind):
+    from katrain.vision.move_detector import MoveDetector
+    from katrain.vision.sync import SyncStateMachine
+    from katrain.vision.temporal import FrameAverager
+
+    camera = _OneFrameCamera()
+    worker = _inprocess_worker(camera) if kind == "inprocess" else _subprocess_motion_worker()
+    camera.worker = worker
+    extractor = _configure_confirmation_probe(worker, peak=0.75, count=0)
+    board = extractor.detections_to_board.return_value
+    empty = np.zeros((19, 19), dtype=int)
+    worker._move_detector = MoveDetector(consistency_frames=3)
+    worker._move_detector.force_sync(empty)
+    worker._sync = SyncStateMachine()
+    worker._sync.bind()
+    worker._sync.confirm_pose_lock()
+    worker._expected_np = empty.copy()
+    worker._bound = False
+    worker._monitor = True
+    worker._move_armed = True
+    worker._running = True
+    worker._cmd_queue = queue.Queue()
+    worker._frame_count = 0
+    worker._motion_is_stable = MagicMock(return_value=True)
+    averager = FrameAverager(n=8)
+    averager.add(np.zeros((10, 10, 3), dtype=np.uint8))
+    averager.add(np.zeros((10, 10, 3), dtype=np.uint8))
+    worker._averager = averager
+    worker._detector = MagicMock()
+    worker._detector.detect.return_value = []
+    worker._prev_observed_board = board.copy()
+    worker._last_stable_board = board.copy()
+    worker._maybe_send_preview = MagicMock()
+    worker._promote_stuck_stone = MagicMock()
+    worker._maybe_publish_status = MagicMock()
+    worker._warp_frame = MagicMock(return_value=(np.zeros((10, 10, 3), dtype=np.uint8), True))
+    worker._active_extractor = MagicMock(return_value=extractor)
+    worker._config = {"capture_fps": 100000, "use_clahe": False, "enhance": "none"}
+    worker._enhance_mode = "none"
+    worker._add_threshold = 0.5
+    worker._ae = None
+    worker._camera = camera
+    worker._overlay_lock = MagicMock()
+    worker._overlay = MagicMock()
+    worker._state_extractor = extractor
+    worker._last_detected_board = None
+    worker._consecutive_failures = 0
+    if kind == "subprocess":
+        worker._board_finder.find_focus.return_value = (np.zeros((10, 10, 3), dtype=np.uint8), True)
+        worker._witness_cell_unaveraged = MagicMock(return_value=(False, 0.0))
+    else:
+        worker._witness_cell_unaveraged_detections = MagicMock(return_value=(False, 0.0, []))
+
+    remaining = 3
+
+    def read():
+        nonlocal remaining
+        remaining -= 1
+        if remaining == 0:
+            worker._running = False
+        return np.zeros((10, 10, 3), dtype=np.uint8)
+
+    camera.read_frame = read
+    (worker._loop if kind == "inprocess" else worker._processing_loop)()
+
+    events = list(worker._event_queue.queue)
+    assert [e for e in events if isinstance(e, dict) and e.get("type") == "move_confirmed"] == []
+    assert len(averager._frames) == 0
+
+
+def test_inprocess_unbind_and_stop_monitor_clear_ref_dispute_and_monitor_ignores_stale_dispute():
+    from katrain.vision.move_detector import MoveDetector
+    from katrain.vision.sync import SyncStateMachine
+
+    w = _inprocess_worker()
+    w._ref_disputed[3, 3] = True
+    w._ref_evidence[3, 3] = 5
+    w._reference_conflict_attempted.add((3, 3))
+    w._cmd_queue.put(WorkerCommand(CommandType.UNBIND))
+    w._drain_commands()
+    assert not np.any(w._ref_disputed)
+    assert not np.any(w._ref_evidence)
+    assert w._reference_conflict_attempted == set()
+
+    w._cmd_queue.put(WorkerCommand(CommandType.SET_MONITOR, {"active": True}))
+    w._drain_commands()
+    w._ref_disputed[3, 3] = True
+    w._ref_evidence[3, 3] = 5
+    w._reference_conflict_attempted.add((3, 3))
+    w._cmd_queue.put(WorkerCommand(CommandType.SET_MONITOR, {"active": False}))
+    w._drain_commands()
+    assert not np.any(w._ref_disputed)
+    assert not np.any(w._ref_evidence)
+    assert w._reference_conflict_attempted == set()
+
+    camera = _OneFrameCamera()
+    worker = _inprocess_worker(camera)
+    camera.worker = worker
+    extractor = _configure_confirmation_probe(worker, peak=0.75, count=0)
+    board = extractor.detections_to_board.return_value
+    empty = np.zeros((19, 19), dtype=int)
+    worker._move_detector = MoveDetector(consistency_frames=3)
+    worker._move_detector.force_sync(empty)
+    worker._sync = SyncStateMachine()
+    worker._sync.bind()
+    worker._sync.confirm_pose_lock()
+    worker._expected_np = empty.copy()
+    worker._bound = False
+    worker._monitor = True
+    worker._move_armed = True
+    worker._ref_disputed[3, 3] = True  # Even if somehow dirty, monitor mode must not block on reference state.
+    worker._running = True
+    worker._cmd_queue = queue.Queue()
+    worker._frame_count = 0
+    worker._motion_is_stable = MagicMock(return_value=True)
+    worker._averager = MagicMock()
+    worker._averager.add.side_effect = lambda frame: frame
+    worker._detector = MagicMock()
+    worker._detector.detect.return_value = []
+    worker._prev_observed_board = board.copy()
+    worker._last_stable_board = board.copy()
+    worker._maybe_send_preview = MagicMock()
+    worker._promote_stuck_stone = MagicMock()
+    worker._maybe_publish_status = MagicMock()
+    worker._warp_frame = MagicMock(return_value=(np.zeros((10, 10, 3), dtype=np.uint8), True))
+    worker._active_extractor = MagicMock(return_value=extractor)
+    worker._config = {"capture_fps": 100000, "use_clahe": False, "enhance": "none"}
+    worker._enhance_mode = "none"
+    worker._add_threshold = 0.5
+    worker._ae = None
+    worker._camera = camera
+    worker._overlay_lock = MagicMock()
+    worker._overlay = MagicMock()
+    worker._state_extractor = extractor
+    worker._last_detected_board = None
+    worker._consecutive_failures = 0
+
+    remaining = 3
+
+    def read():
+        nonlocal remaining
+        remaining -= 1
+        if remaining == 0:
+            worker._running = False
+        return np.zeros((10, 10, 3), dtype=np.uint8)
+
+    camera.read_frame = read
+    worker._loop()
+
+    events = list(worker._event_queue.queue)
+    assert len([e for e in events if isinstance(e, dict) and e.get("type") == "move_confirmed"]) == 1

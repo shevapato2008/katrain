@@ -103,6 +103,7 @@ class SyncStateMachine:
         self._expected_recovery_id: str | None = None
         self._pending_recovery_id: str | None = None
         self._target_board: np.ndarray | None = None
+        self._setup_id: str | None = None
 
         # One automatic submission may temporarily own one extra, never digital authority.
         self._confirmed_move: ConfirmedMove | None = None
@@ -180,8 +181,14 @@ class SyncStateMachine:
         revision is tracked independently and acknowledged once vision observes an
         exact physical match.
         """
+        exiting_setup = self._state == SyncState.SETUP_IN_PROGRESS or self._target_board is not None
         board_changed = not np.array_equal(board, self._expected_board)
-        if board_changed or expected_node_id != self._expected_node_id or (force_rearm and recovery_id is None):
+        if (
+            exiting_setup
+            or board_changed
+            or expected_node_id != self._expected_node_id
+            or (force_rearm and recovery_id is None)
+        ):
             self.invalidate_confirmed_move()
             self._claimed_points.clear()
         elif force_rearm:
@@ -194,7 +201,18 @@ class SyncStateMachine:
                 self._claimed_points = {
                     cell for cell in self._claimed_points if cell == (owner.row, owner.col, owner.color)
                 }
-        if board_changed:
+        if exiting_setup:
+            self._target_board = None
+            self._setup_id = None
+            self._prev_expected_board = None
+            self._expected_board = board.copy()
+            self._mismatch_board = None
+            self._mismatch_count = 0
+            self._missing_since = {}
+            self._pending_captures = []
+            if self._state == SyncState.SETUP_IN_PROGRESS:
+                self._state = SyncState.SYNCED
+        elif board_changed:
             self._prev_expected_board = self._expected_board.copy()
             self._expected_board = board.copy()
             if self._state == SyncState.CAPTURE_PENDING:
@@ -309,6 +327,7 @@ class SyncStateMachine:
         self._expected_recovery_id = None
         self._pending_recovery_id = None
         self._target_board = None
+        self._setup_id = None
         self._mismatch_board = None
         self._mismatch_count = 0
         self._missing_since = {}
@@ -400,6 +419,7 @@ class SyncStateMachine:
                 )
             )
             self._target_board = None
+            self._setup_id = None
             self._expected_board = observed_board.copy()
             self._prev_expected_board = None
             self._expected_node_id = None

@@ -248,3 +248,58 @@ def test_set_expected_board_force_rearm_clears_confirmed_and_claimed_on_unchange
     sync.set_expected_board(expected, expected_node_id=10, force_rearm=True)
     assert sync.has_confirmed_move is False
     assert sync._claimed_points == set()
+
+
+class TestSetExpectedBoardExitsSetupMode:
+    def test_set_expected_board_exits_setup_in_progress_to_synced(self):
+        sync = _synced_machine()
+        target = board_with({(4, 17): BLACK})
+        sync.enter_setup_mode(target, setup_id="s:place:1")
+        assert sync.state == SyncState.SETUP_IN_PROGRESS
+        assert sync._target_board is not None
+        assert sync._setup_id == "s:place:1"
+
+        # Frontend promotes past setup and pushes next expected board.
+        next_expected = board_with({(4, 17): BLACK, (5, 2): WHITE})
+        sync.set_expected_board(next_expected)
+
+        assert sync.state == SyncState.SYNCED
+        assert sync._target_board is None
+        assert sync._setup_id is None
+        assert np.array_equal(sync._expected_board, next_expected)
+
+        events = sync.update(next_expected.copy())
+        assert all(e.type != SyncEventType.SETUP_PROGRESS for e in events)
+        assert sync.state == SyncState.SYNCED
+
+    def test_set_expected_board_with_same_board_still_exits_setup(self):
+        initial = board_with({(3, 3): BLACK})
+        sync = _synced_machine()
+        sync.set_expected_board(initial)
+        sync.update(initial.copy())
+
+        sync.enter_setup_mode(initial.copy(), setup_id="s:verify:2")
+        assert sync.state == SyncState.SETUP_IN_PROGRESS
+
+        sync.set_expected_board(initial.copy())
+        assert sync.state == SyncState.SYNCED
+        assert sync._target_board is None
+        assert sync._setup_id is None
+
+        events = sync.update(initial.copy())
+        assert events == []
+
+    def test_set_expected_board_after_board_lost_clears_setup_target(self):
+        sync = _synced_machine()
+        target = board_with({(3, 3): BLACK})
+        sync.enter_setup_mode(target, setup_id="s:entry:1")
+        sync.update(None, board_detected=False)
+        assert sync.state == SyncState.BOARD_LOST
+
+        sync.set_expected_board(target.copy())
+        assert sync._target_board is None
+        assert sync._setup_id is None
+
+        events = sync.update(target.copy(), board_detected=True)
+        assert sync.state == SyncState.SYNCED
+        assert [e.type for e in events] == [SyncEventType.BOARD_REACQUIRED, SyncEventType.SYNCED]

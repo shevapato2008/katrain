@@ -4,6 +4,7 @@ export interface BoardState {
   black: string[];
   white: string[];
   last?: string;
+  numbers: Record<string, string>;
 }
 
 /**
@@ -37,21 +38,39 @@ export function replayBaipuSteps(
   size: number,
 ): BoardState {
   const stones = new Map<string, 'B' | 'W'>();
+  const moveNumbers = new Map<string, string>();
+  let moveCount = 0;
   let last: string | undefined;
   for (let i = 0; i < stepCount && i < steps.length; i += 1) {
     const s = steps[i];
-    for (const p of s.pre_removed ?? []) stones.delete(canonToGtp(p.row, p.col, size));
-    if (s.row != null && s.col != null && s.color) {
+    for (const p of s.pre_removed ?? []) {
+      const coord = canonToGtp(p.row, p.col, size);
+      stones.delete(coord);
+      moveNumbers.delete(coord);
+    }
+    if (s.kind === 'pass') {
+      moveCount += 1;
+    } else if (s.row != null && s.col != null && s.color) {
       const coord = canonToGtp(s.row, s.col, size);
       stones.set(coord, s.color);
-      if (s.kind === 'move') last = coord;
+      if (s.kind === 'move') {
+        moveCount += 1;
+        moveNumbers.set(coord, String(moveCount));
+        last = coord;
+      } else {
+        moveNumbers.delete(coord);
+      }
     }
-    for (const p of s.removed) stones.delete(canonToGtp(p.row, p.col, size));
+    for (const p of s.removed) {
+      const coord = canonToGtp(p.row, p.col, size);
+      stones.delete(coord);
+      moveNumbers.delete(coord);
+    }
   }
   const black: string[] = [];
   const white: string[] = [];
   for (const [coord, color] of stones) (color === 'B' ? black : white).push(coord);
-  return { black, white, last };
+  return { black, white, last, numbers: Object.fromEntries(moveNumbers) };
 }
 
 /**

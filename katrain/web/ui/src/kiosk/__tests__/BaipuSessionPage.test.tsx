@@ -80,6 +80,42 @@ it('uses raw SGF professional ranks in independent spans', async () => {
   expect(screen.getByTitle('申真谞')).not.toContainElement(screen.getByText('9p'));
 });
 
+it('手数按钮按需开关棋盘上的手数号，不标待摆点且提子后清除旧手数', async () => {
+  baipuLoad.mockResolvedValue({
+    board_size: 19,
+    meta: META,
+    steps: [move(0, 3, 15, 'B'), { ...move(1, 0, 0, 'W'), removed: [{ row: 3, col: 15 }] }, move(2, 15, 3, 'B')],
+  });
+  renderPage(false);
+  await screen.findByTestId('baipu-pcard');
+  await confirmInitialEntry();
+
+  const toggle = screen.getByRole('button', { name: '手数' });
+  expect(toggle).toHaveAttribute('aria-pressed', 'false');
+  expect(document.querySelectorAll('.gob .num')).toHaveLength(0);
+
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAttribute('aria-pressed', 'true');
+  // 第 1 手还没确认落子（只是待摆点），盘上还没有任何手数号
+  expect(document.querySelectorAll('.gob .num')).toHaveLength(0);
+
+  fireEvent.click(screen.getByRole('button', { name: '确认落子' }));
+  await waitFor(() => expect(screen.getByTestId('baipu-pagebar')).toHaveTextContent('第 2 / 3 手'));
+  expect(document.querySelector('.gob .num[data-at="Q16"]')).toHaveTextContent('1');
+  expect(document.querySelector('.gob .num[data-at="A19"]')).toBeNull();
+
+  // 第 2 手提掉了第 1 手的 Q16，确认并移除后只留 2 号
+  fireEvent.click(screen.getByRole('button', { name: '确认落子' }));
+  fireEvent.click(await screen.findByRole('button', { name: '已移除 1 子' }));
+  await waitFor(() => expect(screen.getByTestId('baipu-pagebar')).toHaveTextContent('第 3 / 3 手'));
+  expect(document.querySelector('.gob .num[data-at="Q16"]')).toBeNull();
+  expect(document.querySelector('.gob .num[data-at="A19"]')).toHaveTextContent('2');
+
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAttribute('aria-pressed', 'false');
+  expect(document.querySelectorAll('.gob .num')).toHaveLength(0);
+});
+
 const renderPage = (collect = false) =>
   render(
     <MemoryRouter initialEntries={['/kiosk/baipu/session/g1']}>

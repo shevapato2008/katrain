@@ -26,7 +26,12 @@
 .baipu-layout .kiosk-rail>.pcard .clock { display:none; }
 .baipu-layout .pcard.removal { border-color:#7098ef; background:#1d2b42; }
 .baipu-layout .pcard.failed { border-color:var(--bad); }
-.baipu-tabs { display:flex; flex:none; height:48px; padding:2px; gap:2px; border:1px solid #385245; border-radius:14px; background:#10231a; box-shadow:inset 0 2px 5px #0008; }
+.baipu-tabs-bar { display:flex; align-items:stretch; flex:none; gap:8px; height:48px; }
+.baipu-tabs { display:flex; flex:1; min-width:0; height:48px; padding:2px; gap:2px; border:1px solid #385245; border-radius:14px; background:#10231a; box-shadow:inset 0 2px 5px #0008; }
+.baipu-numbers-toggle { height:48px; flex:none; padding:0 12px; display:inline-flex; align-items:center; justify-content:center; gap:6px; border:1px solid #56745e; border-radius:13px; color:var(--text); background:linear-gradient(#354d3e,#233b2c 65%,#1a2e23); box-shadow:inset 0 1px #6c8a73,0 3px 0 #0c1c12,0 4px 7px #0004; font-family:var(--font-serif); font-size:22px; white-space:nowrap; cursor:pointer; }
+.baipu-numbers-toggle svg { width:22px; height:22px; flex:none; }
+.baipu-numbers-toggle[aria-pressed="true"] { background:linear-gradient(#3b7050,#254b34); border-color:#7ccc94; color:#edf7ed; }
+.baipu-numbers-toggle:active { box-shadow:inset 0 2px 5px #06120aaa; transform:translateY(1px); }
 .baipu-tabs button { flex:1; min-width:0; min-height:44px; border:0; border-radius:11px; color:#bfd0c3; background:transparent; font-family:var(--font-serif); font-size:22px; cursor:pointer; }
 .baipu-tabs button[aria-selected="true"] { color:#edf7ed; background:#2a513a radial-gradient(ellipse at top,#ffffff24,transparent 75%); box-shadow:inset 0 1px #ffffff38,inset 0 -2px 2px #0004,0 2px 3px #0006; }
 .baipu-tab-panel { display:flex; flex-direction:column; flex:1; min-height:0; overflow:hidden; }

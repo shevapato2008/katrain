@@ -605,6 +605,7 @@ class VisionService:
                             "worker_generation": self._worker_generation,
                             "mode_generation": self._local_mode_generation,
                             "preserve_reference": preserve,
+                            "authority_versioned": session is not None,
                             "reference_candidate_enabled": self._reference_candidate_enabled
                             and not self._local_confirmation_mode,
                         },

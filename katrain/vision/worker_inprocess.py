@@ -515,6 +515,7 @@ class InProcessAdapter:
         self._observation_seq = 0
         self._binding_epoch = 0
         self._expected_revision = 0
+        self._authority_versioned = True
         # Local play keeps the camera/exposure ready, but only these bounded activities
         # are allowed through the inference gate. `_paused` remains the free-play gate.
         self._local_confirmation_mode = False
@@ -2470,8 +2471,10 @@ class InProcessAdapter:
                                             if local_window.candidate is None:
                                                 local_window.candidate = confirmed
                                         else:
-                                            if not self._monitor and not self._sync.claim_confirmed_move(
-                                                confirmed, observed_board
+                                            if (
+                                                not self._monitor
+                                                and getattr(self, "_authority_versioned", True)
+                                                and not self._sync.claim_confirmed_move(confirmed, observed_board)
                                             ):
                                                 logger.warning(
                                                     "claim_confirmed_move rejected (%d,%d) color=%d obs=%d",
@@ -2843,6 +2846,7 @@ class InProcessAdapter:
                 self._clear_reference_source()
                 self._binding_epoch = int(cmd.data.get("binding_epoch", 0))
                 self._expected_revision = 0
+                self._authority_versioned = bool(cmd.data.get("authority_versioned", True))
                 self._expected_node_id = None
                 self._expected_color = None
                 self._clear_conflict_state()
@@ -2865,6 +2869,7 @@ class InProcessAdapter:
                 self._reference_worker_generation = None
                 self._binding_epoch = 0
                 self._expected_revision = 0
+                self._authority_versioned = True
                 self._expected_node_id = None
                 self._expected_color = None
                 self._clear_conflict_state()

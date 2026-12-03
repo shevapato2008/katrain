@@ -15,7 +15,7 @@ export interface PhysicalBaipuOptions {
   /** Explicit reconciliation boundary for undo or a resolved history choice at the same cursor. */
   revision?: number;
   k: number; board: Board; step?: BaipuStep; next: NextStone | null;
-  paused: boolean; hintLeds: LedPoint[]; onMatched: () => void;
+  paused: boolean; hintLeds: LedPoint[]; hintBlink?: boolean; onMatched: () => void;
 }
 export interface PhysicalBaipuState {
   phase: BaipuPhase; reason: SetupReason | null; stage: TransactionStage | null; target: Board | null;
@@ -38,7 +38,7 @@ function transactionFor(o: PhysicalBaipuOptions): PhysicalTransaction {
     requiresPlacement: step ? step.requires_placement ?? (step.kind !== 'pass' && step.kind !== 'clear') : !!o.next };
 }
 export function usePhysicalBaipu(opts: PhysicalBaipuOptions): PhysicalBaipuState {
-  const { enabled, visionConnected, syncEvents, paused, hintLeds, k, board, step, identity, revision } = opts;
+  const { enabled, visionConnected, syncEvents, paused, hintLeds, hintBlink, k, board, step, identity, revision } = opts;
   const optsRef = useRef(opts); optsRef.current = opts;
   const machineRef = useRef<BaipuMachineState>(initialState);
   const [ui, setUi] = useState(initialState);
@@ -113,8 +113,12 @@ export function usePhysicalBaipu(opts: PhysicalBaipuOptions): PhysicalBaipuState
     previousRef.current = { key, k: o.k }; prevPaused.current = o.paused;
     const gen = genRef.current;
     queueRef.current = queueRef.current.then(async () => { if (gen === genRef.current) await API.visionMonitor(true).catch(() => {}); });
-    start('entry');
-    if (o.paused) dispatch({ type: 'PAUSE', leds: o.hintLeds });
+    if (o.paused && !o.step && !o.next) {
+      dispatch({ type: 'PAUSE', leds: o.hintLeds, blink: o.hintBlink });
+    } else {
+      start('entry');
+      if (o.paused) dispatch({ type: 'PAUSE', leds: o.hintLeds, blink: o.hintBlink });
+    }
     return () => {
       activeRef.current = false; genRef.current += 1;
       window.clearTimeout(relightTimer.current);
@@ -138,17 +142,22 @@ export function usePhysicalBaipu(opts: PhysicalBaipuOptions): PhysicalBaipuState
     const pauseChanged = paused !== prevPaused.current;
     if (keyChanged) {
       const prev = previousRef.current;
-      const verified = !!prev && k === prev.k + 1 && machineRef.current.phase === 'advancing';
+      const verified = !paused && !!prev && k === prev.k + 1 && machineRef.current.phase === 'advancing';
       previousRef.current = { key, k }; genRef.current += 1;
+      if (paused && !optsRef.current.step && !optsRef.current.next) {
+        dispatch({ type: 'PAUSE', leds: optsRef.current.hintLeds, blink: optsRef.current.hintBlink });
+        prevPaused.current = paused;
+        return;
+      }
       start(prev && k < prev.k ? 'undo' : 'entry', verified);
-      if (paused) dispatch({ type: 'PAUSE', leds: optsRef.current.hintLeds });
+      if (paused) dispatch({ type: 'PAUSE', leds: optsRef.current.hintLeds, blink: optsRef.current.hintBlink });
       else if (pauseChanged) enqueue([{ kind: 'pause', paused: false }]);
       prevPaused.current = paused;
       return;
     }
     if (pauseChanged) {
       genRef.current += 1;
-      if (paused) dispatch({ type: 'PAUSE', leds: optsRef.current.hintLeds });
+      if (paused) dispatch({ type: 'PAUSE', leds: optsRef.current.hintLeds, blink: optsRef.current.hintBlink });
       else dispatch({ type: 'RESUME' });
       prevPaused.current = paused;
     }
@@ -173,9 +182,12 @@ export function usePhysicalBaipu(opts: PhysicalBaipuOptions): PhysicalBaipuState
     const id = window.setInterval(() => { if (blinkRef.current.length) { blinkOn.current = !blinkOn.current; void renderLeds(); } }, BLINK_MS);
     return () => window.clearInterval(id);
   }, [enabled, renderLeds]);
-  const hintKey = JSON.stringify(hintLeds);
+  const hintKey = JSON.stringify([hintLeds, hintBlink ?? true]);
   useEffect(() => {
-    if (activeRef.current && optsRef.current.paused) enqueue([{ kind: 'leds', steady: [], blink: optsRef.current.hintLeds }]);
+    if (activeRef.current && optsRef.current.paused) {
+      const blink = optsRef.current.hintBlink !== false;
+      enqueue([{ kind: 'leds', steady: blink ? [] : optsRef.current.hintLeds, blink: blink ? optsRef.current.hintLeds : [] }]);
+    }
   }, [hintKey, enqueue]);
   useEffect(() => {
     setStuck(false);

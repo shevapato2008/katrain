@@ -1,14 +1,88 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { BaipuLoadResponse } from '../../api/baipuApi';
+import type { GeometryStatus } from '../../api/geometryApi';
+import { REPORT_HINT_LED_COLORS } from '../../api/ledApi';
 import type { KifuAlbumDetail, VerifiedAnalysisParameters } from '../../types/kifu';
 import type { MoveAnalysis } from '../../types/live';
+import { GeometryProvider } from '../context/GeometryContext';
+import { VisionProvider } from '../context/VisionContext';
 import KifuReportDetailPage from './KifuReportDetailPage';
 
-const mocks = vi.hoisted(() => ({ getAlbum: vi.fn(), navigate: vi.fn(), board: {} as Record<string, unknown> }));
+const mocks = vi.hoisted(() => ({
+  getAlbum: vi.fn(),
+  navigate: vi.fn(),
+  board: {} as Record<string, unknown>,
+  hintShow: vi.fn().mockResolvedValue({ ok: true }),
+  hintDismiss: vi.fn().mockResolvedValue({ ok: true }),
+  visionStatus: vi.fn(),
+  visionMonitor: vi.fn().mockResolvedValue(undefined),
+  visionSetupMode: vi.fn().mockResolvedValue(undefined),
+  visionMoveDetection: vi.fn().mockResolvedValue(undefined),
+  visionExpectedBoard: vi.fn().mockResolvedValue(undefined),
+  visionPause: vi.fn().mockResolvedValue(undefined),
+  visionBind: vi.fn().mockResolvedValue(undefined),
+  visionUnbind: vi.fn().mockResolvedValue(undefined),
+  baipuLoad: vi.fn(),
+  ledPoints: vi.fn().mockResolvedValue({ ok: true, connected: true, shown_at: null, errors: [] }),
+  ledClear: vi.fn().mockResolvedValue({ ok: true, connected: true, shown_at: null, errors: [] }),
+  geometryStatus: vi.fn(),
+}));
 vi.mock('react-router-dom', async (original) => ({ ...(await original<typeof import('react-router-dom')>()), useNavigate: () => mocks.navigate }));
 vi.mock('../../context/AuthContext', () => ({ useAuth: () => ({ isLoading: false, isGuest: false, identityKey: 'kifu-detail-owner', token: 'test-token', isAuthenticated: true }) }));
 vi.mock('../../api/kifuApi', () => ({ KifuAPI: { getAlbum: mocks.getAlbum } }));
+vi.mock('../../utils/websocketUrl', () => ({ websocketUrl: (path: string) => path }));
+vi.mock('../../api', async (original) => {
+  const actual = await original<typeof import('../../api')>();
+  return {
+    ...actual,
+    API: {
+      ...actual.API,
+      hintShow: (...args: unknown[]) => mocks.hintShow(...args),
+      hintDismiss: (...args: unknown[]) => mocks.hintDismiss(...args),
+      visionStatus: (...args: unknown[]) => mocks.visionStatus(...args),
+      visionMonitor: (...args: unknown[]) => mocks.visionMonitor(...args),
+      visionSetupMode: (...args: unknown[]) => mocks.visionSetupMode(...args),
+      visionMoveDetection: (...args: unknown[]) => mocks.visionMoveDetection(...args),
+      visionExpectedBoard: (...args: unknown[]) => mocks.visionExpectedBoard(...args),
+      visionPause: (...args: unknown[]) => mocks.visionPause(...args),
+      visionBind: (...args: unknown[]) => mocks.visionBind(...args),
+      visionUnbind: (...args: unknown[]) => mocks.visionUnbind(...args),
+    },
+  };
+});
+vi.mock('../../api/baipuApi', async (original) => {
+  const actual = await original<typeof import('../../api/baipuApi')>();
+  return {
+    ...actual,
+    BaipuAPI: {
+      ...actual.BaipuAPI,
+      load: (...args: unknown[]) => mocks.baipuLoad(...args),
+    },
+  };
+});
+vi.mock('../../api/ledApi', async (original) => {
+  const actual = await original<typeof import('../../api/ledApi')>();
+  return {
+    ...actual,
+    LedAPI: {
+      ...actual.LedAPI,
+      points: (...args: unknown[]) => mocks.ledPoints(...args),
+      clear: (...args: unknown[]) => mocks.ledClear(...args),
+    },
+  };
+});
+vi.mock('../../api/geometryApi', async (original) => {
+  const actual = await original<typeof import('../../api/geometryApi')>();
+  return {
+    ...actual,
+    GeometryAPI: {
+      ...actual.GeometryAPI,
+      status: (...args: unknown[]) => mocks.geometryStatus(...args),
+    },
+  };
+});
 const candidate = { move: 'Q10', visits: 800, winrate: 0.64, score_lead: 4.1, prior: 0.5, pv: ['Q10', 'D10'], psv: 1 };
 const analysis: MoveAnalysis = {
   match_id: '7', move_number: 0, move: null, player: null, winrate: 0.6, score_lead: 3,
@@ -219,17 +293,204 @@ describe('职业报告固定右栏', () => {
 });
 
 
-it('报告的实体盘入口携带原始 SGF 和报告返回地址', async () => {
-  renderPage(); await loaded();
-  expect(screen.queryByRole('button', { name: '清空' })).toBeNull();
-  fireEvent.click(screen.getByRole('button', { name: '实体盘' }));
-  expect(mocks.navigate).toHaveBeenCalledWith('/kiosk/baipu/session/kifu_7', {
-    state: expect.objectContaining({ sgf: album.sgf_content, backTo: '/kiosk/kifu/7', backLabel: '报告' }),
-  });
-});
+describe('职业报告内联实体盘', () => {
+  class FakeSocket {
+    static instances: FakeSocket[] = [];
+    onopen: (() => void) | null = null;
+    onclose: (() => void) | null = null;
+    onmessage: ((event: { data: string }) => void) | null = null;
+    onerror: ((err: unknown) => void) | null = null;
+    close = vi.fn();
+    constructor() { FakeSocket.instances.push(this); }
+  }
 
-it('非19路报告不能进入实体盘摆谱', async () => {
-  mocks.getAlbum.mockResolvedValue({ ...album, board_size: 9, sgf_content: '(;SZ[9];B[dd])' });
-  renderPage(); await loaded();
-  expect(screen.getByRole('button', { name: '实体盘' })).toBeDisabled();
+  function renderWithHardware() {
+    return render(
+      <MemoryRouter initialEntries={['/kiosk/kifu/7']}>
+        <VisionProvider>
+          <GeometryProvider>
+            <Routes>
+              <Route path="/kiosk/kifu/:kifuId" element={<KifuReportDetailPage />} />
+            </Routes>
+          </GeometryProvider>
+        </VisionProvider>
+      </MemoryRouter>,
+    );
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    FakeSocket.instances = [];
+    vi.stubGlobal('WebSocket', FakeSocket);
+    mocks.getAlbum.mockResolvedValue(album);
+    analysisByMove = { 0: analysis };
+    analysisFailed = false;
+    analysisParameters = null;
+    parametersValid = undefined;
+    analysisCompleted = true;
+    mocks.hintShow.mockClear();
+    mocks.hintDismiss.mockClear();
+    mocks.ledPoints.mockClear().mockResolvedValue({ ok: true, connected: true, shown_at: null, errors: [] });
+    mocks.ledClear.mockClear().mockResolvedValue({ ok: true, connected: true, shown_at: null, errors: [] });
+    mocks.visionMonitor.mockClear().mockResolvedValue(undefined);
+    mocks.visionSetupMode.mockClear().mockResolvedValue(undefined);
+    mocks.visionMoveDetection.mockClear().mockResolvedValue(undefined);
+    mocks.visionExpectedBoard.mockClear().mockResolvedValue(undefined);
+    mocks.visionPause.mockClear().mockResolvedValue(undefined);
+    mocks.visionStatus.mockResolvedValue({
+      enabled: true,
+      camera_connected: true,
+      pose_locked: true,
+      sync_state: 'idle',
+      bound_session_id: null,
+      recognition_ready: true,
+      led_connected: true,
+    });
+    mocks.geometryStatus.mockResolvedValue({
+      phase: 'ready',
+      session_calibrated: true,
+      last_valid: true,
+      capabilities: { camera_ready: true, led_ready: true, geometry_ready: true },
+    } satisfies GeometryStatus);
+    mocks.baipuLoad.mockResolvedValue({
+      board_size: 19,
+      total_steps: 4,
+      steps: [
+        { kind: 'setup', move_index: 0, property: 'AB', row: 15, col: 3, color: 'B', removed: [], board_hash: 's1' },
+        { kind: 'setup', move_index: 0, property: 'AB', row: 3, col: 15, color: 'B', removed: [], board_hash: 's2' },
+        { kind: 'move', move_index: 0, property: 'W', row: 15, col: 3, color: 'W', removed: [], board_hash: 'm1' },
+        { kind: 'move', move_index: 1, property: 'B', row: 3, col: 15, color: 'B', removed: [], board_hash: 'm2' },
+      ],
+    } satisfies BaipuLoadResponse);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('实体盘关闭时切换支招仅在电子盘生效，绝不触发硬件提示或LED', async () => {
+    renderPage(); await loaded();
+    expect(mocks.board.showAiMarkers).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: '支招' }));
+    expect(mocks.board.showAiMarkers).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: '支招' }));
+    expect(mocks.board.showAiMarkers).toBe(true);
+    expect(mocks.hintShow).not.toHaveBeenCalled();
+    expect(mocks.hintDismiss).not.toHaveBeenCalled();
+    expect(mocks.ledPoints).not.toHaveBeenCalled();
+    expect(mocks.ledClear).not.toHaveBeenCalled();
+    expect(FakeSocket.instances).toHaveLength(0);
+  });
+
+  it('点击实体盘留在报告页、重置默认支招并回到第0手、禁用播放', async () => {
+    analysisByMove = { 0: analysis, 2: { ...analysis, move_number: 2 } };
+    renderPage(); await loaded();
+    expect(screen.getByTestId('kifu-report-movenav')).toHaveTextContent('2/2 手');
+    expect(mocks.board.showAiMarkers).toBe(true);
+    expect(screen.getByLabelText('播放')).toBeEnabled();
+
+    const physicalBtn = screen.getByRole('button', { name: '实体盘' });
+    fireEvent.click(physicalBtn);
+    await waitFor(() => expect(mocks.baipuLoad).toHaveBeenCalledWith({ sgf: album.sgf_content }));
+    expect(mocks.navigate).not.toHaveBeenCalled();
+    expect(physicalBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: '支招' })).toHaveAttribute('aria-pressed', 'false');
+    expect(mocks.board.showAiMarkers).toBe(false);
+    expect(screen.getByTestId('kifu-report-movenav')).toHaveTextContent('0/2 手');
+    expect(screen.getByLabelText('播放')).toBeDisabled();
+  });
+
+  it('非19路报告不能进入实体盘摆谱', async () => {
+    mocks.getAlbum.mockResolvedValue({ ...album, board_size: 9, sgf_content: '(;SZ[9];B[dd])' });
+    renderPage(); await loaded();
+    expect(screen.getByRole('button', { name: '实体盘' })).toBeDisabled();
+  });
+
+  it('串联真实物理摆谱、推进游标、支招稳态彩虹灯与关闭清灯', async () => {
+    const move1Analysis: MoveAnalysis = {
+      ...analysis,
+      move_number: 1,
+      top_moves: [
+        { ...candidate, move: 'Q10' },
+        { ...candidate, move: 'D10', visits: 400 },
+      ],
+    };
+    analysisByMove = { 0: analysis, 1: move1Analysis, 2: { ...analysis, move_number: 2 } };
+
+    renderWithHardware();
+    await loaded();
+    await waitFor(() => expect(mocks.geometryStatus).toHaveBeenCalled());
+    await waitFor(() => expect(mocks.visionStatus).toHaveBeenCalled());
+
+    fireEvent.click(screen.getByRole('button', { name: '实体盘' }));
+    expect(mocks.navigate).not.toHaveBeenCalled();
+    expect(mocks.board.showAiMarkers).toBe(false);
+    expect(screen.getByTestId('kifu-report-movenav')).toHaveTextContent('0/2 手');
+    expect(screen.getByLabelText('播放')).toBeDisabled();
+
+    await waitFor(() => expect(mocks.baipuLoad).toHaveBeenCalledWith({ sgf: album.sgf_content }));
+    await waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
+    act(() => { FakeSocket.instances[0].onopen?.(); });
+    await waitFor(() => expect(mocks.visionSetupMode).toHaveBeenCalledTimes(1));
+
+    const setupId0 = mocks.visionSetupMode.mock.calls[0][1] as string;
+    act(() => {
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'setup_complete', data: { setup_id: setupId0 } }) });
+    });
+    await waitFor(() => expect(mocks.ledPoints).toHaveBeenLastCalledWith([
+      { row: 15, col: 3, color: 'white' },
+    ]));
+
+    // Confirm move 1 -> cursor advances 0 -> 1
+    act(() => {
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'move_confirmed', data: { row: 15, col: 3, color: 2 } }) });
+    });
+    await waitFor(() => expect(screen.getByTestId('kifu-report-movenav')).toHaveTextContent('1/2 手'));
+    await waitFor(() => expect(mocks.ledPoints).toHaveBeenLastCalledWith([
+      { row: 3, col: 15, color: 'black' },
+    ]));
+
+    // Open 支招 at move 1 -> pauses recognition and lights steady rainbow LEDs
+    mocks.visionMoveDetection.mockClear();
+    mocks.visionPause.mockClear();
+    mocks.ledPoints.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: '支招' }));
+    await waitFor(() => expect(mocks.visionMoveDetection).toHaveBeenCalledWith(false));
+    await waitFor(() => expect(mocks.visionPause).toHaveBeenCalledWith(true));
+    await waitFor(() => expect(mocks.ledPoints).toHaveBeenCalledWith([
+      { row: 9, col: 15, color: REPORT_HINT_LED_COLORS[0] },
+      { row: 9, col: 3, color: REPORT_HINT_LED_COLORS[1] },
+    ]));
+    expect(screen.queryByTestId('report-physical-notice')).toBeNull();
+
+    // Close 支招 -> resumes recognition and re-lights step 2 guide LED
+    mocks.visionSetupMode.mockClear();
+    mocks.visionPause.mockClear();
+    mocks.ledPoints.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: '支招' }));
+    await waitFor(() => expect(mocks.visionSetupMode).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mocks.visionPause).toHaveBeenCalledWith(false));
+    const restoreSetupId = mocks.visionSetupMode.mock.calls[0][1] as string;
+    act(() => {
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'setup_complete', data: { setup_id: restoreSetupId } }) });
+    });
+    await waitFor(() => expect(mocks.ledPoints).toHaveBeenLastCalledWith([
+      { row: 3, col: 15, color: 'black' },
+    ]));
+
+    // Confirm move 2 -> cursor advances 1 -> 2
+    act(() => {
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'move_confirmed', data: { row: 3, col: 15, color: 1 } }) });
+    });
+    await waitFor(() => expect(screen.getByTestId('kifu-report-movenav')).toHaveTextContent('2/2 手'));
+
+    // Close 实体盘 -> clears LEDs and stays on report page
+    mocks.ledClear.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: '实体盘' }));
+    expect(screen.getByRole('button', { name: '实体盘' })).toHaveAttribute('aria-pressed', 'false');
+    await waitFor(() => expect(mocks.ledClear).toHaveBeenCalled());
+    expect(screen.getByTestId('kifu-report-movenav')).toHaveTextContent('2/2 手');
+    expect(mocks.navigate).not.toHaveBeenCalled();
+  });
 });

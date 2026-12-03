@@ -34,7 +34,7 @@ export type MachineEvent =
   | { type: 'MOVE_CONFIRMED'; row: number; col: number; color: number }
   | { type: 'MOVE_PENDING'; row: number; col: number }
   | { type: 'RECHECK' } | { type: 'RELIGHT' }
-  | { type: 'PAUSE'; leds: LedPoint[] } | { type: 'RESUME' } | { type: 'STOP' };
+  | { type: 'PAUSE'; leds: LedPoint[]; blink?: boolean } | { type: 'RESUME' } | { type: 'STOP' };
 export const initialState: BaipuMachineState = {
   phase: 'off', reason: null, stage: null, target: null, next: null, transaction: null,
   id: '', setupId: null, setupSerial: 0, missing: [], extra: [], wrong: null,
@@ -126,10 +126,17 @@ export function reduce(s: BaipuMachineState, e: MachineEvent): { state: BaipuMac
       if (s.phase === 'setup' && s.target && s.stage && s.reason) return setup(s, s.stage, s.target, s.reason);
       if (s.phase === 'await' && s.transaction) return setup(s, 'place', s.transaction.cleared, 'verify');
       return none(s);
-    case 'PAUSE':
-      return { state: { ...s, phase: 'paused', setupId: null }, commands: [
-        { kind: 'armMoves', armed: false }, { kind: 'pause', paused: true }, { kind: 'leds', steady: [], blink: e.leds },
-      ] };
+    case 'PAUSE': {
+      const blink = e.blink !== false;
+      return {
+        state: { ...s, phase: 'paused', setupId: null },
+        commands: [
+          { kind: 'armMoves', armed: false },
+          { kind: 'pause', paused: true },
+          { kind: 'leds', steady: blink ? [] : e.leds, blink: blink ? e.leds : [] },
+        ],
+      };
+    }
     case 'RESUME': {
       if (s.phase !== 'paused' || !s.transaction) return none(s);
       const r = setup(s, 'entry', s.transaction.before, 'restore');

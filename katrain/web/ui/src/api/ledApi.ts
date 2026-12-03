@@ -7,7 +7,17 @@ const API_BASE = '/api/v1/led';
 
 // 'flash' = bright white, meant to BLINK (client-driven) — used for a wrong/extra stone whose LED
 // sits occluded directly under it; the blink + max brightness leak around the stone's base.
-export type LedColor = 'black' | 'white' | 'remove' | 'hint' | 'flash';
+export const REPORT_HINT_LED_COLORS = [
+  'red',
+  'hint_orange',
+  'hint_yellow',
+  'green',
+  'hint_cyan',
+  'hint_blue',
+  'hint_violet',
+] as const;
+export type ReportHintLedColor = typeof REPORT_HINT_LED_COLORS[number];
+export type LedColor = 'black' | 'white' | 'remove' | 'hint' | 'flash' | ReportHintLedColor;
 
 export interface LedResult {
   ok: boolean;

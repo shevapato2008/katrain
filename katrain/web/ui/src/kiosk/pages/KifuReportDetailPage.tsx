@@ -1,6 +1,5 @@
-import { usePhysicalReportHint } from '../hooks/usePhysicalHint';
 import { interpolate } from '../utils/interpolate';
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 
 import { KifuAPI } from '../../api/kifuApi';
@@ -19,7 +18,9 @@ import { useTranslation } from '../../hooks/useTranslation';
 import LiveBoard from '../../components/live/LiveBoard';
 import { kioskReportCandidates } from '../../features/analysis/kioskCandidates';
 import { reportPlayerToMove } from '../../utils/reportPlayer';
-import PhysicalBoardButton from '../components/PhysicalBoardButton';
+import GeometryCalibrationScreen from '../components/vision/GeometryCalibrationScreen';
+import { useReportPhysicalBoard } from '../hooks/useReportPhysicalBoard';
+import { PhysicalBoardIcon } from '../shell/PhysicalBoardIcon';
 import { ReportAnalysisRail } from '../components/report/ReportAnalysisRail';
 import KioskReportPlayback from '../components/report/KioskReportPlayback';
 import { colsFor, rowsFor } from '../shell/goBoard';
@@ -39,7 +40,6 @@ export default function KifuReportDetailPage() {
   const [reload, setReload] = useState(0);
   const [variation, setVariation] = useState<{ id: number | null; position: number; move: string } | null>(null);
   const [showAiMarkers, setShowAiMarkers] = useState(true);
-  const [explicitHintAlbum, setExplicitHintAlbum] = useState<number | null>(null);
   const [showMoveNumbers, setShowMoveNumbers] = useState(true);
   const [showTerritory, setShowTerritory] = useState(false);
   const [tryMoveMode, setTryMoveMode] = useState(false);
@@ -54,11 +54,11 @@ export default function KifuReportDetailPage() {
   const defaultRulesSource = kifuDefaultRulesSource(analysisParameters, t);
   const frontier = Math.max(0, ...Object.keys(analysisByMove).map(Number));
   const cursor = selectedPosition?.id === id ? selectedPosition.move : frontier;
-  const selectMove = (move: number) => {
+  const selectMove = useCallback((move: number) => {
     if (id !== null) setSelectedPosition({ id, move });
     setTryMoves([]);
     setVariation(null);
-  };
+  }, [id]);
 
   useEffect(() => {
     if (id === null) return;
@@ -99,15 +99,43 @@ export default function KifuReportDetailPage() {
   })), [detail, analysisByMove]);
   const activeMove = variation?.id === id && variation.position === at
     && currentAnalysis?.top_moves.some((move) => move.move === variation.move) ? variation.move : null;
-  usePhysicalReportHint('professional', id, at,
-    id != null && explicitHintAlbum === id && showAiMarkers && detail?.status === 'completed'
-      && !!parsed && candidates.ranked.length > 0 && !tryMoveMode && !activeMove);
+  const physical = useReportPhysicalBoard({
+    identity: id != null ? `kifu:${id}` : 'kifu:none',
+    sgf: parsed ? album?.sgf_content : undefined,
+    boardSize,
+    currentMove: at,
+    onMoveChange: selectMove,
+    showAiMarkers,
+    tryMoveMode,
+    activeMove,
+    rankedCandidates: candidates.ranked,
+    onEnterPhysical: () => {
+      if (id !== null) setSelectedPosition({ id, move: 0 });
+      setShowAiMarkers(false);
+      setTryMoveMode(false);
+      setTryMoves([]);
+      setVariation(null);
+    },
+  });
   const pvMoves = currentAnalysis?.top_moves.find((move) => move.move === activeMove)?.pv ?? null;
   useEffect(() => { setTryMoveMode(false); setTryMoves([]); setVariation(null); }, [id]);
   useEffect(() => { setTryMoves([]); setVariation(null); }, [at]);
   const retryLoad = () => setReload((value) => value + 1);
   const status = kifuAnalysisStatus(detail, analysisError, t);
   const title = album ? album.display_event ?? album.event ?? t('kifu:report_title', '职业棋局报告') : t('kifu:report_title', '职业棋局报告');
+
+  if (album && parsed && physical.needsCalibration) {
+    return (
+      <GeometryCalibrationScreen
+        t={t}
+        backLabel={t('report:back_report', '返回报告')}
+        onBack={physical.disable}
+        title={t('vision:guard_title', '先标定棋盘')}
+        sub={t('baipu:guard_sub_camera', '摆谱识子要先让摄像头看清盘面')}
+        requireRecognition
+      />
+    );
+  }
 
   return (
     <div className="kiosk-layout-a report-analysis-layout" data-testid="kifu-report-detail-page">
@@ -175,6 +203,7 @@ export default function KifuReportDetailPage() {
             <span>{detail?.requested_visits != null ? interpolate(t("{requested_visits} visits · {move_count} {value3}", "{requested_visits} visits · {move_count} {value3}"), { requested_visits: detail.requested_visits, move_count: album.move_count, value3: t('kifu:moves_unit', '手') }) : '—'}</span>
           </div>)}
           statusVisible={detail?.status !== 'completed' || !kifuAnalysisParametersValid(detail) || detail.moves.length === 0 || analysisError}
+          physicalStatus={physical.statusLabel}
           metadata={(<div className="report-analysis-rail__status" data-testid="kifu-report-metadata">
             <span>{album.result ? translateResult(album.result, t, analysisParameters?.rules ?? album.rules) : '—'}</span>
             <span>{kifuRulesLabel(eventRules, t, analysisParameters)}</span><span>{t('report:komi_label', '贴目')} {analysisParameters?.komi ?? album.komi ?? '—'}</span>
@@ -198,8 +227,17 @@ export default function KifuReportDetailPage() {
           actions={(<>
             <button type="button" aria-pressed={tryMoveMode} onClick={() => { setTryMoveMode((value) => !value); setTryMoves([]); setVariation(null); }}><Icon name="hand-pointing" />{t('report:try', '试下')}</button>
             <button type="button" aria-pressed={showTerritory} disabled={!currentAnalysis?.ownership} onClick={() => setShowTerritory((value) => !value)}><Icon name="map-trifold" />{t('report:territory', '领地')}</button>
-            <button type="button" aria-pressed={showAiMarkers} onClick={() => { setExplicitHintAlbum(!showAiMarkers ? id : null); setShowAiMarkers(!showAiMarkers); }}><Icon name="lightbulb" />{t('Advice', '支招')}</button>
-            <PhysicalBoardButton source={`kifu_${album.id}`} name={title} sgf={album.sgf_content} boardSize={boardSize} />
+            <button type="button" aria-pressed={showAiMarkers} onClick={() => setShowAiMarkers(!showAiMarkers)}><Icon name="lightbulb" />{t('Advice', '支招')}</button>
+            <button
+              type="button"
+              className="physical-board-button"
+              aria-pressed={physical.enabled}
+              disabled={physical.disabled}
+              title={physical.disabledReason}
+              onClick={physical.toggle}
+            >
+              <PhysicalBoardIcon />{t('report:physical_board_short', '实体盘')}
+            </button>
           </>)}
           toggles={(<>
             <button type="button" aria-pressed={showMoveNumbers} onClick={() => setShowMoveNumbers((value) => !value)}><Icon name="list-numbers" />{t('report:move_numbers', '手数')}</button>
@@ -209,10 +247,20 @@ export default function KifuReportDetailPage() {
           notices={(<>
             {analysisError && <p className="rverr" role="status">{t('kifu:analysis_read_error', '分析状态暂时无法读取')}<button type="button" onClick={() => navigate(0)}>{t('report:retry_load', '重试加载')}</button></p>}
             {(detail?.status === 'failed' || detail?.status === 'rules_unresolved') && <p className="rverr" role="status">{detail.parameter_error?.message || detail.error_message || status}</p>}
+            {physical.notice && (
+              <p className="rverr" role="status" data-testid="report-physical-notice" data-kind={physical.notice.kind}>
+                {physical.notice.message}
+                {physical.notice.canRelight && (
+                  <button type="button" className="kiosk-btn kiosk-btn--pill" onClick={physical.relight}>
+                    {t('report:physical_relight', '重亮灯')}
+                  </button>
+                )}
+              </p>
+            )}
             {tryMoveMode && tryMoves.length > 0 && <p className="rverr" role="status" data-testid="kifu-report-try">{tryMoves.join(' → ')}</p>}
             {activeMove && <p className="rverr" role="status" data-testid="kifu-report-variation">{t('report:variation_preview', '变化预览 · 点击棋盘关闭')}<button type="button" onClick={() => setVariation(null)}>{t('report:clear_variation', '清除变化')}</button></p>}
           </>)}
-          navigation={<KioskReportPlayback testId="kifu-report-movenav" currentMove={at} totalMoves={totalMoves} onMoveChange={selectMove} />}
+          navigation={<KioskReportPlayback testId="kifu-report-movenav" currentMove={at} totalMoves={totalMoves} onMoveChange={selectMove} autoPlayDisabled={physical.enabled} />}
         />
       )}
     </div>

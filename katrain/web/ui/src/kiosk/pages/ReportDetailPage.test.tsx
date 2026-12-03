@@ -1,12 +1,17 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { StrictMode } from 'react';
+import { StrictMode, type ReactNode } from 'react';
 import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { ThemeProvider } from '@mui/material';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { BaipuLoadResponse } from '../../api/baipuApi';
+import type { GeometryStatus } from '../../api/geometryApi';
+import { REPORT_HINT_LED_COLORS } from '../../api/ledApi';
 import type { ReportTaskMove, ReportTaskSummary } from '../../api/reportApi';
 import type { UserGameDetail } from '../../api/userGamesApi';
 import type { MoveAnalysis } from '../../types/live';
+import { GeometryProvider } from '../context/GeometryContext';
+import { VisionProvider } from '../context/VisionContext';
 import { kioskTheme } from '../theme';
 
 const navigate = vi.fn();
@@ -18,6 +23,22 @@ const getMoves = vi.fn();
 const getGame = vi.fn();
 const setCurrentMove = vi.fn();
 const playSound = vi.fn();
+const hardwareMocks = vi.hoisted(() => ({
+  hintShow: vi.fn().mockResolvedValue({ ok: true }),
+  hintDismiss: vi.fn().mockResolvedValue({ ok: true }),
+  visionStatus: vi.fn(),
+  visionMonitor: vi.fn().mockResolvedValue(undefined),
+  visionSetupMode: vi.fn().mockResolvedValue(undefined),
+  visionMoveDetection: vi.fn().mockResolvedValue(undefined),
+  visionExpectedBoard: vi.fn().mockResolvedValue(undefined),
+  visionPause: vi.fn().mockResolvedValue(undefined),
+  visionBind: vi.fn().mockResolvedValue(undefined),
+  visionUnbind: vi.fn().mockResolvedValue(undefined),
+  baipuLoad: vi.fn(),
+  ledPoints: vi.fn().mockResolvedValue({ ok: true, connected: true, shown_at: null, errors: [] }),
+  ledClear: vi.fn().mockResolvedValue({ ok: true, connected: true, shown_at: null, errors: [] }),
+  geometryStatus: vi.fn(),
+}));
 let auth: { token: string | null; isAuthenticated: boolean; isLoading: boolean; isGuest: boolean; identityKey: string | null } = { token: 'token', isAuthenticated: true, isLoading: false, isGuest: false, identityKey: 'report-owner' };
 let detail: ReturnType<typeof baseDetail>;
 let boardProps: Record<string, unknown> = {};
@@ -48,6 +69,57 @@ vi.mock('../../api/userGamesApi', async (original) => ({
   UserGamesAPI: { get: (...args: unknown[]) => getGame(...args) },
 }));
 vi.mock('../../hooks/useSound', () => ({ useSound: () => ({ play: playSound }) }));
+vi.mock('../../utils/websocketUrl', () => ({ websocketUrl: (path: string) => path }));
+vi.mock('../../api', async (original) => {
+  const actual = await original<typeof import('../../api')>();
+  return {
+    ...actual,
+    API: {
+      ...actual.API,
+      hintShow: (...args: unknown[]) => hardwareMocks.hintShow(...args),
+      hintDismiss: (...args: unknown[]) => hardwareMocks.hintDismiss(...args),
+      visionStatus: (...args: unknown[]) => hardwareMocks.visionStatus(...args),
+      visionMonitor: (...args: unknown[]) => hardwareMocks.visionMonitor(...args),
+      visionSetupMode: (...args: unknown[]) => hardwareMocks.visionSetupMode(...args),
+      visionMoveDetection: (...args: unknown[]) => hardwareMocks.visionMoveDetection(...args),
+      visionExpectedBoard: (...args: unknown[]) => hardwareMocks.visionExpectedBoard(...args),
+      visionPause: (...args: unknown[]) => hardwareMocks.visionPause(...args),
+      visionBind: (...args: unknown[]) => hardwareMocks.visionBind(...args),
+      visionUnbind: (...args: unknown[]) => hardwareMocks.visionUnbind(...args),
+    },
+  };
+});
+vi.mock('../../api/baipuApi', async (original) => {
+  const actual = await original<typeof import('../../api/baipuApi')>();
+  return {
+    ...actual,
+    BaipuAPI: {
+      ...actual.BaipuAPI,
+      load: (...args: unknown[]) => hardwareMocks.baipuLoad(...args),
+    },
+  };
+});
+vi.mock('../../api/ledApi', async (original) => {
+  const actual = await original<typeof import('../../api/ledApi')>();
+  return {
+    ...actual,
+    LedAPI: {
+      ...actual.LedAPI,
+      points: (...args: unknown[]) => hardwareMocks.ledPoints(...args),
+      clear: (...args: unknown[]) => hardwareMocks.ledClear(...args),
+    },
+  };
+});
+vi.mock('../../api/geometryApi', async (original) => {
+  const actual = await original<typeof import('../../api/geometryApi')>();
+  return {
+    ...actual,
+    GeometryAPI: {
+      ...actual.GeometryAPI,
+      status: (...args: unknown[]) => hardwareMocks.geometryStatus(...args),
+    },
+  };
+});
 // 盘是 canvas,jsdom 里画不出来 —— 换成一块能替它发出「点了哪一格」的桩。
 // `Q10` 在 `ABCDEFGHJKLMNOPQRSTUVWXYZ`(跳 I)里 x=15、y=10−1=9;`A1` 是 (0,0)。
 vi.mock('../../components/live/LiveBoard', () => ({
@@ -1041,11 +1113,218 @@ describe('屏 20 · 让子局的下标要对得上', () => {
 });
 
 
-it('个人报告可通过实体盘进入现有摆谱流程并返回报告', () => {
-  detail = baseDetail(); renderPage();
-  expect(screen.queryByRole('button', { name: '清空' })).toBeNull();
-  fireEvent.click(screen.getByRole('button', { name: '实体盘' }));
-  expect(navigate).toHaveBeenCalledWith('/kiosk/baipu/session/user_game_game%20id%2F%E6%B1%89%E5%AD%97', {
-    state: expect.objectContaining({ sgf: game.sgf_content, backTo: '/kiosk/report/42', backLabel: '报告' }),
+describe('屏 20 · 报告内联实体盘', () => {
+  class FakeSocket {
+    static instances: FakeSocket[] = [];
+    onopen: (() => void) | null = null;
+    onclose: (() => void) | null = null;
+    onmessage: ((event: { data: string }) => void) | null = null;
+    onerror: ((err: unknown) => void) | null = null;
+    close = vi.fn();
+    constructor() { FakeSocket.instances.push(this); }
+  }
+
+  const renderWithHardware = (taskId = '42', wrapper?: (children: ReactNode) => ReactNode) => {
+    const core = (
+      <VisionProvider>
+        <GeometryProvider>
+          <Routes><Route path="/kiosk/report/:taskId" element={<ReportDetailPage />} /></Routes>
+        </GeometryProvider>
+      </VisionProvider>
+    );
+    return render(
+      <ThemeProvider theme={kioskTheme}>
+        <MemoryRouter initialEntries={[`/kiosk/report/${taskId}`]}>
+          {wrapper ? wrapper(core) : core}
+        </MemoryRouter>
+      </ThemeProvider>,
+    );
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    FakeSocket.instances = [];
+    vi.stubGlobal('WebSocket', FakeSocket);
+    auth = { token: 'token', isAuthenticated: true, isLoading: false, isGuest: false, identityKey: 'report-owner' };
+    detail = baseDetail();
+    boardProps = {};
+    realHook.enabled = false;
+    hardwareMocks.hintShow.mockClear();
+    hardwareMocks.hintDismiss.mockClear();
+    hardwareMocks.ledPoints.mockClear().mockResolvedValue({ ok: true, connected: true, shown_at: null, errors: [] });
+    hardwareMocks.ledClear.mockClear().mockResolvedValue({ ok: true, connected: true, shown_at: null, errors: [] });
+    hardwareMocks.visionMonitor.mockClear().mockResolvedValue(undefined);
+    hardwareMocks.visionSetupMode.mockClear().mockResolvedValue(undefined);
+    hardwareMocks.visionMoveDetection.mockClear().mockResolvedValue(undefined);
+    hardwareMocks.visionExpectedBoard.mockClear().mockResolvedValue(undefined);
+    hardwareMocks.visionPause.mockClear().mockResolvedValue(undefined);
+    hardwareMocks.visionStatus.mockResolvedValue({
+      enabled: true,
+      camera_connected: true,
+      pose_locked: true,
+      sync_state: 'idle',
+      bound_session_id: null,
+      recognition_ready: true,
+      led_connected: true,
+    });
+    hardwareMocks.geometryStatus.mockResolvedValue({
+      phase: 'ready',
+      session_calibrated: true,
+      last_valid: true,
+      capabilities: { camera_ready: true, led_ready: true, geometry_ready: true },
+    } satisfies GeometryStatus);
+    hardwareMocks.baipuLoad.mockResolvedValue({
+      board_size: 19,
+      total_steps: 3,
+      steps: [
+        { kind: 'move', move_index: 0, property: 'B', row: 3, col: 15, color: 'B', removed: [], board_hash: 'h1' },
+        { kind: 'move', move_index: 1, property: 'W', row: 3, col: 3, color: 'W', removed: [], board_hash: 'h2' },
+        { kind: 'move', move_index: 2, property: 'B', row: 15, col: 15, color: 'B', removed: [], board_hash: 'h3' },
+      ],
+    } satisfies BaipuLoadResponse);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('实体盘关闭时切换支招仅在电子盘生效，绝不触发硬件提示或LED', () => {
+    detail = { ...baseDetail(), task: { ...task, status: 'completed' } };
+    renderPage();
+    expect(boardProps.showAiMarkers).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: '支招' }));
+    expect(boardProps.showAiMarkers).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: '支招' }));
+    expect(boardProps.showAiMarkers).toBe(false);
+    expect(hardwareMocks.hintShow).not.toHaveBeenCalled();
+    expect(hardwareMocks.hintDismiss).not.toHaveBeenCalled();
+    expect(hardwareMocks.ledPoints).not.toHaveBeenCalled();
+    expect(hardwareMocks.ledClear).not.toHaveBeenCalled();
+    expect(FakeSocket.instances).toHaveLength(0);
+  });
+
+  it('点击实体盘留在报告页、重置到第0手并禁用自动播放', async () => {
+    detail = { ...baseDetail(), currentMove: 2 };
+    renderPage();
+    const physicalBtn = screen.getByRole('button', { name: '实体盘' });
+    expect(physicalBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByLabelText('播放')).toBeEnabled();
+
+    fireEvent.click(physicalBtn);
+    await waitFor(() => expect(hardwareMocks.baipuLoad).toHaveBeenCalledWith({ sgf: game.sgf_content }));
+    expect(navigate).not.toHaveBeenCalledWith(expect.stringContaining('/kiosk/baipu/session/'), expect.anything());
+    expect(physicalBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(setCurrentMove).toHaveBeenCalledWith(0);
+    expect(screen.getByLabelText('播放')).toBeDisabled();
+  });
+
+  it('非19路个人报告禁止开启实体盘', () => {
+    detail = { ...baseDetail(), game: { ...game, board_size: 9, sgf_content: '(;SZ[9];B[dd])' } };
+    renderPage();
+    expect(screen.getByRole('button', { name: '实体盘' })).toBeDisabled();
+  });
+
+  it('串联真实物理摆谱、推进游标、支招稳态彩虹灯与关闭清灯', async () => {
+    realHook.enabled = true;
+    const move1Analysis: ReportTaskMove = {
+      id: 1, task_id: 42, move_number: 1, status: 'success', winrate: 0.55, score_lead: 1.2,
+      visits: 500,
+      top_moves: [
+        { move: 'Q10', visits: 800, winrate: 0.64, score_lead: 4.1, prior: 0.5, pv: ['Q10'], psv: 1 },
+        { move: 'D4', visits: 400, winrate: 0.52, score_lead: 0.8, prior: 0.3, pv: ['D4'], psv: 1 },
+      ],
+      ownership: null, actual_move: 'D16', actual_player: 'W', delta_score: 0, delta_winrate: 0,
+    };
+    const move2Analysis: ReportTaskMove = {
+      id: 2, task_id: 42, move_number: 2, status: 'success', winrate: 0.48, score_lead: -0.5,
+      visits: 500,
+      top_moves: [
+        { move: 'Q4', visits: 700, winrate: 0.52, score_lead: 0.5, prior: 0.4, pv: ['Q4'], psv: 1 },
+        { move: 'R14', visits: 300, winrate: 0.49, score_lead: -0.1, prior: 0.2, pv: ['R14'], psv: 1 },
+      ],
+      ownership: null, actual_move: 'Q4', actual_player: 'B', delta_score: 0, delta_winrate: 0,
+    };
+    getReport.mockResolvedValue({ ...task, status: 'completed', total_moves: 3, analyzed_moves: 3 });
+    getMoves.mockResolvedValue([reportMoves[0], move1Analysis, move2Analysis]);
+    getGame.mockResolvedValue(game);
+
+    renderWithHardware('42');
+    await waitFor(() => expect(screen.getByTestId('live-board')).toHaveAttribute('data-current-move', '2'));
+    await waitFor(() => expect(hardwareMocks.geometryStatus).toHaveBeenCalled());
+    await waitFor(() => expect(hardwareMocks.visionStatus).toHaveBeenCalled());
+
+    fireEvent.click(screen.getByRole('button', { name: '实体盘' }));
+    expect(navigate).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.getByTestId('live-board')).toHaveAttribute('data-current-move', '0'));
+    expect(screen.getByRole('button', { name: '实体盘' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByLabelText('播放')).toBeDisabled();
+
+    await waitFor(() => expect(hardwareMocks.baipuLoad).toHaveBeenCalledWith({ sgf: game.sgf_content }));
+    await waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
+    act(() => { FakeSocket.instances[0].onopen?.(); });
+    await waitFor(() => expect(hardwareMocks.visionSetupMode).toHaveBeenCalledTimes(1));
+
+    const setupId0 = hardwareMocks.visionSetupMode.mock.calls[0][1] as string;
+    act(() => {
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'setup_complete', data: { setup_id: setupId0 } }) });
+    });
+    await waitFor(() => expect(hardwareMocks.ledPoints).toHaveBeenLastCalledWith([
+      { row: 3, col: 15, color: 'black' },
+    ]));
+
+    // Confirm move 1 -> cursor advances 0 -> 1
+    act(() => {
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'move_confirmed', data: { row: 3, col: 15, color: 1 } }) });
+    });
+    await waitFor(() => expect(screen.getByTestId('live-board')).toHaveAttribute('data-current-move', '1'));
+    await waitFor(() => expect(hardwareMocks.ledPoints).toHaveBeenLastCalledWith([
+      { row: 3, col: 3, color: 'white' },
+    ]));
+
+    // Confirm move 2 -> cursor advances 1 -> 2
+    act(() => {
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'move_confirmed', data: { row: 3, col: 3, color: 2 } }) });
+    });
+    await waitFor(() => expect(screen.getByTestId('live-board')).toHaveAttribute('data-current-move', '2'));
+    await waitFor(() => expect(hardwareMocks.ledPoints).toHaveBeenLastCalledWith([
+      { row: 15, col: 15, color: 'black' },
+    ]));
+
+    // Open 支招 -> pauses recognition and lights steady rainbow LEDs without showing notice
+    hardwareMocks.visionMoveDetection.mockClear();
+    hardwareMocks.visionPause.mockClear();
+    hardwareMocks.ledPoints.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: '支招' }));
+    await waitFor(() => expect(hardwareMocks.visionMoveDetection).toHaveBeenCalledWith(false));
+    await waitFor(() => expect(hardwareMocks.visionPause).toHaveBeenCalledWith(true));
+    await waitFor(() => expect(hardwareMocks.ledPoints).toHaveBeenCalledWith([
+      { row: 15, col: 15, color: REPORT_HINT_LED_COLORS[0] },
+      { row: 5, col: 16, color: REPORT_HINT_LED_COLORS[1] },
+    ]));
+    expect(screen.queryByTestId('report-physical-notice')).toBeNull();
+
+    // Close 支招 -> resumes recognition and re-lights step guide LED
+    hardwareMocks.visionSetupMode.mockClear();
+    hardwareMocks.visionPause.mockClear();
+    hardwareMocks.ledPoints.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: '支招' }));
+    await waitFor(() => expect(hardwareMocks.visionSetupMode).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(hardwareMocks.visionPause).toHaveBeenCalledWith(false));
+    const restoreSetupId = hardwareMocks.visionSetupMode.mock.calls[0][1] as string;
+    act(() => {
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'setup_complete', data: { setup_id: restoreSetupId } }) });
+    });
+    await waitFor(() => expect(hardwareMocks.ledPoints).toHaveBeenLastCalledWith([
+      { row: 15, col: 15, color: 'black' },
+    ]));
+
+    // Turn off 实体盘 -> clears LEDs and stays on report page
+    hardwareMocks.ledClear.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: '实体盘' }));
+    expect(screen.getByRole('button', { name: '实体盘' })).toHaveAttribute('aria-pressed', 'false');
+    await waitFor(() => expect(hardwareMocks.ledClear).toHaveBeenCalled());
+    expect(screen.getByTestId('live-board')).toHaveAttribute('data-current-move', '2');
+    expect(navigate).not.toHaveBeenCalled();
   });
 });

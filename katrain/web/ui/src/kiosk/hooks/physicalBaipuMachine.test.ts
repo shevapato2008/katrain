@@ -83,11 +83,31 @@ describe('authoritative physical replay transactions', () => {
     expect(complete(retry.state).state.phase).toBe('await');
   });
   it('pause disarms and resume restores completed entry instead of unfinished actions', () => {
-    const paused = reduce(complete(begin()).state, { type: 'PAUSE', leds: [] });
+    const leds = [{ row: 0, col: 0, color: 'hint' as const }];
+    const paused = reduce(complete(begin()).state, { type: 'PAUSE', leds });
     expect(paused.state.phase).toBe('paused');
+    expect(paused.commands).toContainEqual({ kind: 'leds', steady: [], blink: leds });
     expect(place(paused.state).commands).toEqual([]);
     const resumed = reduce(paused.state, { type: 'RESUME' });
     expect(resumed.state).toMatchObject({ stage: 'entry', reason: 'restore', target: empty() });
     expect(resumed.commands.map(c => c.kind)).toEqual(['armMoves', 'leds', 'setupMode', 'pause']);
+  });
+  it('pause with blink: false emits steady rainbow LEDs and empty blink list', () => {
+    const rainbow = [
+      { row: 0, col: 0, color: 'red' as const },
+      { row: 0, col: 1, color: 'hint_orange' as const },
+      { row: 0, col: 2, color: 'hint_yellow' as const },
+      { row: 1, col: 0, color: 'green' as const },
+      { row: 1, col: 1, color: 'hint_cyan' as const },
+      { row: 1, col: 2, color: 'hint_blue' as const },
+      { row: 2, col: 0, color: 'hint_violet' as const },
+    ];
+    const paused = reduce(complete(begin()).state, { type: 'PAUSE', leds: rainbow, blink: false });
+    expect(paused.state.phase).toBe('paused');
+    expect(paused.commands).toEqual([
+      { kind: 'armMoves', armed: false },
+      { kind: 'pause', paused: true },
+      { kind: 'leds', steady: rainbow, blink: [] },
+    ]);
   });
 });

@@ -12,7 +12,7 @@ import MoveGradePanel from './MoveGradePanel';
 import { ReviewWinratePlot, type LeadPoint } from './ReviewWinratePlot';
 import './reportRail.css';
 
-interface Props {
+export interface ReportAnalysisRailProps {
   testId: string;
   shellTestId?: string;
   pagebar: ReactNode;
@@ -20,6 +20,7 @@ interface Props {
   metadata: ReactNode;
   status: ReactNode;
   statusVisible?: boolean;
+  physicalStatus?: string | null;
   details: readonly (readonly [string, ReactNode])[];
   analysis: MoveAnalysis | null;
   analysisByMove: Record<number, MoveAnalysis>;
@@ -40,7 +41,7 @@ interface Props {
 }
 
 /** Both report types share one fixed workspace; only its bounded lists scroll. */
-export function ReportAnalysisRail(props: Props) {
+export function ReportAnalysisRail(props: ReportAnalysisRailProps) {
   const { t } = useTranslation();
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [expandControlContainer, setExpandControlContainer] = useState<HTMLDivElement | null>(null);
@@ -54,7 +55,7 @@ export function ReportAnalysisRail(props: Props) {
   const close = () => setDetailsOpen(false);
 
   const recommendation = <section className="report-analysis-rail__candidates" data-testid={`${props.testId}-ai`}>
-    <div className="report-analysis-rail__candidate-head"><strong>{t('report:ai_recommendation', 'AI推荐')} · {props.playerToMove === 'B' ? black : white}{t('report:to_play', '方待落子')} {props.analysis && <HintCandidateCount count={rankedCount} />}</strong>{props.statusVisible && !detailsOpen && props.analysis ? props.status : <span>{t('report:after_move', '第 {n} 手后').replace('{n}', String(props.currentMove))}</span>}</div>
+    <div className="report-analysis-rail__candidate-head"><strong>{t('report:ai_recommendation', 'AI推荐')} · {props.playerToMove === 'B' ? black : white}{t('report:to_play', '方待落子')} {props.analysis && <HintCandidateCount count={rankedCount} />}</strong>{props.physicalStatus ? <span className="report-analysis-rail__physical-status" title={props.physicalStatus}>{props.physicalStatus}</span> : props.statusVisible && !detailsOpen && props.analysis ? props.status : <span>{t('report:after_move', '第 {n} 手后').replace('{n}', String(props.currentMove))}</span>}</div>
     {props.analysis ? <>
       <div className="report-analysis-rail__columns">
         <HintColumnLabels />

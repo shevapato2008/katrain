@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import {
   ReportsAPI,
@@ -13,6 +13,10 @@ import { cacheBackedReadFailureKind, requestFailureKind, type RequestFailureKind
 
 const POLL_INTERVAL_MS = 2000;
 const INVALID_TASK_ID_ERROR = 'Invalid report task ID';
+
+export interface UseReportDetailOptions {
+  followFrontierRef?: { current: boolean };
+}
 
 export interface UseReportDetailResult {
   task: ReportTaskSummary | null;
@@ -89,12 +93,17 @@ export function useReportDetail(
    * `token` 只剩身份键这一个用途。
    */
   enabled: boolean,
+  options?: UseReportDetailOptions,
 ): UseReportDetailResult {
   const parsedTaskId = useMemo(() => parseTaskId(taskId), [taskId]);
   const currentTokenRef = useRef(token);
   const currentTaskIdRef = useRef(parsedTaskId);
+  const followFrontierRef = useRef(options?.followFrontierRef);
   currentTokenRef.current = token;
   currentTaskIdRef.current = parsedTaskId;
+  useLayoutEffect(() => {
+    followFrontierRef.current = options?.followFrontierRef;
+  });
 
   const [task, setTask] = useState<ReportTaskSummary | null>(null);
   const [game, setGame] = useState<UserGameDetail | null>(null);
@@ -175,7 +184,7 @@ export function useReportDetail(
         setTask(nextTask);
         setMoves(nextMoves);
         setGame(nextGame);
-        setCurrentMove(nextCursor);
+        if (followFrontierRef.current?.current !== false) setCurrentMove(nextCursor);
         setFailure(null);
       } catch (refreshError) {
         if (!isCurrentLifecycle(lifecycleGeneration, token, parsedTaskId)) return;

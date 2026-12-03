@@ -15,7 +15,7 @@
 .report-rail-v2 .report-analysis-rail__status { height: 22px; align-items: center; color: var(--dim); font-size: 18px; }
 .report-rail-v2 .report-analysis-rail__candidates { height: 100%; border: 0; border-radius: 0; display: flex; flex-direction: column; }
 .report-rail-v2 .report-analysis-rail__candidate-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; height: 20px; flex: none; color: var(--dim); font-size: 18px; }
-.report-rail-v2 .report-analysis-rail__candidate-head strong { font-weight: 600; color: var(--text); }
+.report-rail-v2 .report-analysis-rail__candidate-head strong { flex: none; white-space: nowrap; font-weight: 600; color: var(--text); }
 .report-rail-v2 .report-analysis-rail__columns, .report-rail-v2 .report-analysis-rail__candidate { grid-template-columns: 1.1fr 1fr 1fr 1fr; gap: 6px; }
 .report-rail-v2 .report-analysis-rail__columns { flex: none; height: 22px; border-radius: 5px; background: #26362c; color: var(--dim); font-size: 18px; }
 .report-rail-v2 .report-analysis-rail__columns span:first-child { text-align: center; padding-left: 0; }
@@ -52,6 +52,7 @@
 .report-rail-v2 .report-analysis-rail__head { width: 100%; justify-items: stretch; }
 .report-rail-v2 .report-analysis-rail__pagebar, .report-rail-v2 .report-analysis-rail__scores { width: 100%; }
 .report-rail-v2 .report-analysis-rail__candidate-head > .report-analysis-rail__status { max-width: 55%; overflow: hidden; }
+.report-rail-v2 .report-analysis-rail__candidate-head > .report-analysis-rail__physical-status { min-width: 0; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .report-rail-v2 .report-analysis-rail__head { grid-template-columns: minmax(0,1fr); justify-content: normal; }
 
 .report-rail-v2 .report-workspace__host{height:286px}

@@ -50,15 +50,16 @@ const MAX_EVENTS = 100;
 
 export function useVisionSync(
   sessionId: string | null,
-  onBound?: (sessionId: string) => Promise<void>,
-  gameId?: string,
+  onBound?: (sessionId: string) => void | Promise<void>,
+  gameId?: string | number | null,
+  enabled = true,
 ): VisionSyncState {
   const [syncEvents, setSyncEvents] = useState<VisionSyncEvent[]>([]);
   const [latestEvent, setLatestEvent] = useState<VisionSyncEvent | null>(null);
   const [setupProgress, setSetupProgress] = useState<{ matched: number; total: number; missing: Array<[number, number]>; extra: Array<[number, number, number]> } | null>(null);
   const [isSetupComplete, setIsSetupComplete] = useState(false);
   const [connected, setConnected] = useState(false);
-  const [bindState, setBindState] = useState<VisionSyncState['bindState']>(sessionId ? 'preparing' : 'idle');
+  const [bindState, setBindState] = useState<VisionSyncState['bindState']>(enabled && sessionId ? 'preparing' : 'idle');
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
   const gameIdRef = useRef(gameId);
@@ -77,7 +78,7 @@ export function useVisionSync(
       const parsed = JSON.parse(event.data) as Omit<VisionSyncEvent, 'seq'>;
       if (parsed.sessionless && sessionIdRef.current !== null) return;
       if (parsed.session_id && parsed.session_id !== sessionIdRef.current) return;
-      if (parsed.game_id && gameIdRef.current && parsed.game_id !== gameIdRef.current) return;
+      if (parsed.game_id && gameIdRef.current != null && gameIdRef.current !== '' && String(parsed.game_id) !== String(gameIdRef.current)) return;
       const evt: VisionSyncEvent = { ...parsed, seq: nextSeqRef.current++ };
       setLatestEvent(evt);
       setSyncEvents(prev => {
@@ -101,6 +102,7 @@ export function useVisionSync(
   }, []);
 
   useEffect(() => {
+    if (!enabled) return;
     let cancelled = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let currentSocket: WebSocket | null = null;
@@ -184,9 +186,10 @@ export function useVisionSync(
       setConnected(false);
       setBindState('idle');
     };
-  }, [sessionId, handleMessage]);
+  }, [sessionId, handleMessage, enabled]);
 
   useEffect(() => {
+    if (!enabled) return;
     const previous = previousGameRef.current;
     previousGameRef.current = { sessionId, gameId };
     if (sessionId && previous.sessionId === sessionId && previous.gameId !== gameId) {
@@ -197,7 +200,7 @@ export function useVisionSync(
       setBindState('preparing');
       void retryBindRef.current();
     }
-  }, [sessionId, gameId]);
+  }, [sessionId, gameId, enabled]);
 
   return { syncEvents, latestEvent, setupProgress, isSetupComplete, connected, bindState, retryBind };
 }

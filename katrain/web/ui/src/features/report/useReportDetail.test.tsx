@@ -458,4 +458,52 @@ describe('useReportDetail', () => {
     expect(result.current.task).toEqual(task({ status: 'completed' }));
     expect(result.current.loading).toBe(false);
   });
+
+  it('locks cursor against 2s poll advances/clamps when followFrontierRef.current is false while updating report data', async () => {
+    mockReportGet
+      .mockResolvedValueOnce(task({ status: 'running', analyzed_moves: 2 }))
+      .mockResolvedValueOnce(task({ status: 'running', analyzed_moves: 3 }))
+      .mockResolvedValueOnce(task({ status: 'completed', analyzed_moves: 1 }));
+    mockReportGetMoves
+      .mockResolvedValueOnce([move(1), move(2)])
+      .mockResolvedValueOnce([move(1), move(2), move(3)])
+      .mockResolvedValueOnce([move(1)]);
+    const followFrontierRef = { current: true };
+    const { result } = renderHook(() => useReportDetail('token-a', '7', true, { followFrontierRef }));
+    await settle();
+    expect(result.current.currentMove).toBe(2);
+
+    // Pin cursor to 0 (e.g. physical board replay) and lock frontier following.
+    act(() => {
+      followFrontierRef.current = false;
+      result.current.setCurrentMove(0);
+    });
+
+    await act(async () => vi.advanceTimersByTimeAsync(2000));
+    expect(result.current.currentMove).toBe(0);
+    expect(result.current.task?.analyzed_moves).toBe(3);
+    expect(result.current.moves).toHaveLength(3);
+
+    // Even when previously at move 2 and frontier shrinks to 1, lock prevents clamping.
+    act(() => result.current.setCurrentMove(2));
+    await act(async () => vi.advanceTimersByTimeAsync(2000));
+    expect(result.current.currentMove).toBe(2);
+    expect(result.current.task?.status).toBe('completed');
+    expect(result.current.moves).toHaveLength(1);
+  });
+
+  it('keeps refresh referentially stable across re-renders with inline options object', async () => {
+    const followFrontierRef = { current: true };
+    const { result, rerender } = renderHook(
+      () => useReportDetail('token-a', '7', true, { followFrontierRef }),
+    );
+    const initialRefresh = result.current.refresh;
+    await settle();
+
+    rerender();
+    followFrontierRef.current = false;
+    rerender();
+
+    expect(result.current.refresh).toBe(initialRefresh);
+  });
 });

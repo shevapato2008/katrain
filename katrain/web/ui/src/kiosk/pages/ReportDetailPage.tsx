@@ -5,7 +5,6 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { isActiveReportStatus, ReportsAPI, type ReportTaskSummary } from '../../api/reportApi';
 import LiveBoard from '../../components/live/LiveBoard';
 import { kioskReportCandidates } from '../../features/analysis/kioskCandidates';
-import { usePhysicalReportHint } from '../hooks/usePhysicalHint';
 import { useAuth } from '../../context/AuthContext';
 import { membershipErrorCode, membershipErrorText } from '../../features/membership/presentation';
 import { winrateSeries } from '../../features/report/reportStats';
@@ -18,7 +17,9 @@ import { sgfToMoves } from '../../utils/sgfSerializer';
 import { translateResult } from '../../utils/resultTranslation';
 import { kifuRulesLabel } from '../../features/kifu/kifuRules';
 import { reportPlayerToMove } from '../../utils/reportPlayer';
-import PhysicalBoardButton from '../components/PhysicalBoardButton';
+import GeometryCalibrationScreen from '../components/vision/GeometryCalibrationScreen';
+import { useReportPhysicalBoard } from '../hooks/useReportPhysicalBoard';
+import { PhysicalBoardIcon } from '../shell/PhysicalBoardIcon';
 import { ReportAnalysisRail } from '../components/report/ReportAnalysisRail';
 import KioskReportPlayback from '../components/report/KioskReportPlayback';
 import { failureLine, failureReason, outcomeLine, rowTitle, yourColor } from '../components/report/reviewPresentation';
@@ -126,13 +127,13 @@ export default function ReportDetailPage() {
   const { token, isAuthenticated, user } = useAuth();
   const { t } = useTranslation();
   const { play: playSound } = useSound();
+  const followFrontierRef = useRef(true);
   const {
     task, game, moves, analysisByMove, currentMove, setCurrentMove, loading, error, errorKind, refresh,
-  } = useReportDetail(token, taskId, isAuthenticated);
+  } = useReportDetail(token, taskId, isAuthenticated, { followFrontierRef });
 
   const [showCoordinates, setShowCoordinates] = useState(true);
   const [showAiMarkers, setShowAiMarkers] = useState(false);
-  const [explicitHintTask, setExplicitHintTask] = useState<string | null>(null);
   const [showMoveNumbers, setShowMoveNumbers] = useState(true);
   const [showTerritory, setShowTerritory] = useState(true);
   const reportIdentity = `${taskId || ''}:${task?.id || ''}:${game?.id || ''}`;
@@ -195,9 +196,6 @@ export default function ReportDetailPage() {
     setRetryFailure((previous) => (previous?.identity === reportIdentity ? previous : null));
   }, [currentMove, recommendationSignature, reportIdentity]);
 
-  usePhysicalReportHint('personal', task?.id ?? null, currentMove,
-    isAuthenticated && explicitHintTask === taskId && showAiMarkers && task?.status === 'completed'
-      && !!previewData && !!currentAnalysis?.top_moves?.length && !tryMoveMode && !activeMove, token);
   const boardSize = previewData?.metadata.boardSize || game?.board_size || 19;
   /**
    * 让子局里这两套下标不是一回事:`previewData.moves` 开头那几个是摆上去的让子石,
@@ -243,6 +241,30 @@ export default function ReportDetailPage() {
     setActiveVariation(null);
     setCurrentMove(move);
   }, [setCurrentMove, reportIdentity]);
+
+  const physical = useReportPhysicalBoard({
+    identity: reportIdentity,
+    sgf: previewData ? game?.sgf_content : undefined,
+    boardSize,
+    currentMove,
+    onMoveChange: handleMoveChange,
+    showAiMarkers,
+    tryMoveMode,
+    activeMove,
+    rankedCandidates: candidates.ranked,
+    onEnterPhysical: () => {
+      followFrontierRef.current = false;
+      setReplaySelection({ identity: reportIdentity, move: 0 });
+      setCurrentMove(0);
+      setShowAiMarkers(false);
+      setTryModeState(null);
+      setTryState(null);
+      setActiveVariation(null);
+    },
+  });
+  useLayoutEffect(() => {
+    followFrontierRef.current = !physical.enabled;
+  }, [physical.enabled]);
 
   const handleTryMove = (move: string) => {
     setTryState((previous) => ({
@@ -356,6 +378,18 @@ export default function ReportDetailPage() {
       </div>,
     );
   }
+  if (physical.needsCalibration) {
+    return (
+      <GeometryCalibrationScreen
+        t={t}
+        backLabel={t('report:back_report', '返回报告')}
+        onBack={physical.disable}
+        title={t('vision:guard_title', '先标定棋盘')}
+        sub={t('baipu:guard_sub_camera', '摆谱识子要先让摄像头看清盘面')}
+        requireRecognition
+      />
+    );
+  }
 
   const mine = yourColor(game, user?.username);
   const title = rowTitle(game, mine, t);
@@ -436,6 +470,7 @@ export default function ReportDetailPage() {
           <span data-testid="report-detail-progress">{headMetaLine(task, totalMoves, t)}</span>
         </div>)}
         statusVisible={task?.status !== 'completed'}
+        physicalStatus={physical.statusLabel}
         metadata={(<div className="report-analysis-rail__status" data-testid="report-detail-metadata">
           <span>{game.result ? translateResult(game.result, t, game.rules) : '—'}</span>
           <span>{kifuRulesLabel(game.rules, t)}</span><span>{t('report:komi_label', '贴目')} {game.komi ?? '—'}</span>
@@ -473,10 +508,19 @@ export default function ReportDetailPage() {
             <Icon name="hand-pointing" />{t('report:try', '试下')}
           </button>
           <button type="button" aria-pressed={showTerritory} disabled={!ownership} onClick={() => setShowTerritory((v) => !v)}><Icon name="map-trifold" />{t('report:territory', '领地')}</button>
-          <button type="button" aria-pressed={showAiMarkers} onClick={() => { setExplicitHintTask(!showAiMarkers ? taskId ?? null : null); setShowAiMarkers(!showAiMarkers); }}>
+          <button type="button" aria-pressed={showAiMarkers} onClick={() => setShowAiMarkers(!showAiMarkers)}>
             <Icon name="lightbulb" />{t('Advice', '支招')}
           </button>
-          <PhysicalBoardButton source={`user_game_${game.id}`} name={title} sgf={game.sgf_content} boardSize={boardSize} />
+          <button
+            type="button"
+            className="physical-board-button"
+            aria-pressed={physical.enabled}
+            disabled={physical.disabled}
+            title={physical.disabledReason}
+            onClick={physical.toggle}
+          >
+            <PhysicalBoardIcon />{t('report:physical_board_short', '实体盘')}
+          </button>
           </>)}
         toggles={(<>
           <button type="button" aria-pressed={showMoveNumbers} onClick={() => setShowMoveNumbers((v) => !v)}><Icon name="list-numbers" />{t('report:move_numbers', '手数')}</button>
@@ -492,6 +536,15 @@ export default function ReportDetailPage() {
               {t('report:retry_load', '重试加载')}
             </button>
           </p>
+        )}{physical.notice && (
+          <p className="rverr" role="status" data-testid="report-physical-notice" data-kind={physical.notice.kind}>
+            {physical.notice.message}
+            {physical.notice.canRelight && (
+              <button type="button" className="kiosk-btn kiosk-btn--pill" onClick={physical.relight}>
+                {t('report:physical_relight', '重亮灯')}
+              </button>
+            )}
+          </p>
         )}{tryMoveMode && tryMoves.length > 0 && (
           <p className="rverr" role="status" data-testid="report-detail-try">
             {t('report:try', '试下')}: {tryMoves.join(' → ')}
@@ -505,7 +558,7 @@ export default function ReportDetailPage() {
             </button>
           </p>
         )}</>)}
-        navigation={<KioskReportPlayback testId="report-detail-movenav" currentMove={currentMove} totalMoves={totalMoves} onMoveChange={handleMoveChange} />}
+        navigation={<KioskReportPlayback testId="report-detail-movenav" currentMove={currentMove} totalMoves={totalMoves} onMoveChange={handleMoveChange} autoPlayDisabled={physical.enabled} />}
       />
     </div>
   );

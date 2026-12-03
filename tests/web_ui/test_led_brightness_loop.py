@@ -9,7 +9,6 @@ import pytest
 
 from katrain.web.core.led_service import MIN_GUIDANCE_SCALE
 from katrain.web.server import (
-    LED_GLARE_BRIGHTEN_STEP,
     LED_GLARE_MAX_GLOW,
     LED_GLOW_DEADBAND,
     LED_GLOW_TARGET,
@@ -356,158 +355,276 @@ def test_mtime_expired_nighttime_guidance_resets_to_daylight_safe_start_while_pr
     assert fresh.state.led_glow_settled is False
 
 
-def test_consecutive_not_ok_raises_scale_only_when_daylight_ambient_proxy_confirmed():
-    from katrain.web.server import DAYLIGHT_AMBIENT_THRESHOLD, DAYLIGHT_SAFE_START_SCALE
+def test_consecutive_distinct_dim_failures_lift_scale_without_exposure_metadata():
+    import time
+    import katrain.web.server as server
+    from katrain.web.server import DAYLIGHT_SAFE_START_SCALE, LED_GLOW_MAX_AREA
 
-    # Nighttime / unknown ambient_proxy: repeated not-ok must NEVER ratchet above white-stone ceiling
-    night_app = _app(0.25, settled=False)
-    for i in range(4):
-        night_app.state.led.set_calls = []
+    assert not hasattr(server, "DAYLIGHT_AMBIENT_THRESHOLD")
+
+    # 1) Same (row, col) repeated 4x must never boost 0.25 -> 0.75, and 1st unusable must not touch last_active_at
+    same_coord_app = _app(0.25, settled=True)
+    recent_active = time.time()
+    same_coord_app.state.led_glow_last_active_at = recent_active
+    for _ in range(4):
+        same_coord_app.state.led.set_calls = []
         _adjust_led_brightness(
-            night_app,
+            same_coord_app,
+            {"row": 15, "col": 3, "ok": False, "reason": "low_signal", "score": 0.0, "clipped": 0.0, "area": 0},
+            logging.getLogger("t"),
+        )
+        assert same_coord_app.state.led.guidance_scale == pytest.approx(0.25)
+        assert same_coord_app.state.led.set_calls == []
+        assert same_coord_app.state.led_consecutive_unusable == 1
+        assert same_coord_app.state.led_glow_last_active_at == recent_active
+
+    # 2) ambiguous_blobs (score > 0), glare, oversized area, missing coord, disconnects, and before >= 0.75 never boost
+    for reason, kwargs in (
+        ("ambiguous_blobs", {"row": 1, "col": 1, "score": 12000.0, "clipped": 0.0, "area": 400}),
+        ("glare", {"row": 1, "col": 1, "score": 0.0, "clipped": GLARE, "area": 0}),
+        ("oversized_area", {"row": 1, "col": 1, "score": 0.0, "clipped": 0.0, "area": LED_GLOW_MAX_AREA + 1}),
+        ("missing_coord", {"row": None, "col": 1, "score": 0.0, "clipped": 0.0, "area": 0}),
+    ):
+        app = _app(0.25, settled=False)
+        _adjust_led_brightness(
+            app,
+            {"row": 0, "col": 0, "ok": False, "reason": "low_signal", "score": 0.0, "clipped": 0.0, "area": 0},
+            logging.getLogger("t"),
+        )
+        _adjust_led_brightness(
+            app,
+            {"ok": False, "reason": "ambiguous_blobs" if reason == "ambiguous_blobs" else "low_signal", **kwargs},
+            logging.getLogger("t"),
+        )
+        assert app.state.led.guidance_scale == pytest.approx(0.25), reason
+        assert app.state.led_consecutive_unusable == 0, reason
+        assert app.state.led_last_unusable_coord is None, reason
+
+    # Disconnected transport or Board A disconnected
+    for conn_attrs in (
+        {"is_connected": lambda: False, "is_board_connected": lambda: True},
+        {"is_connected": lambda: True, "is_board_connected": lambda: False},
+    ):
+        app = _app(0.25, settled=False)
+        for name, fn in conn_attrs.items():
+            setattr(app.state.led, name, fn)
+        for coord in ((2, 2), (2, 3)):
+            _adjust_led_brightness(
+                app,
+                {
+                    "row": coord[0],
+                    "col": coord[1],
+                    "ok": False,
+                    "reason": "low_signal",
+                    "score": 0.0,
+                    "clipped": 0.0,
+                    "area": 0,
+                },
+                logging.getLogger("t"),
+            )
+        assert app.state.led.guidance_scale == pytest.approx(0.25)
+
+    # before >= 0.75 never boosts
+    high_app = _app(DAYLIGHT_SAFE_START_SCALE, settled=False)
+    for coord in ((4, 4), (4, 5)):
+        _adjust_led_brightness(
+            high_app,
             {
-                "row": i,
-                "col": 3,
-                "lit_at": float(i + 1),
+                "row": coord[0],
+                "col": coord[1],
                 "ok": False,
+                "reason": "no_blob",
                 "score": 0.0,
                 "clipped": 0.0,
                 "area": 0,
-                "ambient_proxy": 120.0,
             },
             logging.getLogger("t"),
         )
-        assert night_app.state.led.guidance_scale == pytest.approx(0.25)
+    assert high_app.state.led.set_calls == []
+    assert high_app.state.led.guidance_scale == pytest.approx(DAYLIGHT_SAFE_START_SCALE)
 
-    # Daylight confirmed via high ambient_proxy: 2 consecutive distinct not-ok readings lift scale to safe start
-    day_app = _app(0.25, settled=True)
+    # 3) Two consecutive distinct low_signal / no_blob failures while connected and before < 0.75 boost to 0.75
+    boost_app = _app(0.25, settled=True)
+    boost_app.state.led.is_connected = lambda: True
+    boost_app.state.led.is_board_connected = lambda: True
+    boost_app.state.led_glow_settled_score = 35000.0
+    boost_app.state.led_glow_last_active_at = None
+
     _adjust_led_brightness(
-        day_app,
-        {
-            "row": 15,
-            "col": 3,
-            "lit_at": 10.0,
-            "ok": False,
-            "score": 0.0,
-            "clipped": 0.0,
-            "area": 0,
-            "ambient_proxy": DAYLIGHT_AMBIENT_THRESHOLD + 50.0,
-        },
+        boost_app,
+        {"row": 15, "col": 3, "ok": False, "reason": "low_signal", "score": 0.0, "clipped": 0.0, "area": 0},
         logging.getLogger("t"),
     )
-    assert day_app.state.led.guidance_scale == pytest.approx(0.25)  # 1st sample waits
+    assert boost_app.state.led.guidance_scale == pytest.approx(0.25)
+    assert boost_app.state.led.set_calls == []
+    assert boost_app.state.led_glow_last_active_at is None
+
     _adjust_led_brightness(
-        day_app,
-        {
-            "row": 16,
-            "col": 4,
-            "lit_at": 12.0,
-            "ok": False,
-            "score": 0.0,
-            "clipped": 0.0,
-            "area": 0,
-            "ambient_proxy": DAYLIGHT_AMBIENT_THRESHOLD + 50.0,
-        },
+        boost_app,
+        {"row": 16, "col": 4, "ok": False, "reason": "no_blob", "score": 0.0, "clipped": 0.0, "area": 0},
         logging.getLogger("t"),
     )
-    assert day_app.state.led.guidance_scale == pytest.approx(DAYLIGHT_SAFE_START_SCALE)
-    assert day_app.state.led_glow_settled is False
+    assert boost_app.state.led.guidance_scale == pytest.approx(DAYLIGHT_SAFE_START_SCALE)
+    assert boost_app.state.led.set_calls == [pytest.approx(DAYLIGHT_SAFE_START_SCALE)]
+    assert boost_app.state.led_glow_settled is False
+    assert boost_app.state.led_glow_settled_score == 0.0
+    assert boost_app.state.led_consecutive_unusable == 0
+    assert boost_app.state.led_last_unusable_coord is None
+    assert boost_app.state.led_glow_last_active_at is not None
 
-
-def test_high_ambient_proxy_keeps_daylight_floor_unless_image_adu_exceeds_target():
-    from katrain.web.server import DAYLIGHT_AMBIENT_THRESHOLD, DAYLIGHT_SAFE_START_SCALE
-
-    app = _app(0.30, settled=False)
-    # 1) Dim daylight reading at stale 0.30 lifts fast to daylight floor (0.75)
+    # 4) glare and settled resets led_last_unusable_coord = None so a prior failed coord can count again later
+    glare_app = _app(0.25, settled=True)
+    glare_app.state.led_glow_settled_score = 35000.0
     _adjust_led_brightness(
-        app,
-        {
-            "row": 3,
-            "col": 16,
-            "lit_at": 1.0,
-            "ok": True,
-            "score": 0.5 * LED_GLOW_TARGET,
-            "clipped": 0.0,
-            "area": 200,
-            "ambient_proxy": DAYLIGHT_AMBIENT_THRESHOLD + 100.0,
-        },
+        glare_app,
+        {"row": 5, "col": 5, "ok": False, "reason": "low_signal", "score": 0.0, "clipped": 0.0, "area": 0},
         logging.getLogger("t"),
     )
-    assert app.state.led.guidance_scale == pytest.approx(DAYLIGHT_SAFE_START_SCALE)
-    assert app.state.led_glow_settled is False
-
-    # 2) Bright reading at 0.75 dims down to 0.375
+    assert glare_app.state.led_last_unusable_coord == (5, 5)
     _adjust_led_brightness(
-        app,
-        {
-            "row": 3,
-            "col": 16,
-            "lit_at": 2.0,
-            "ok": True,
-            "score": 4.0 * LED_GLOW_TARGET,
-            "clipped": 0.0,
-            "area": 200,
-            "ambient_proxy": DAYLIGHT_AMBIENT_THRESHOLD + 100.0,
-        },
+        glare_app,
+        {"row": 6, "col": 6, "ok": False, "reason": "low_signal", "score": 0.0, "clipped": GLARE, "area": 0},
         logging.getLogger("t"),
     )
-    dimmed = app.state.led.guidance_scale
-    assert dimmed < DAYLIGHT_SAFE_START_SCALE
-
-    # 3) Next move on-target at dimmed scale converges & locks without bouncing back to 0.75
+    assert glare_app.state.led_glow_settled is False
+    assert glare_app.state.led_last_unusable_coord is None
+    assert glare_app.state.led_consecutive_unusable == 0
+    # Now (5, 5) counts as #1 again, and (5, 6) triggers boost
     _adjust_led_brightness(
-        app,
-        {
-            "row": 3,
-            "col": 16,
-            "lit_at": 3.0,
-            "ok": True,
-            "score": LED_GLOW_TARGET,
-            "clipped": 0.0,
-            "area": 200,
-            "ambient_proxy": DAYLIGHT_AMBIENT_THRESHOLD + 100.0,
-        },
+        glare_app,
+        {"row": 5, "col": 5, "ok": False, "reason": "low_signal", "score": 0.0, "clipped": 0.0, "area": 0},
         logging.getLogger("t"),
     )
-    assert app.state.led.guidance_scale == pytest.approx(dimmed)
-    assert app.state.led_glow_settled is True
+    assert glare_app.state.led_consecutive_unusable == 1
+    _adjust_led_brightness(
+        glare_app,
+        {"row": 5, "col": 6, "ok": False, "reason": "low_signal", "score": 0.0, "clipped": 0.0, "area": 0},
+        logging.getLogger("t"),
+    )
+    assert glare_app.state.led.guidance_scale == pytest.approx(DAYLIGHT_SAFE_START_SCALE)
 
 
-def test_daylight_dim_then_slightly_dim_reading_steps_smoothly_without_bouncing_to_floor():
-    from katrain.web.server import DAYLIGHT_AMBIENT_THRESHOLD, DAYLIGHT_SAFE_START_SCALE
+def test_runtime_stale_gap_unlocks_usable_reading_and_boosts_first_dim_miss(tmp_path):
+    import os
+    import time
+    from katrain.web.server import DAYLIGHT_SAFE_START_SCALE, GUIDANCE_STATE_MAX_AGE_S
+
+    # 1) Non-expired guidance.json preserves path.stat().st_mtime in led_glow_last_active_at
+    led_dir = tmp_path / "led"
+    led_dir.mkdir()
+    path = led_dir / "guidance.json"
+    path.write_text(json.dumps({"guidance_scale": 0.20, "settled": True, "settled_score": 35000.0}), encoding="utf-8")
+    recent_ts = time.time() - 60.0
+    os.utime(path, (recent_ts, recent_ts))
+    expected_mtime = path.stat().st_mtime
+
+    fresh = _app(1.0, hardware_vision_dir=str(tmp_path))
+    fresh.state.led_glow_last_active_at = 999999.0
+    _load_guidance_scale(fresh, logging.getLogger("t"))
+    assert fresh.state.led.guidance_scale == pytest.approx(0.20)
+    assert fresh.state.led_glow_settled is True
+    assert fresh.state.led_glow_last_active_at == pytest.approx(expected_mtime)
+
+    # 2) Expired guidance.json clears led_glow_last_active_at to None
+    stale_ts = time.time() - (GUIDANCE_STATE_MAX_AGE_S + 120.0)
+    os.utime(path, (stale_ts, stale_ts))
+    expired = _app(1.0, hardware_vision_dir=str(tmp_path))
+    expired.state.led_glow_last_active_at = 999999.0
+    _load_guidance_scale(expired, logging.getLogger("t"))
+    assert expired.state.led.guidance_scale == pytest.approx(DAYLIGHT_SAFE_START_SCALE)
+    assert expired.state.led_glow_settled is False
+    assert expired.state.led_glow_last_active_at is None
+
+    # 3) Runtime gap > 1800s at 0.15: nighttime target reading stays 0.15 & settled=True
+    night_app = _app(0.15, settled=True)
+    night_app.state.led_glow_settled_score = LED_GLOW_TARGET
+    night_app.state.led_glow_last_active_at = time.time() - (GUIDANCE_STATE_MAX_AGE_S + 60.0)
+    _read(night_app, LED_GLOW_TARGET)
+    assert night_app.state.led.guidance_scale == pytest.approx(0.15)
+    assert night_app.state.led.set_calls == []
+    assert night_app.state.led_glow_settled is True
+
+    # 4) Runtime gap > 1800s at 0.15: dim usable reading (inside relatch if settled) unlocks & steps up
+    dim_app = _app(0.15, settled=True)
+    dim_app.state.led_glow_settled_score = LED_GLOW_TARGET
+    dim_app.state.led_glow_last_active_at = time.time() - (GUIDANCE_STATE_MAX_AGE_S + 60.0)
+    _read(dim_app, 0.55 * LED_GLOW_TARGET)
+    assert dim_app.state.led.guidance_scale == pytest.approx(0.15 * ((1.0 / 0.55) ** 0.5))
+    assert dim_app.state.led_glow_settled is False
+
+    # 5) Runtime gap > 1800s at 0.20: low_signal boosts immediately on lamp #1 (0.20 -> 0.75)
+    miss_app = _app(0.20, settled=True)
+    miss_app.state.led_glow_settled_score = LED_GLOW_TARGET
+    miss_app.state.led_glow_last_active_at = time.time() - (GUIDANCE_STATE_MAX_AGE_S + 60.0)
+    _read(miss_app, 0.0, ok=False, area=0, reason="low_signal", clipped=NO_GLARE)
+    assert miss_app.state.led.guidance_scale == pytest.approx(DAYLIGHT_SAFE_START_SCALE)
+    assert miss_app.state.led.set_calls == [pytest.approx(DAYLIGHT_SAFE_START_SCALE)]
+    assert miss_app.state.led_glow_settled is False
+    assert miss_app.state.led_glow_settled_score == 0.0
+
+
+def test_dimmed_brightness_steps_smoothly_upward_without_bouncing_to_floor():
+    from katrain.web.server import DAYLIGHT_SAFE_START_SCALE
 
     app = _app(DAYLIGHT_SAFE_START_SCALE, settled=False)
-    # Dim down from 0.75 in daylight
-    _adjust_led_brightness(
-        app,
-        {
-            "row": 4,
-            "col": 4,
-            "lit_at": 1.0,
-            "ok": True,
-            "score": 4.0 * LED_GLOW_TARGET,
-            "clipped": 0.0,
-            "area": 200,
-            "ambient_proxy": DAYLIGHT_AMBIENT_THRESHOLD + 80.0,
-        },
-        logging.getLogger("t"),
-    )
+    _read(app, 4.0 * LED_GLOW_TARGET, area=200)
     assert app.state.led.guidance_scale == pytest.approx(0.375)
 
-    # Slightly dim reading afterwards steps smoothly via sqrt(2.0), never bouncing straight back to 0.75
-    _adjust_led_brightness(
-        app,
-        {
-            "row": 4,
-            "col": 4,
-            "lit_at": 2.0,
-            "ok": True,
-            "score": 0.5 * LED_GLOW_TARGET,
-            "clipped": 0.0,
-            "area": 200,
-            "ambient_proxy": DAYLIGHT_AMBIENT_THRESHOLD + 80.0,
-        },
-        logging.getLogger("t"),
-    )
+    _read(app, 0.5 * LED_GLOW_TARGET, area=200)
     assert app.state.led.guidance_scale == pytest.approx(0.375 * (2.0**0.5))
     assert app.state.led.guidance_scale < DAYLIGHT_SAFE_START_SCALE
+
+
+def test_deprecated_software_ae_cli_flag_coerces_to_hardware_and_ae_target_is_noop(monkeypatch, caplog):
+    import sys
+    import katrain.web.server as server
+
+    parser = server.build_parser()
+    default_args = parser.parse_args([])
+    assert default_args.vision_auto_exposure is None
+
+    parsed = parser.parse_args(["--vision-auto-exposure", "software", "--vision-ae-target", "145"])
+    assert parsed.vision_auto_exposure == "software"
+    assert parsed.vision_ae_target == "145"
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert server._coerce_vision_auto_exposure("software", logging.getLogger("t")) == "hardware"
+    assert "deprecated" in caplog.text.lower()
+    assert server._coerce_vision_auto_exposure(None, logging.getLogger("t")) is None
+    assert server._coerce_vision_auto_exposure("hardware", logging.getLogger("t")) == "hardware"
+    assert server._coerce_vision_auto_exposure("off", logging.getLogger("t")) == "off"
+
+    monkeypatch.setattr(server.settings, "_vision_config", None, raising=False)
+    monkeypatch.setattr(server.settings, "_led_config", None, raising=False)
+    monkeypatch.setattr(server.settings, "_capture_config", None, raising=False)
+    monkeypatch.setattr(server.settings, "_physical_play_config", None, raising=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["katrain", "--vision-model", "m.onnx", "--vision-auto-exposure", "software", "--vision-ae-target", "145"],
+    )
+    monkeypatch.setattr(server, "build_frontend", lambda **kwargs: None)
+    monkeypatch.setattr(server, "create_app", lambda **kwargs: object())
+    monkeypatch.setitem(
+        sys.modules,
+        "uvicorn",
+        SimpleNamespace(
+            config=SimpleNamespace(LOGGING_CONFIG={"formatters": {"default": {}, "access": {}}}),
+            run=lambda app, **kwargs: None,
+        ),
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="katrain_web"):
+        server.run_web()
+    assert "deprecated" in caplog.text.lower()
+    assert server.settings._vision_config is not None
+    assert server.settings._vision_config.auto_exposure == "hardware"
+
+    # Omitted --vision-auto-exposure resolves to VisionServiceConfig's hardware default.
+    monkeypatch.setattr(server.settings, "_vision_config", None, raising=False)
+    monkeypatch.setattr(sys, "argv", ["katrain", "--vision-model", "m.onnx"])
+    server.run_web()
+    assert server.settings._vision_config is not None
+    assert server.settings._vision_config.auto_exposure == "hardware"

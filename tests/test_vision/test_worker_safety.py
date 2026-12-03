@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 
-from katrain.vision.board_state import BLACK, EMPTY, WHITE, BoardStateExtractor
+from katrain.vision.board_state import BLACK, WHITE, BoardStateExtractor
 from katrain.vision.camera import FrameMetadata
 from katrain.vision.config import DEFAULT_MARGIN_CELLS, BoardConfig
 from katrain.vision.config_service import VisionServiceConfig
@@ -1677,17 +1677,15 @@ def test_inprocess_transient_none_frames_do_not_trigger_board_lost_until_three_c
     assert len(evts) == 1
 
 
-def test_software_ae_and_probe_remain_completely_inactive_while_needs_frames_is_false():
+def test_passive_metering_and_camera_remain_inactive_while_needs_frames_is_false():
     """Active-camera-only contract: while needs_frames() is False (idle launcher/menu/screen play),
-    software AE, startup exposure probe, and meter_brightness must never read or mutate camera controls."""
-    from katrain.vision.camera import CAMERA_AUTO_EXPOSURE_MANUAL
-
+    camera reads and passive brightness metering remain completely inactive; when active, _last_bstats
+    updates without issuing any runtime request_controls calls."""
     calls = []
 
     class IdleSpyCamera:
         is_connected = True
         controls_effective = True
-        initial_exposure = 166.0
 
         def __init__(self):
             self._gen = 1
@@ -1696,31 +1694,25 @@ def test_software_ae_and_probe_remain_completely_inactive_while_needs_frames_is_
         def controls_generation(self):
             return self._gen
 
-        def request_controls(self, exposure=None, auto_exposure=None, gain=None):
+        def request_controls(self, exposure=None, auto_exposure=None):
             self._gen += 1
-            calls.append((exposure, auto_exposure, gain))
+            calls.append((exposure, auto_exposure))
 
         def read_frame_with_metadata(self):
-            meta = FrameMetadata(
-                1, 1, 1.0, self._gen, self._gen, True, 0.5, True, False, None, CAMERA_AUTO_EXPOSURE_MANUAL, None
-            )
+            meta = FrameMetadata(1, 1, 1.0, self._gen, self._gen, True, 0.5, True)
             return _board_frame([]), meta
 
         def is_frame_metadata_current(self, metadata):
             return True
 
-    from katrain.vision.auto_exposure import ExposureController
-
     cam = IdleSpyCamera()
     w = _make_inprocess(cam)
-    w._ae = ExposureController(target_lo=120.0, target_hi=170.0, min_exposure=2.0, max_exposure=1250.0)
     w._bound = False
     w._monitor = False
     w._viewer_active = False
     w.needs_frames = InProcessAdapter.needs_frames.__get__(w)
     assert w.needs_frames() is False
 
-    # Simulate _loop idle check directly via _ae_probe / _run_ae guard + needs_frames=False
     orig_read = cam.read_frame_with_metadata
     read_calls = []
 
@@ -1748,27 +1740,11 @@ def test_software_ae_and_probe_remain_completely_inactive_while_needs_frames_is_
     assert calls == []
     assert w._last_bstats is None
 
-    # Once active (needs_frames=True) with hardware-locked manual mode (exposure=None),
-    # probe runs once without touching gain, settles cleanly, and completes.
     seq = [1]
 
     def active_read():
         seq[0] += 1
-        applied_exp = calls[-1][0] if calls else None
-        meta = FrameMetadata(
-            1,
-            seq[0],
-            float(seq[0]),
-            cam._gen,
-            cam._gen,
-            True,
-            0.5,
-            True,
-            False,
-            applied_exp,
-            CAMERA_AUTO_EXPOSURE_MANUAL,
-            None,
-        )
+        meta = FrameMetadata(1, seq[0], float(seq[0]), cam._gen, cam._gen, True, 0.5, True)
         return _board_frame([]), meta
 
     cam.read_frame_with_metadata = active_read
@@ -1776,7 +1752,7 @@ def test_software_ae_and_probe_remain_completely_inactive_while_needs_frames_is_
     w._detector.detect.return_value = []
     w._bound = True
     assert w.needs_frames() is True
-    frames_left = [8]
+    frames_left = [4]
 
     def stop_after_active(board):
         orig_pub(board)
@@ -1788,114 +1764,11 @@ def test_software_ae_and_probe_remain_completely_inactive_while_needs_frames_is_
     w._running = True
     w._loop()
 
-    assert len(calls) >= 1
-    assert all(gain is None for _, _, gain in calls)
-    assert w._ae_probe_state == "done"
-
-
-def test_external_3_to_1_handoff_resets_stale_exposure_and_reprobes():
-    from katrain.vision.auto_exposure import ExposureController, meter_brightness
-    from katrain.vision.camera import CAMERA_AUTO_EXPOSURE_MANUAL
-
-    calls = []
-
-    class _Cam:
-        stream_generation = 1
-        controls_generation = 1
-
-        def request_controls(self, exposure=None, auto_exposure=None, gain=None):
-            self.controls_generation += 1
-            calls.append((exposure, auto_exposure, gain))
-
-    cam = _Cam()
-    w = _make_inprocess(cam)
-    w._ae = ExposureController(target_lo=120.0, target_hi=170.0, min_exposure=2.0, max_exposure=1250.0)
-    w._ae.seed(800.0)
-    w._ae_probe_state = "done"
-    w._ae_probe_done_key = (1, 1)
-
-    # Simulate external caller (e.g. GeometryCalibrationService) completing a 3->1 handoff without exposure
-    w._camera.controls_generation = 2
-    bright_frame = np.full((320, 320, 3), 150, dtype=np.uint8)
-    stats = meter_brightness(bright_frame)
-    meta_none_exp = FrameMetadata(
-        stream_generation=1,
-        frame_seq=1,
-        camera_read_monotonic=1.0,
-        controls_requested_generation=2,
-        controls_applied_generation=2,
-        controls_effective=True,
-        controls_completed_at=0.5,
-        ownership_known=True,
-        advisory=False,
-        exposure=None,
-        auto_exposure=CAMERA_AUTO_EXPOSURE_MANUAL,
-        gain=None,
-    )
-    w._run_ae(stats, metadata=meta_none_exp)
-    assert calls == [(100.0, CAMERA_AUTO_EXPOSURE_MANUAL, None)]
-    assert w._ae_probe_state == "probing"
-    assert w._ae._exposure is None
-
-    # Probe settles cleanly at 100.0 without touching gain or 800.0
-    w._ae_settle_frames_remaining = 0
-    w._run_ae(
-        stats,
-        metadata=FrameMetadata(
-            stream_generation=1,
-            frame_seq=2,
-            camera_read_monotonic=2.0,
-            controls_requested_generation=3,
-            controls_applied_generation=3,
-            controls_effective=True,
-            controls_completed_at=0.5,
-            ownership_known=True,
-            advisory=False,
-            exposure=100.0,
-            auto_exposure=CAMERA_AUTO_EXPOSURE_MANUAL,
-            gain=None,
-        ),
-    )
-    assert w._ae_probe_state == "done"
-    assert w._ae.current_exposure == pytest.approx(100.0)
-
-
-def test_stub_camera_with_static_generations_does_not_reprobe_in_loop():
-    from katrain.vision.auto_exposure import ExposureController, meter_brightness
-    from katrain.vision.camera import CAMERA_AUTO_EXPOSURE_MANUAL
-
-    calls = []
-
-    class _StubCam:
-        stream_generation = 1
-        controls_generation = 5
-
-        def request_controls(self, exposure=None, auto_exposure=None, gain=None):
-            calls.append((exposure, auto_exposure, gain))
-
-    w = _make_inprocess(_StubCam())
-    w._ae = ExposureController(target_lo=120.0, target_hi=170.0, min_exposure=2.0, max_exposure=1250.0)
-    w._ae.seed(100.0)
-    w._ae_probe_state = "done"
-    w._ae_probe_done_key = (1, 5)
-    stats = meter_brightness(np.full((320, 320, 3), 150, dtype=np.uint8))
-    meta = FrameMetadata(
-        stream_generation=1,
-        frame_seq=1,
-        camera_read_monotonic=1.0,
-        controls_requested_generation=5,
-        controls_applied_generation=5,
-        controls_effective=True,
-        controls_completed_at=0.5,
-        ownership_known=True,
-        advisory=False,
-        exposure=None,
-        auto_exposure=CAMERA_AUTO_EXPOSURE_MANUAL,
-        gain=None,
-    )
-    w._run_ae(stats, metadata=meta)
     assert calls == []
-    assert w._ae_probe_state == "done"
+    assert w._last_bstats is not None
+    assert not hasattr(w, "_ae")
+    assert not hasattr(w, "_ae_probe_state")
+    assert not hasattr(w, "_last_camera_metadata")
 
 
 def test_unbind_clears_last_raw_and_bstats_and_glow_pending():
@@ -1905,11 +1778,11 @@ def test_unbind_clears_last_raw_and_bstats_and_glow_pending():
     w = _make_inprocess(MagicMock())
     w._last_raw = np.zeros((10, 10, 3), dtype=np.uint8)
     w._last_bstats = meter_brightness(np.full((64, 64, 3), 128, dtype=np.uint8))
-    w._last_camera_metadata = FrameMetadata(1, 1.0, 1, 1, True, 0.5, True, False)
     w._glow_pending = {(3, 3)}
     w._cmd_queue.put(WorkerCommand(CommandType.UNBIND))
     w._drain_commands()
     assert w._last_raw is None
     assert w._last_bstats is None
-    assert w._last_camera_metadata is None
     assert w._glow_pending == set()
+    assert not hasattr(w, "_last_camera_metadata")
+    assert not hasattr(w, "_ae")

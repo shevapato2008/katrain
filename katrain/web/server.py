@@ -987,6 +987,7 @@ async def _initialize_board(app: FastAPI, log):
             app.state.led_failsafe_task = asyncio.create_task(_led_failsafe_loop(app))
             # 上次学到的引导亮度必须在**第一盏灯点亮之前**装回去 —— 晚一步就等于让用户先卡一手,
             # 那正是 09-24 那次故障(见 `_load_guidance_scale`)。
+            app.state.led_glow_last_active_at = None
             _load_guidance_scale(app, log)
             log.info("LED service started (port=%s)", led_config.serial_port)
     else:
@@ -1132,6 +1133,9 @@ async def _initialize_board(app: FastAPI, log):
         def seed_guidance_brightness(score: float, scale: float) -> None:
             app.state.led_glow_settled = False
             app.state.led_glow_settled_score = float(score)
+            app.state.led_consecutive_unusable = 0
+            app.state.led_last_unusable_coord = None
+            app.state.led_glow_last_active_at = time.time()
             _save_guidance_scale(app, scale, False, float(score), log)
 
         app.state.geometry_calibration = GeometryCalibrationService(
@@ -5271,7 +5275,6 @@ LED_GLARE_BRIGHTEN_STEP = 1.25
 LED_GLARE_MAX_GLOW = 50000.0
 DAYLIGHT_SAFE_START_SCALE = 0.75
 GUIDANCE_STATE_MAX_AGE_S = 1800.0
-DAYLIGHT_AMBIENT_THRESHOLD = 220.0
 
 
 def _guidance_state_path(app: FastAPI):
@@ -5288,6 +5291,7 @@ def _load_guidance_scale(app: FastAPI, log) -> None:
     灯以满亮度点亮、裸灯读数 79056,白子(透光)压上去就成了一团光,16 分钟没进检测板、整局卡死。
     调亮度的环本身是好的,它只是每次重启都得从头再学一遍 —— 而「学」的代价是让用户先卡一手。
     """
+    app.state.led_glow_last_active_at = None
     led = getattr(app.state, "led", None)
     path = _guidance_state_path(app)
     if led is None or path is None or not hasattr(led, "set_guidance_scale") or not path.exists():
@@ -5303,11 +5307,14 @@ def _load_guidance_scale(app: FastAPI, log) -> None:
         settled_score = float(saved.get("settled_score", 0.0) or 0.0)
         if not math.isfinite(settled_score) or settled_score < 0:
             settled_score = 0.0  # 缺/坏就当没有:反光那一步退回只受 STEP 约束,不会更危险
-        age_s = max(0.0, time.time() - path.stat().st_mtime)
+        mtime = path.stat().st_mtime
+        age_s = max(0.0, time.time() - mtime)
+        last_active_at: float | None = mtime
         if age_s > GUIDANCE_STATE_MAX_AGE_S and scale < DAYLIGHT_SAFE_START_SCALE:
             scale = DAYLIGHT_SAFE_START_SCALE
             settled = False
             settled_score = 0.0
+            last_active_at = None
 
     except Exception as exc:  # 坏文件不该挡住开机:回落到默认亮度,像没有这个文件一样
         log.warning("Ignoring unreadable LED guidance state at %s: %s", path, exc)
@@ -5315,6 +5322,7 @@ def _load_guidance_scale(app: FastAPI, log) -> None:
     led.set_guidance_scale(scale)
     app.state.led_glow_settled = settled
     app.state.led_glow_settled_score = settled_score
+    app.state.led_glow_last_active_at = last_active_at
     log.info("LED guidance brightness restored: %.2f (settled=%s) from %s", led.guidance_scale, settled, path)
 
 
@@ -5369,17 +5377,31 @@ def _adjust_led_brightness(app: FastAPI, data: dict, log) -> None:
     # **确实看见了光、只是分不清是哪一团**。那条路上 peak>=PEAK_MIN_ROI,「两帧都饱和」的不等式
     # 不成立,判据在它上面失去意义。判在 score 上而不是 reason 字符串上:reason 在失败时是常量。
     glare = not data.get("ok") and score <= 0 and float(data.get("clipped") or 0.0) >= LED_GLARE_CLIPPED_FRAC
-    ambient_raw = data.get("ambient_proxy")
-    ambient_proxy = float(ambient_raw) if ambient_raw is not None else None
-    in_daylight = (
-        ambient_proxy is not None and math.isfinite(ambient_proxy) and ambient_proxy >= DAYLIGHT_AMBIENT_THRESHOLD
+    transport_ok = bool(led.is_connected()) if callable(getattr(led, "is_connected", None)) else True
+    board_ok = (led.is_board_connected() is not False) if callable(getattr(led, "is_board_connected", None)) else True
+    led_connected = transport_ok and board_ok
+    now = time.time()
+    last_active = getattr(app.state, "led_glow_last_active_at", None)
+    is_stale_gap = last_active is not None and (now - float(last_active)) > GUIDANCE_STATE_MAX_AGE_S
+    row_val, col_val = data.get("row"), data.get("col")
+    valid_coord = row_val is not None and col_val is not None
+    coord = (int(row_val), int(col_val)) if valid_coord else None
+    dim_miss = (
+        (not usable)
+        and (not glare)
+        and score <= 0
+        and str(data.get("reason") or "") in {"low_signal", "no_blob"}
+        and int(data.get("area") or 0) <= LED_GLOW_MAX_AREA
+        and valid_coord
+        and led_connected
     )
     ratio = LED_GLOW_TARGET / score if score > 0 else 0.0
     after, now_settled, why = before, settled, "no-op"
 
     if glare and settled:
         app.state.led_consecutive_unusable = 0
-        app.state.led_daylight_dimmed = False
+        app.state.led_last_unusable_coord = None
+        app.state.led_glow_last_active_at = now
         # 规则 3+4:这盏灯落在镜面反光上,相机看不见它 ⇒ 调亮**全局**并**解锁**。
         # `and settled` 是承重的:抬完就解锁 ⇒ **一次收敛之后最多只抬一次**,棘轮在结构上不可能存在。
         # 没有它:0.665 →1.25→ 0.831 →1.25→ 1.00,两次误判就回到 09-24 那个卡死 16 分钟的亮度并落盘,
@@ -5393,38 +5415,39 @@ def _adjust_led_brightness(app: FastAPI, data: dict, log) -> None:
         now_settled = False
         why = "glare"
     elif not usable:
-        unusable_key = (data.get("row"), data.get("col"), data.get("lit_at"))
-        if (
-            not glare
-            and in_daylight
-            and int(data.get("area") or 0) <= LED_GLOW_MAX_AREA
-            and unusable_key != getattr(app.state, "led_last_unusable_key", None)
-        ):
-            app.state.led_last_unusable_key = unusable_key
-            app.state.led_consecutive_unusable = int(getattr(app.state, "led_consecutive_unusable", 0)) + 1
-        else:
-            app.state.led_consecutive_unusable = 0
-        if (
-            not glare
-            and in_daylight
-            and int(getattr(app.state, "led_consecutive_unusable", 0)) >= 2
-            and before < DAYLIGHT_SAFE_START_SCALE
-        ):
-            after = DAYLIGHT_SAFE_START_SCALE
-            now_settled = False
-            why = "daylight-unusable-boost"
-            app.state.led_consecutive_unusable = 0
-            app.state.led_daylight_dimmed = False
+        if dim_miss and before < DAYLIGHT_SAFE_START_SCALE:
+            if is_stale_gap:
+                after = DAYLIGHT_SAFE_START_SCALE
+                now_settled = False
+                why = "stale-dim-boost"
+                app.state.led_consecutive_unusable = 0
+                app.state.led_last_unusable_coord = None
+                app.state.led_glow_last_active_at = now
+            else:
+                if coord != getattr(app.state, "led_last_unusable_coord", None):
+                    app.state.led_last_unusable_coord = coord
+                    app.state.led_consecutive_unusable = int(getattr(app.state, "led_consecutive_unusable", 0)) + 1
+                if int(getattr(app.state, "led_consecutive_unusable", 0)) >= 2:
+                    after = DAYLIGHT_SAFE_START_SCALE
+                    now_settled = False
+                    why = "dim-unusable-boost"
+                    app.state.led_consecutive_unusable = 0
+                    app.state.led_last_unusable_coord = None
+                    app.state.led_glow_last_active_at = now
+                else:
+                    why = "unusable"
         else:
             # 手挡住了 / 灯没亮 / 串口掉线 / 两团光分不清:不是反光,什么都不做。
             # 还在收敛途中撞上反光也走这里 —— 手上还没有一个「调好了的值」可以往上抬一步。
+            app.state.led_consecutive_unusable = 0
+            app.state.led_last_unusable_coord = None
             why = "glare-unsettled" if glare else "unusable"
     else:
         app.state.led_consecutive_unusable = 0
-        app.state.led_last_unusable_key = None
-        if not in_daylight:
-            app.state.led_daylight_dimmed = False
-        if settled and LED_GLOW_RELATCH[0] <= ratio <= LED_GLOW_RELATCH[1]:
+        app.state.led_last_unusable_coord = None
+        app.state.led_glow_last_active_at = now
+        effective_settled = False if (is_stale_gap and before < DAYLIGHT_SAFE_START_SCALE) else settled
+        if effective_settled and LED_GLOW_RELATCH[0] <= ratio <= LED_GLOW_RELATCH[1]:
             why = "settled"  # 规则 1:调好了,小偏差就别再动它
         else:
             if LED_GLOW_DEADBAND[0] <= ratio <= LED_GLOW_DEADBAND[1]:
@@ -5438,21 +5461,7 @@ def _adjust_led_brightness(app: FastAPI, data: dict, log) -> None:
                 step = min(LED_GLOW_STEP[1], max(LED_GLOW_STEP[0], ratio**0.5))
                 after = min(1.0, max(MIN_GUIDANCE_SCALE, before * step))
                 now_settled = False  # 偏到 RELATCH 之外 = 条件真的变了,重新开环
-                why = "reopened" if settled else "converging"
-                if (
-                    in_daylight
-                    and ratio > LED_GLOW_DEADBAND[1]
-                    and before < DAYLIGHT_SAFE_START_SCALE
-                    and after < DAYLIGHT_SAFE_START_SCALE
-                    and not getattr(app.state, "led_daylight_dimmed", False)
-                ):
-                    after = DAYLIGHT_SAFE_START_SCALE
-                    now_settled = False
-                    why = f"{why}+daylight-floor"
-        if in_daylight and after < before - 1e-6:
-            app.state.led_daylight_dimmed = True
-        elif now_settled or not in_daylight:
-            app.state.led_daylight_dimmed = False
+                why = "reopened" if effective_settled else "converging"
     log.info(
         "LED glow at (%s,%s): ok=%s reason=%s clipped=%.3f score=%.0f peak=%s area=%s "
         "-> guidance brightness %.2f -> %.2f (%s, target %.0f, settled %s -> %s)",
@@ -5480,6 +5489,8 @@ def _adjust_led_brightness(app: FastAPI, data: dict, log) -> None:
         # (死区允许收敛在 43750,按目标值算会抬过 60000 那条线)。
         if now_settled:
             app.state.led_glow_settled_score = score
+        elif after > before:
+            app.state.led_glow_settled_score = 0.0
         # 落盘的是**生效后**的值(set_guidance_scale 会把它夹进 [MIN,1]),不是我们算出来的那个 ——
         # 存一个从没真正生效过的数字,下次开机就从它起步,等于把一个没验证过的亮度当成学习结果。
         _save_guidance_scale(
@@ -6795,7 +6806,16 @@ def build_frontend(force: bool = False):
         sys.exit(1)
 
 
-def run_web():
+def _coerce_vision_auto_exposure(value: str | None, log) -> str | None:
+    if value == "software":
+        log.warning(
+            "--vision-auto-exposure=software is deprecated and has been replaced by hardware AE; using hardware"
+        )
+        return "hardware"
+    return value
+
+
+def build_parser() -> argparse.ArgumentParser:
     default_host = settings.KATRAIN_HOST
     default_port = settings.KATRAIN_PORT
     parser = argparse.ArgumentParser(description="Run KaTrain Web UI server")
@@ -6901,16 +6921,15 @@ def run_web():
     )
     parser.add_argument(
         "--vision-auto-exposure",
-        choices=["software", "hardware", "off"],
+        choices=["hardware", "off", "software"],
         default=None,
-        help="Runtime exposure control: native camera AE, software AE, or off "
-        "(default: software; software AE is advisory-only on macOS).",
+        help="Runtime exposure control: hardware (native camera AE, default) or off "
+        "(legacy 'software' is deprecated and coerced to 'hardware').",
     )
     parser.add_argument(
         "--vision-ae-target",
         default=None,
-        help="Software-AE target brightness as either a LO-HI gray-level band (e.g. 120-170) or a single "
-        "midpoint value (e.g. 145) (default: 120-170).",
+        help="Deprecated no-op flag kept for CLI backward compatibility (ignored).",
     )
     parser.add_argument(
         "--led-serial-port",
@@ -6962,6 +6981,12 @@ def run_web():
         help="摆谱时逐手拍照采 YOLO 训练帧(需同时给 --capture-camera)。默认关:上线版摆谱不拍照。"
         " Also settable via $KATRAIN_BAIPU_COLLECT=1.",
     )
+    return parser
+
+
+def run_web():
+    log = logging.getLogger("katrain_web")
+    parser = build_parser()
     args, _unknown = parser.parse_known_args()
     settings._hardware_vision_dir = args.hardware_vision_dir
     if args.baipu_fiducial_mode:
@@ -6999,12 +7024,11 @@ def run_web():
             vision_kwargs["frame_average"] = args.vision_frame_average
         if args.vision_ambiguous_confidence is not None:
             vision_kwargs["ambiguous_confidence"] = args.vision_ambiguous_confidence
-        if args.vision_auto_exposure is not None:
-            vision_kwargs["auto_exposure"] = args.vision_auto_exposure
+        coerced_ae = _coerce_vision_auto_exposure(args.vision_auto_exposure, log)
+        if coerced_ae is not None:
+            vision_kwargs["auto_exposure"] = coerced_ae
         if args.vision_reference_check is not None:
             vision_kwargs["reference_check"] = args.vision_reference_check
-        if args.vision_ae_target is not None:
-            vision_kwargs["ae_target"] = args.vision_ae_target
         settings._vision_config = VisionServiceConfig(**vision_kwargs)
 
     # Configure LED service if a serial port was provided

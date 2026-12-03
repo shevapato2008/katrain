@@ -298,9 +298,8 @@ def test_blinking_removal_cell_does_not_drop_steady_guidance_glow_measurement():
     assert (event["row"], event["col"]) == (5, 7) and event["ok"]
 
 
-def test_skipped_measurement_when_last_raw_is_none_and_carries_ambient_proxy():
+def test_skipped_measurement_when_last_raw_is_none_and_omits_exposure_fields():
     from katrain.vision.auto_exposure import BrightnessStats
-    from katrain.vision.camera import CAMERA_AUTO_EXPOSURE_MANUAL, FrameMetadata
 
     adapter = _adapter()
     adapter._last_raw = None
@@ -310,16 +309,14 @@ def test_skipped_measurement_when_last_raw_is_none_and_carries_ambient_proxy():
     adapter._measure_pending_glow(_lamp(5, 7, 120))
     assert _glow_events(adapter) == []
 
-    # Next move/lamp with explicit manual exposure + bstats includes ambient_proxy & exposure
+    # Next move/lamp emits led_glow without exposure or ambient_proxy fields
     adapter._last_raw = DARK
-    adapter._last_bstats = BrightnessStats(median=145.0, clip_frac=0.0, shadow_frac=0.0, max_cell_clip_frac=0.0)
-    adapter._last_camera_metadata = FrameMetadata(
-        1, 2, 10.0, 1, 1, True, 9.0, True, False, 25.0, CAMERA_AUTO_EXPOSURE_MANUAL, 64.0
-    )
+    adapter._last_bstats = BrightnessStats(median=145.0, clip_frac=0.0, shadow_frac=0.0)
     adapter._cmd_queue.put(WorkerCommand(action=CommandType.SET_LIT_POINTS, data={"points": [[6, 8]]}))
     adapter._drain_commands()
     adapter._measure_pending_glow(_lamp(6, 8, 120))
     [event] = _glow_events(adapter)
     assert (event["row"], event["col"]) == (6, 8)
-    assert event["exposure"] == 25.0
-    assert event["ambient_proxy"] is not None and event["ambient_proxy"] > 900.0
+    assert event["ok"] is True
+    assert "ambient_proxy" not in event
+    assert "exposure" not in event

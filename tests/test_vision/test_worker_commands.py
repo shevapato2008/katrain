@@ -722,7 +722,6 @@ def test_subprocess_confirmation_diagnostic_reports_selected_path(peak, count, e
     worker._config = {"use_clahe": False, "enhance": "none"}
     worker._enhance_mode = "none"
     worker._add_threshold = 0.5
-    worker._ae = None
     worker._averager.add.side_effect = lambda frame: frame
     worker._detector = MagicMock()
     worker._detector.detect.return_value = []
@@ -769,7 +768,6 @@ def test_subprocess_suspect_cell_routes_to_ambiguous_card_not_autoplay(
     worker._config = {"use_clahe": False, "enhance": "none"}
     worker._enhance_mode = "none"
     worker._add_threshold = 0.5
-    worker._ae = None
     worker._averager.add.side_effect = lambda frame: frame
     worker._detector = MagicMock()
     worker._detector.detect.return_value = []
@@ -830,7 +828,6 @@ def test_subprocess_confirmed_move_is_stamped_with_the_observation_it_publishes(
     worker._config = {"use_clahe": False, "enhance": "none"}
     worker._enhance_mode = "none"
     worker._add_threshold = 0.5
-    worker._ae = None
     worker._averager.add.side_effect = lambda frame: frame
     worker._detector = MagicMock()
     worker._detector.detect.return_value = []
@@ -1047,7 +1044,6 @@ class TestSubprocessMotionGating:
         w._config = {"use_clahe": False, "enhance": "none"}
         w._enhance_mode = "none"
         w._add_threshold = 0.5
-        w._ae = None
         w._last_bstats = None
         w._averager.add.return_value = frame
         w._detector = MagicMock()
@@ -1234,7 +1230,6 @@ def test_subprocess_every_carded_confirmation_charges_even_when_the_prompt_is_su
     worker._config = {"use_clahe": False, "enhance": "none"}
     worker._enhance_mode = "none"
     worker._add_threshold = 0.5
-    worker._ae = None
     worker._averager.add.side_effect = lambda frame: frame
     worker._detector = MagicMock()
     worker._detector.detect.return_value = []
@@ -1251,74 +1246,6 @@ def test_subprocess_every_carded_confirmation_charges_even_when_the_prompt_is_su
 
 
 test_subprocess_every_carded_confirmation_charges_even_when_the_prompt_is_suppressed.__doc__ = _CHARGE_TWICE_DOC
-
-
-_AE_DOC = """Software AE must be muted only on the frame that DECIDES a confirmation.
-
-    Since L1 every changed cell is its own candidate, so the old gate
-    (`pending_move is not None`) goes true the moment any cell lights up anywhere and
-    with two cells lit never goes false again — measured open 1/200 frames against
-    199/200 before L1. ExposureController never even EVALUATES while muted (`_last_eval`
-    is set inside update(), which the gate returns before), so exposure freezes outright,
-    and the 2026-09-20 session names sunlight as a factor while (18,13) was lit 405 s:
-    frozen exposure -> worse image -> more phantom candidate frames -> gate stays shut.
-
-    The mock's `about_to_confirm` is set EXPLICITLY on both branches: a bare MagicMock
-    attribute is truthy, which is the trap that made the round-1 is_suspect tests run
-    one branch twice.
-
-    Mutations proven in a disposable worktree, each killing a different half:
-      - `if self._move_detector.about_to_confirm:` -> `if self._move_detector.pending_move is not None:`
-        (the predicate this replaces) -> red on the FIRST half, "Expected 'update' to
-        have been called once. Called 0 times." — pending_move is a truthy MagicMock, so
-        AE never actuates at all. This is the regression the change exists to fix.
-      - the gate REMOVED (`if False:`) -> red on the SECOND half, "Expected 'update' to
-        not have been called. Called 1 times."
-    Negating the gate instead (`if not ... about_to_confirm:`) also turns it red, but on
-    the FIRST assertion, so it does not prove the second half bites — that is why the
-    removal mutation is the one recorded here."""
-
-
-def _assert_ae_actuates_off_the_deciding_frame(worker):
-    stats = SimpleNamespace(median=100.0, clip_frac=0.0)
-
-    worker._move_detector.count = 3  # consistency_frames - 2
-    worker._move_detector.about_to_confirm = False
-    worker._run_ae(stats)
-    worker._ae.update.assert_called_once()
-
-    worker._ae.reset_mock()
-    worker._ae_advisory = False  # the first call fell to advisory (stub camera has no controls)
-    worker._move_detector.count = 4  # consistency_frames - 1
-    worker._move_detector.about_to_confirm = True
-    worker._run_ae(stats)
-    worker._ae.update.assert_not_called()
-
-
-def _ae_probe(worker):
-    worker._ae_advisory = False
-    worker._camera = SimpleNamespace()
-    worker._ae = MagicMock()
-    worker._last_bstats = None
-    worker._move_detector = MagicMock()
-    worker._move_detector.consistency_frames = 5
-    return worker
-
-
-def test_inprocess_ae_is_muted_only_on_the_frame_that_decides_a_confirmation():
-    _assert_ae_actuates_off_the_deciding_frame(_ae_probe(_inprocess_worker()))
-
-
-test_inprocess_ae_is_muted_only_on_the_frame_that_decides_a_confirmation.__doc__ = _AE_DOC
-
-
-def test_subprocess_ae_is_muted_only_on_the_frame_that_decides_a_confirmation():
-    from katrain.vision.worker import _VisionWorkerLoop
-
-    _assert_ae_actuates_off_the_deciding_frame(_ae_probe(_VisionWorkerLoop.__new__(_VisionWorkerLoop)))
-
-
-test_subprocess_ae_is_muted_only_on_the_frame_that_decides_a_confirmation.__doc__ = _AE_DOC
 
 
 _PROMOTER_DOC = """The stuck-stone promoter is the ONLY route a sub-add-confidence real
@@ -1390,7 +1317,6 @@ def test_subprocess_promoter_runs_unless_a_confirmation_is_one_frame_away(about_
     worker._config = {"use_clahe": False, "enhance": "none"}
     worker._enhance_mode = "none"
     worker._add_threshold = 0.5
-    worker._ae = None
     worker._averager.add.side_effect = lambda frame: frame
     worker._detector = MagicMock()
     worker._detector.detect.return_value = []
@@ -1452,7 +1378,6 @@ def _run_real_detector_confirmation(
     worker._config = {"capture_fps": 100000, "use_clahe": False, "enhance": "none"}
     worker._enhance_mode = "none"
     worker._add_threshold = 0.5
-    worker._ae = None
     worker._camera = camera
     worker._overlay_lock = MagicMock()
     worker._overlay = MagicMock()
@@ -1768,7 +1693,6 @@ def test_monitor_mode_rejects_unaveraged_witness_phantom(kind):
     worker._config = {"capture_fps": 100000, "use_clahe": False, "enhance": "none"}
     worker._enhance_mode = "none"
     worker._add_threshold = 0.5
-    worker._ae = None
     worker._camera = camera
     worker._overlay_lock = MagicMock()
     worker._overlay = MagicMock()
@@ -1857,7 +1781,6 @@ def test_inprocess_unbind_and_stop_monitor_clear_ref_dispute_and_monitor_ignores
     worker._config = {"capture_fps": 100000, "use_clahe": False, "enhance": "none"}
     worker._enhance_mode = "none"
     worker._add_threshold = 0.5
-    worker._ae = None
     worker._camera = camera
     worker._overlay_lock = MagicMock()
     worker._overlay = MagicMock()
@@ -1879,3 +1802,17 @@ def test_inprocess_unbind_and_stop_monitor_clear_ref_dispute_and_monitor_ignores
 
     events = list(worker._event_queue.queue)
     assert len([e for e in events if isinstance(e, dict) and e.get("type") == "move_confirmed"]) == 1
+
+
+def test_inprocess_and_subprocess_brightness_log_formats_without_software_ae():
+    from katrain.vision.auto_exposure import BrightnessStats
+
+    inproc = _inprocess_worker()
+    subproc = _subprocess_motion_worker()
+    subproc._last_bstats = None
+
+    for worker in (inproc, subproc):
+        assert not hasattr(worker, "_ae")
+        assert worker._brightness_log() == ""
+        worker._last_bstats = BrightnessStats(median=140.0, clip_frac=0.0, shadow_frac=0.0)
+        assert worker._brightness_log() == "bright=140(clip=0.0%)"

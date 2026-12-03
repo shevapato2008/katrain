@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from katrain.vision.auto_exposure import BrightnessStats, ExposureController, meter_brightness
+from katrain.vision.auto_exposure import BrightnessStats, meter_brightness
 
 
 def board_image(level, size=200, margin_frac=0.05):
@@ -32,99 +32,6 @@ class TestMeterBrightness:
     def test_grayscale_input_supported(self):
         img = np.full((200, 200), 100, dtype=np.uint8)
         assert meter_brightness(img).median == pytest.approx(100, abs=2)
-
-
-def stats(median, clip=0.0, shadow=0.0):
-    return BrightnessStats(median=median, clip_frac=clip, shadow_frac=shadow)
-
-
-def controller(**kw):
-    defaults = dict(target_lo=120.0, target_hi=170.0, eval_interval=2.0, holdoff=2.0, confirm_evals=2)
-    defaults.update(kw)
-    c = ExposureController(**defaults)
-    c.seed(1000.0)
-    return c
-
-
-class TestExposureController:
-    def test_in_band_never_acts(self):
-        c = controller()
-        for t in range(0, 100, 3):
-            assert c.update(stats(145), float(t)) is None
-
-    def test_single_out_of_band_eval_does_not_act(self):
-        c = controller()
-        assert c.update(stats(60), 0.0) is None  # streak 1 of 2
-
-    def test_second_consecutive_low_eval_raises_exposure(self):
-        c = controller()
-        assert c.update(stats(60), 0.0) is None
-        new = c.update(stats(60), 3.0)
-        assert new is not None and new > 1000.0
-
-    def test_correction_is_damped_and_quantized(self):
-        c = controller(damping=0.6)
-        c.update(stats(60), 0.0)
-        new = c.update(stats(60), 3.0)
-        # full correction 145/60=2.42x; damped 2.42^0.6=1.70x -> 1700, flicker-quantized to 100s
-        assert new == pytest.approx(1700, abs=100)
-        assert new % 100 == 0
-
-    def test_high_median_lowers_exposure(self):
-        c = controller()
-        c.update(stats(230), 0.0)
-        new = c.update(stats(230), 3.0)
-        assert new is not None and new < 1000.0
-
-    def test_direction_flip_restarts_confirmation(self):
-        c = controller()
-        c.update(stats(60), 0.0)  # low, streak 1
-        assert c.update(stats(230), 3.0) is None  # flipped to high -> streak restarts
-        assert c.update(stats(230), 6.0) is not None  # high confirmed
-
-    def test_holdoff_suppresses_next_action(self):
-        c = controller(holdoff=5.0)
-        c.update(stats(60), 0.0)
-        assert c.update(stats(60), 3.0) is not None  # acts at t=3
-        assert c.update(stats(60), 6.0) is None  # inside holdoff
-        assert c.update(stats(60), 9.0) is None  # streak rebuilding after holdoff
-        assert c.update(stats(60), 12.0) is not None  # confirmed again
-
-    def test_eval_interval_throttles_sampling(self):
-        c = controller(eval_interval=2.0)
-        assert c.update(stats(60), 0.0) is None
-        assert c.update(stats(60), 0.5) is None  # ignored: too soon, streak NOT advanced
-        assert c.update(stats(60), 1.0) is None
-        assert c.update(stats(60), 2.5) is not None  # second real evaluation
-
-    def test_clip_guard_forces_step_down_with_in_band_median(self):
-        c = controller()
-        c.update(stats(145, clip=0.05), 0.0)
-        new = c.update(stats(145, clip=0.05), 3.0)
-        assert new is not None and new < 1000.0
-
-    def test_exposure_clamped_to_max(self):
-        c = controller(max_exposure=1500.0)
-        c.update(stats(20), 0.0)
-        new = c.update(stats(20), 3.0)
-        assert new == 1500.0
-
-    def test_no_action_when_already_pinned_at_clamp(self):
-        c = controller(max_exposure=1000.0)  # seeded exactly at max
-        c.update(stats(20), 0.0)
-        assert c.update(stats(20), 3.0) is None  # clamp -> same value -> no actuation
-
-    def test_unseeded_controller_uses_seed_default(self):
-        c = ExposureController(confirm_evals=1, seed_exposure=300.0)
-        new = c.update(stats(60), 0.0)
-        assert new is not None and new > 300.0
-
-    def test_band_position(self):
-        c = controller()
-        assert c.band_position(stats(145)) == "ok"
-        assert c.band_position(stats(60)) == "low"
-        assert c.band_position(stats(230)) == "high"
-        assert c.band_position(stats(145, clip=0.05)) == "high"  # glare counts as over
 
 
 class TestCameraRuntimeControls:
@@ -190,7 +97,7 @@ class TestCameraRuntimeControls:
         assert CAMERA_AUTO_EXPOSURE_ON == 3.0
 
     def test_pending_controls_applied_and_verified(self):
-        from unittest.mock import MagicMock, patch
+        from unittest.mock import MagicMock
 
         from katrain.vision.camera import CAMERA_AUTO_EXPOSURE_MANUAL, CameraManager
 
@@ -664,7 +571,7 @@ class TestCameraRuntimeControls:
     def test_readback_mismatch_marks_ineffective(self):
         from unittest.mock import MagicMock
 
-        from katrain.vision.camera import CAMERA_AUTO_EXPOSURE_MANUAL, CameraManager
+        from katrain.vision.camera import CameraManager
 
         cam = CameraManager(device_id=0)
         cap = MagicMock()
@@ -716,90 +623,23 @@ class TestConfigPlumbing:
         from katrain.vision.config_service import VisionServiceConfig
 
         wc = VisionServiceConfig().to_worker_config()
-        assert wc["auto_exposure"] == "software"
-        assert wc["ae_target_lo"] == 120.0
-        assert wc["ae_target_hi"] == 170.0
-        wc = VisionServiceConfig(auto_exposure="off", ae_target="100-140").to_worker_config()
+        assert wc["auto_exposure"] == "hardware"
+        assert "ae_target_lo" not in wc
+        assert "ae_target_hi" not in wc
+        wc = VisionServiceConfig(auto_exposure="off").to_worker_config()
         assert wc["auto_exposure"] == "off"
-        assert wc["ae_target_lo"] == 100.0
-        assert wc["ae_target_hi"] == 140.0
 
 
-def test_meter_brightness_cell_glare_across_non_divisible_and_tiny_resolutions():
-    for h, w in [(200, 200), (1920, 1080), (80, 120), (40, 40)]:
-        img = np.full((h, w, 3), 130, dtype=np.uint8)
-        pad_y, pad_x = int(round(h * 1.0 / 20)), int(round(w * 1.0 / 20))
-        img[pad_y : pad_y + max(8, (h - 2 * pad_y) // 19), pad_x : pad_x + max(8, (w - 2 * pad_x) // 19)] = 252
-        s = meter_brightness(img, margin_cells=1.0)
-        assert np.isfinite(s.median)
-        assert s.max_cell_clip_frac >= s.clip_frac
+def test_software_ae_symbols_removed_and_frame_metadata_8_positional_args():
+    import katrain.vision.auto_exposure as ae_mod
+    from katrain.vision.camera import CameraManager, FrameMetadata
 
-    # Single-cell glare on a dark board must not trigger on off-board margin ring
-    ring = np.full((200, 200, 3), 250, dtype=np.uint8)
-    pad = int(round(200 * 1.0 / 20))
-    ring[pad : 200 - pad, pad : 200 - pad] = 60
-    ring_stats = meter_brightness(ring, margin_cells=1.0)
-    assert ring_stats.median == pytest.approx(60, abs=2)
-    assert ring_stats.max_cell_clip_frac == 0.0
-
-
-def test_exposure_controller_glare_hysteresis_and_post_quantize_clamp_1250():
-    c = ExposureController(
-        target_lo=120.0,
-        target_hi=170.0,
-        min_exposure=2.0,
-        max_exposure=1250.0,
-        flicker_step=100.0,
-        confirm_evals=2,
-        eval_interval=1.0,
-        holdoff=1.0,
-        max_cell_clip_frac=0.25,
-        glare_hold_evals=4,
-    )
-    c.seed(1100.0)
-    assert c.update(BrightnessStats(median=30.0, clip_frac=0.0, shadow_frac=0.0, max_cell_clip_frac=0.0), 0.0) is None
-    capped = c.update(BrightnessStats(median=30.0, clip_frac=0.0, shadow_frac=0.0, max_cell_clip_frac=0.0), 2.0)
-    assert capped == 1250.0  # non-multiple of flicker_step still strictly clamped inside [2, 1250]
-
-    # Localized per-cell glare with normal median steps exposure DOWN and suppresses immediate step-ups
-    assert (
-        c.update(BrightnessStats(median=145.0, clip_frac=0.01, shadow_frac=0.0, max_cell_clip_frac=0.50), 5.0) is None
-    )
-    stepped = c.update(BrightnessStats(median=145.0, clip_frac=0.01, shadow_frac=0.0, max_cell_clip_frac=0.50), 7.0)
-    assert stepped is not None and stepped < 1250.0
-    # Even if board appears dim right after glare step-down, glare hold suppresses immediate step-up
-    for t in (10.0, 12.0, 14.0):
-        assert c.update(BrightnessStats(median=60.0, clip_frac=0.0, shadow_frac=0.0, max_cell_clip_frac=0.0), t) is None
-
-
-def test_compute_ambient_proxy_rejects_stale_shadow_exposure_until_explicit_write():
-    from katrain.vision.auto_exposure import compute_ambient_proxy
-    from katrain.vision.camera import CAMERA_AUTO_EXPOSURE_MANUAL, CAMERA_AUTO_EXPOSURE_ON
-
-    assert compute_ambient_proxy(145.0, None, CAMERA_AUTO_EXPOSURE_MANUAL, 64.0) is None
-    assert compute_ambient_proxy(145.0, 166.0, CAMERA_AUTO_EXPOSURE_ON, 64.0) is None
-    assert compute_ambient_proxy(145.0, 0.0, CAMERA_AUTO_EXPOSURE_MANUAL, 64.0) is None
-    bright = compute_ambient_proxy(145.0, 25.0, CAMERA_AUTO_EXPOSURE_MANUAL, 64.0)
-    assert bright == pytest.approx(145.0 * (166.0 / 25.0), rel=1e-4)
-
-
-def test_frame_metadata_8_positional_args_backward_compatible_and_carries_explicit_exposure(monkeypatch):
-    from katrain.vision.camera import CAMERA_AUTO_EXPOSURE_MANUAL, CameraManager, FrameMetadata
-
-    legacy = FrameMetadata(1, 2, 3.0, 4, 4, True, 2.5, False)
-    assert (legacy.exposure, legacy.auto_exposure, legacy.gain) == (None, None, None)
-
-    cam = CameraManager(device_id=0, warmup_seconds=0, lock_exposure=True, exposure=None)
-    cap = TestCameraRuntimeControls.FakeCapture(auto_exposure=3.0, exposure=166.0)
-    TestCameraRuntimeControls.open_with_captures(monkeypatch, cam, [cap])
-    assert cam.open() is True
-    assert cam.current_auto_exposure == CAMERA_AUTO_EXPOSURE_MANUAL
-    assert cam.current_exposure == 166.0  # stale shadow readback
-    assert cam.explicit_exposure is None  # never promoted as explicit exposure
-
-    cam.request_controls(exposure=120.0, auto_exposure=CAMERA_AUTO_EXPOSURE_MANUAL)
-    cam._apply_pending_controls()
-    assert cam.explicit_exposure == 120.0
-    assert cam._explicit_auto_exposure == CAMERA_AUTO_EXPOSURE_MANUAL
-    assert cam._explicit_gain is None
-    cam.close()
+    assert not hasattr(ae_mod, "ExposureController")
+    assert not hasattr(ae_mod, "compute_ambient_proxy")
+    assert not hasattr(BrightnessStats(median=128.0, clip_frac=0.0, shadow_frac=0.0), "max_cell_clip_frac")
+    assert not hasattr(CameraManager, "explicit_exposure")
+    meta = FrameMetadata(1, 2, 3.0, 4, 4, True, 2.5, False)
+    assert (meta.stream_generation, meta.frame_seq, meta.advisory) == (1, 2, False)
+    assert not hasattr(meta, "exposure")
+    assert not hasattr(meta, "auto_exposure")
+    assert not hasattr(meta, "gain")

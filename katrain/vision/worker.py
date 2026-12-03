@@ -17,7 +17,6 @@ import copy
 import logging
 import multiprocessing as mp
 import queue
-import sys
 import threading
 import time
 import uuid
@@ -29,9 +28,9 @@ from typing import Any
 import cv2
 import numpy as np
 
-from katrain.vision.auto_exposure import ExposureController, meter_brightness
+from katrain.vision.auto_exposure import meter_brightness
 from katrain.vision.board_state import BLACK, EMPTY, WHITE, BoardStateExtractor
-from katrain.vision.camera import CAMERA_AUTO_EXPOSURE_MANUAL, CameraManager
+from katrain.vision.camera import CameraManager
 from katrain.vision.config import BoardConfig, CameraConfig
 from katrain.vision.enhance import enhance_for_inference
 from katrain.vision.gating import (
@@ -145,19 +144,6 @@ class _VisionWorkerLoop:
         # Static-scene rolling average (weak-light noise ~4.7x down at n=8); reset on
         # motion / transform change / session reset so scene changes never ghost.
         self._averager = FrameAverager(config.get("frame_average", 8))
-        # Software AE: board-median brightness -> target band via exposure steps.
-        # Advisory-only where camera controls are inert (macOS).
-        self._ae: ExposureController | None = None
-        if config.get("auto_exposure", "software") == "software":
-            ae_kwargs = (
-                {"min_exposure": 2.0, "max_exposure": 1250.0, "seed_exposure": 166.0} if sys.platform == "linux" else {}
-            )
-            self._ae = ExposureController(
-                target_lo=config.get("ae_target_lo", 120.0),
-                target_hi=config.get("ae_target_hi", 170.0),
-                **ae_kwargs,
-            )
-        self._ae_advisory = False
         self._last_bstats = None
         self._move_detector = MoveDetector(
             consistency_frames=config.get("move_confirm_frames", 3),
@@ -328,6 +314,7 @@ class _VisionWorkerLoop:
         while self._running:
             self._process_commands()
             if not self.needs_frames():
+                self._last_bstats = None
                 self._maybe_publish_status()
                 time.sleep(0.25)
                 continue
@@ -380,10 +367,8 @@ class _VisionWorkerLoop:
                 if found and warped is not None:
                     board_detected = True
                     self._consecutive_failures = 0
-                    if self._ae is not None:
-                        # Meter the raw warped frame (pre-average, pre-CLAHE) — the reading
-                        # must reflect the actual sensor exposure, not our processing.
-                        self._run_ae(meter_brightness(warped))
+                    # Meter the raw warped frame (pre-average, pre-CLAHE) for diagnostic logging.
+                    self._last_bstats = meter_brightness(warped)
                     raw_warped = warped.copy()
                     warped = self._averager.add(warped)
                     # Pre-inference enhancement (CLAHE: validated weak-light confidence lift)
@@ -990,40 +975,9 @@ class _VisionWorkerLoop:
         logger.info("ambiguous promotion: sustained sub-add stone at (%d,%d) conf=%.2f", r, c, conf)
 
     def _brightness_log(self) -> str:
-        if self._last_bstats is None or self._ae is None:
+        if self._last_bstats is None:
             return ""
-        return f"bright={self._last_bstats.median:.0f}({self._ae.band_position(self._last_bstats)})"
-
-    def _run_ae(self, stats) -> None:
-        """One software-AE step: seed, actuate, or fall back to advisory mode."""
-        self._last_bstats = stats
-        if self._ae_advisory:
-            return  # actuation proven inert — brightness keeps flowing to the log
-        if getattr(self._camera, "controls_effective", None) is False:
-            self._ae_advisory = True
-            logger.info("AE: exposure controls ineffective on this platform — advisory mode only")
-            return
-        md = self._move_detector
-        about_to_confirm = (
-            md.about_to_confirm_for(getattr(self, "_expected_color", None))
-            if isinstance(md, MoveDetector)
-            else md.about_to_confirm
-        )
-        if about_to_confirm:
-            return  # never shift exposure on the frame that decides a confirmation
-        if self._ae.current_exposure is None:
-            self._ae.seed(getattr(self._camera, "initial_exposure", None))
-        new_exp = self._ae.update(stats, time.monotonic())
-        if new_exp is None:
-            return
-        request = getattr(self._camera, "request_controls", None)
-        if request is None:
-            self._ae_advisory = True
-            logger.info("AE: camera has no runtime controls — advisory mode only")
-            return
-        request(exposure=new_exp, auto_exposure=CAMERA_AUTO_EXPOSURE_MANUAL)
-        self._averager.reset()  # the brightness step must not blend into the average
-        logger.info("AE: median=%.0f clip=%.1f%% -> exposure %.0f", stats.median, stats.clip_frac * 100, new_exp)
+        return f"bright={self._last_bstats.median:.0f}(clip={self._last_bstats.clip_frac * 100:.1f}%)"
 
     @property
     def _game_active(self) -> bool:
@@ -1107,6 +1061,7 @@ class _VisionWorkerLoop:
                 self._averager.reset()
                 self._promoter.reset()
                 self._move_detector.reset_suspicion()  # a new session starts every cell at zero
+                self._last_bstats = None
             elif cmd.action == CommandType.CONFIRM_POSE_LOCK:
                 self._sync.invalidate_confirmed_move()
                 self._board_locked = True

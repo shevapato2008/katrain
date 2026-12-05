@@ -117,7 +117,7 @@ function LessonVideos({ lessonId }: { lessonId?: string }) {
             <p>{mediaState.title ? `当前大屏正在播放：${mediaState.title}` : '课程视频正在伴侣大屏播放，本机已自动静音'}</p>
             <button type="button" className="ogs-key ogs-key-primary" onClick={() => { void releaseRemoteMedia(); }}>切回本机播放</button>
           </div>}
-          {playbackError && <div className="ogs-video-notice" role="alert">
+          {playbackError && !remoteOccupied && <div className="ogs-video-notice" role="alert">
             <p>{text('videoPlaybackError')}</p>
             <button className="ogs-key" onClick={() => { setPlaybackError(false); setPlayerRevision(n => n + 1); }}>{text('videoPlaybackRetry')}</button>
             <button className="ogs-key ogs-key-primary" onClick={practice}>{text('videoPractice')}</button>

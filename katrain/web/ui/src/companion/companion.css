@@ -629,14 +629,47 @@
   white-space: normal;
 }
 
-:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card {
-  padding: 10px 14px;
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-player-pair {
+  height: auto;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-player-pair > .kiosk-player-card,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .ai-player-card {
+  position: static;
+  width: auto;
+  height: auto;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid #405948;
+  border-radius: 14px;
+  background: linear-gradient(180deg, #26362c, #15231b);
+  box-shadow: 0 3px 8px rgba(0, 0, 0, 0.28);
+  gap: 6px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-player-pair > .kiosk-player-card:is(.turn, .is-turn, [data-turn='true']) {
+  border-color: #69c98a;
+  background: linear-gradient(180deg, #2b6244, #1c432f);
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-player-pair > .kiosk-player-card > .kiosk-player-card__surface {
+  display: none;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card:first-child,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card:last-child {
+  padding-left: 14px;
+  padding-right: 14px;
 }
 
 :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card__name {
   height: auto;
-  min-height: 32px;
+  min-height: 30px;
   flex-wrap: wrap;
+  gap: 6px 8px;
 }
 
 :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card h4 {
@@ -645,7 +678,8 @@
 }
 
 :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card .clock {
-  min-height: 32px;
+  margin: 2px 0 0;
+  min-height: 0;
 }
 
 :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card .clock b {
@@ -660,6 +694,7 @@
 
 :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card .clock--untimed {
   flex-wrap: wrap;
+  gap: 4px 10px;
 }
 
 :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card .clock--untimed b {
@@ -675,6 +710,8 @@
   font-size: var(--companion-fs-sm);
   line-height: 1.25;
   white-space: normal;
+  flex-wrap: wrap;
+  gap: 4px 10px;
 }
 
 :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-fold[data-fold='eval'] {
@@ -793,10 +830,21 @@
 }
 
 :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-board {
+  --companion-board-ruler: 24px;
   width: min(100%, 680px);
   height: auto;
   aspect-ratio: 1 / 1;
+  grid-template-columns: var(--companion-board-ruler) minmax(0, 1fr) var(--companion-board-ruler);
+  grid-template-rows: var(--companion-board-ruler) minmax(0, 1fr) var(--companion-board-ruler);
   margin: 0 auto;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-board__ruler {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  line-height: 1;
+  font-size: clamp(10px, 2.2vw, 15px);
 }
 
 :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-board__play {
@@ -833,7 +881,14 @@
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-board {
+    --companion-board-ruler: 22px;
     width: min(100%, calc(100vw - 24px));
+    height: min(100vw - 24px, 680px);
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-player-pair {
+    grid-template-columns: 1fr;
+    gap: 10px;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .su-row {
@@ -844,10 +899,12 @@
     grid-template-columns: 1fr;
   }
 
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-player-card:first-child,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-player-card:last-child,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card:first-child,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card:last-child {
-    padding-left: 10px;
-    padding-right: 10px;
+    padding-left: 12px;
+    padding-right: 12px;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-actions,
@@ -922,7 +979,7 @@
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-actions,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-actions {
-    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 

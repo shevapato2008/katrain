@@ -614,4 +614,128 @@ describe('Single-source companion frontend', () => {
       expect.objectContaining({ method: 'POST' }),
     );
   });
+
+  it('fresh-boot 0->1 peer game_start navigates 7-inch primary box and non-landing companion without sync_focus interruption', async () => {
+    const sockets: Array<{ onopen?: () => void; onmessage?: (e: { data: string }) => void; close: () => void; send: () => void }> = [];
+    vi.stubGlobal('WebSocket', class {
+      onopen?: () => void;
+      onmessage?: (e: { data: string }) => void;
+      close() {}
+      send() {}
+      constructor() {
+        sockets.push(this);
+      }
+    });
+    vi.stubGlobal('location', {
+      protocol: 'http:',
+      hostname: '127.0.0.1',
+      port: '8081',
+      host: '127.0.0.1:8081',
+      origin: 'http://127.0.0.1:8081',
+      search: '',
+      pathname: '/kiosk/play',
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/companion/surface')) {
+        return new Response(JSON.stringify({
+          mode: 'go',
+          route: '/kiosk/play',
+          surface_seq: 0,
+          intent: 'sync_focus',
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const { useLocation } = await import('react-router-dom');
+    function RouterPathSpy() {
+      const loc = useLocation();
+      return <div data-testid="fresh-loc">{loc.pathname}{loc.search}</div>;
+    }
+
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/kiosk/play']}>
+        <CompanionProvider>
+          <CompanionSurfaceSync />
+          <RouterPathSpy />
+        </CompanionProvider>
+      </MemoryRouter>,
+    );
+
+    // Wait for initial surface hydration (surface_seq === 0)
+    await waitFor(() => expect(sockets.length).toBeGreaterThan(0));
+    await act(async () => { await Promise.resolve(); });
+
+    // Peer starts game #1 (0 -> 1) -> 7" primary box must navigate!
+    act(() => {
+      sockets[0].onmessage?.({
+        data: JSON.stringify({
+          type: 'surface_state',
+          payload: {
+            mode: 'go',
+            route: '/kiosk/play/ai/game/boot-first-1',
+            session_id: 'boot-first-1',
+            surface_seq: 1,
+            intent: 'game_start',
+            origin_client_id: 'companion-tablet',
+          },
+        }),
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('fresh-loc').textContent).toBe('/kiosk/play/ai/game/boot-first-1');
+    });
+    unmount();
+
+    // Non-landing companion (/kiosk/tsumego?companion=1) with fresh-boot surface_seq=0:
+    // ignores sync_focus (doesn't interrupt), follows game_start (0 -> 1)!
+    sockets.length = 0;
+    (window as { __SMARTBOX_COMPANION__?: unknown }).__SMARTBOX_COMPANION__ = true;
+    render(
+      <MemoryRouter initialEntries={['/kiosk/tsumego?companion=1']}>
+        <CompanionProvider>
+          <CompanionSurfaceSync />
+          <RouterPathSpy />
+        </CompanionProvider>
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(sockets.length).toBeGreaterThan(0));
+    await act(async () => { await Promise.resolve(); });
+
+    act(() => {
+      sockets[0].onmessage?.({
+        data: JSON.stringify({
+          type: 'surface_state',
+          payload: {
+            mode: 'go',
+            route: '/kiosk/play/ai/game/share-modal-2',
+            surface_seq: 1,
+            intent: 'sync_focus',
+            origin_client_id: 'box-primary',
+          },
+        }),
+      });
+    });
+    expect(screen.getByTestId('fresh-loc').textContent).toBe('/kiosk/tsumego?companion=1');
+
+    act(() => {
+      sockets[0].onmessage?.({
+        data: JSON.stringify({
+          type: 'surface_state',
+          payload: {
+            mode: 'go',
+            route: '/kiosk/play/ai/game/boot-next-2',
+            surface_seq: 2,
+            intent: 'game_start',
+            origin_client_id: 'box-primary',
+          },
+        }),
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('fresh-loc').textContent).toBe('/kiosk/play/ai/game/boot-next-2?companion=1');
+    });
+  });
 });

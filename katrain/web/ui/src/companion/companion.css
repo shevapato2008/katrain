@@ -1066,10 +1066,18 @@
   color: #cbd5e1;
 }
 
+.u-ogs .ogs-video-remote-overlay .ogs-key,
 .ogs-video-remote-overlay button {
   min-height: 48px;
+  height: auto;
   min-width: 140px;
   padding: 0 20px;
+}
+
+/* Keep non-companion 7-inch warmup pill clear of topbar right controls */
+.kiosk:not(.kiosk--companion) .kiosk-engine-warmup {
+  left: 44%;
+  max-width: 300px;
 }
 
 /* 7-inch kiosk topbar companion trigger */

@@ -60,6 +60,7 @@ export interface CompanionContextValue {
   reportMediaPlaying: (playing: boolean, lessonId?: string, title?: string) => Promise<void>;
   releaseRemoteMedia: () => Promise<void>;
   activeSurface: CompanionSurfaceState;
+  surfaceHydrated: boolean;
   updateSurface: (update: {
     mode?: string;
     route: string;
@@ -124,6 +125,7 @@ const fallbackContext: CompanionContextValue = {
   reportMediaPlaying: async () => {},
   releaseRemoteMedia: async () => {},
   activeSurface: DEFAULT_SURFACE_STATE,
+  surfaceHydrated: false,
   updateSurface: async () => null,
   modes: COMPANION_MODES,
   switchMode: async () => false,
@@ -156,6 +158,7 @@ export function CompanionProvider({
   const [fontScale, setFontScaleState] = useState<CompanionFontScale>(readSavedFontScale);
   const [mediaState, setMediaState] = useState<CompanionMediaState>(initialMediaState ?? DEFAULT_MEDIA_STATE);
   const [activeSurface, setActiveSurface] = useState<CompanionSurfaceState>(initialSurfaceState ?? DEFAULT_SURFACE_STATE);
+  const [surfaceHydrated, setSurfaceHydrated] = useState<boolean>(Boolean(initialSurfaceState || initialMediaState));
   const [launcherStatus, setLauncherStatus] = useState<CompanionLauncherStatus | null>(null);
   const [switchingMode, setSwitchingMode] = useState<CompanionModeId | null>(null);
   const [switchError, setSwitchError] = useState<string | null>(null);
@@ -221,6 +224,10 @@ export function CompanionProvider({
         }
       } catch {
         // Companion gateway may not be running in dev environments.
+      } finally {
+        if (!disposed) {
+          setSurfaceHydrated(true);
+        }
       }
       if (isCompanion && !disposed) {
         void refreshLauncherStatus();
@@ -251,6 +258,7 @@ export function CompanionProvider({
             setMediaState(msg.payload as CompanionMediaState);
           } else if (msg.type === 'surface_state' && msg.payload && typeof msg.payload === 'object') {
             setActiveSurface(msg.payload as CompanionSurfaceState);
+            setSurfaceHydrated(true);
           } else if (msg.type === 'launcher_status' && msg.payload && typeof msg.payload === 'object') {
             setLauncherStatus(msg.payload as CompanionLauncherStatus);
           }
@@ -431,6 +439,7 @@ export function CompanionProvider({
     reportMediaPlaying,
     releaseRemoteMedia,
     activeSurface,
+    surfaceHydrated,
     updateSurface,
     modes: COMPANION_MODES,
     switchMode,
@@ -448,6 +457,7 @@ export function CompanionProvider({
     reportMediaPlaying,
     releaseRemoteMedia,
     activeSurface,
+    surfaceHydrated,
     updateSurface,
     switchMode,
     launcherStatus,

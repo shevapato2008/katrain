@@ -13,6 +13,7 @@ import { KioskCard } from '../shell/KioskCard';
 import { Icon, type IconName } from '../shell/icons';
 import { PLATFORM_MARKS } from '../constants/platformMarks';
 import { useEngineReadiness } from '../context/EngineReadinessContext';
+import { useCompanion } from '../../companion/CompanionContext';
 
 // 三家平台现在各戴自己的品牌标记(`constants/platformMarks.ts`),不再用我们的图标。
 //
@@ -69,6 +70,7 @@ function PlayChoice({ icon, title, sub, disabled, onClick }: {
 const PlayPage = () => {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const { updateSurface } = useCompanion();
   const { user, token, isAuthenticated } = useAuth();
   const engineReadiness = useEngineReadiness();
   const resume = readActiveSession('game');
@@ -137,7 +139,10 @@ const PlayPage = () => {
           <button
             type="button"
             className="kiosk-btn kiosk-btn--pill pill"
-            onClick={() => navigate(resume.route)}
+            onClick={() => {
+              void updateSurface({ mode: 'go', route: resume.route, intent: 'sync_focus' });
+              navigate(resume.route);
+            }}
           >
             {t('Resume', '恢复')}
           </button>

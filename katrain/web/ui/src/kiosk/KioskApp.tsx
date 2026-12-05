@@ -338,18 +338,18 @@ function CompanionChrome({
 const LANDING_ROUTES = new Set(['/', '/kiosk', '/kiosk/', '/kiosk/play', '/kiosk/play/']);
 
 export function CompanionSurfaceSync() {
-  const { isCompanion, clientId, activeSurface } = useCompanion();
+  const { isCompanion, clientId, activeSurface, surfaceHydrated } = useCompanion();
   const location = useLocation();
   const navigate = useNavigate();
   const baselineSeqRef = useRef<number | null>(null);
   const lastAppliedSeqRef = useRef<number | null>(null);
 
   useEffect(() => {
+    if (!surfaceHydrated) return;
+
     const seq = activeSurface.surface_seq;
     const targetRoute = activeSurface.route;
-    if (!seq || seq <= 0 || !targetRoute || !targetRoute.startsWith('/kiosk/')) {
-      return;
-    }
+    const validRoute = Boolean(targetRoute && targetRoute.startsWith('/kiosk/'));
     const buildTargetUrl = (route: string) => {
       if (!isCompanion) return route;
       const params = new URLSearchParams(location.search);
@@ -360,7 +360,7 @@ export function CompanionSurfaceSync() {
     if (baselineSeqRef.current === null) {
       baselineSeqRef.current = seq;
       lastAppliedSeqRef.current = seq;
-      if (isCompanion && LANDING_ROUTES.has(location.pathname) && targetRoute !== location.pathname) {
+      if (seq > 0 && validRoute && isCompanion && LANDING_ROUTES.has(location.pathname) && targetRoute !== location.pathname) {
         navigate(buildTargetUrl(targetRoute), { replace: true });
       }
       return;
@@ -369,6 +369,7 @@ export function CompanionSurfaceSync() {
     if (lastAppliedSeqRef.current === seq) return;
     lastAppliedSeqRef.current = seq;
 
+    if (seq <= 0 || !validRoute) return;
     if (activeSurface.origin_client_id && activeSurface.origin_client_id === clientId) {
       return;
     }
@@ -376,15 +377,17 @@ export function CompanionSurfaceSync() {
       return;
     }
 
+    const isPeerTransition =
+      activeSurface.intent === 'game_start' || activeSurface.intent === 'mode_switch';
     if (isCompanion) {
-      navigate(buildTargetUrl(targetRoute));
-    } else if (
-      isPrimaryBoxPort8081() &&
-      (activeSurface.intent === 'game_start' || activeSurface.intent === 'mode_switch')
-    ) {
+      if (LANDING_ROUTES.has(location.pathname) || isPeerTransition) {
+        navigate(buildTargetUrl(targetRoute));
+      }
+    } else if (isPrimaryBoxPort8081() && isPeerTransition) {
       navigate(buildTargetUrl(targetRoute));
     }
   }, [
+    surfaceHydrated,
     activeSurface.surface_seq,
     activeSurface.route,
     activeSurface.origin_client_id,

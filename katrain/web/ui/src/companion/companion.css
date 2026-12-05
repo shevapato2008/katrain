@@ -1,20 +1,10 @@
 /* Single-source responsive & elderly-friendly companion styling.
- * Scoped under `.kiosk-viewport--companion` / `.kiosk--companion` so the 7-inch
- * 1024x600 kiosk layout remains pixel-for-pixel identical when not in companion mode.
+ * Tokens live on `:root[data-companion-mode='1']` so elements rendered outside
+ * `.kiosk.kiosk--companion` (such as CompanionChrome) share the exact same palette
+ * and 3-tier font scale, while the 7-inch 1024x600 kiosk stays untouched.
  */
 
-.kiosk-viewport--companion {
-  position: relative !important;
-  width: 100% !important;
-  min-height: 100dvh !important;
-  height: auto !important;
-  overflow-x: hidden !important;
-  overflow-y: auto !important;
-  background: #0c1416;
-  color: #f8fafc;
-}
-
-.kiosk.kiosk--companion {
+:root[data-companion-mode='1'] {
   --companion-fs-base: 20px;
   --companion-fs-sm: 16px;
   --companion-fs-lg: 24px;
@@ -26,7 +16,41 @@
   --companion-dim: #cbd5e1;
   --companion-accent: #f59e0b;
   --companion-accent-ink: #0f172a;
+}
 
+:root[data-companion-mode='1'][data-companion-font='20'] {
+  --companion-fs-base: 20px;
+  --companion-fs-sm: 16px;
+  --companion-fs-lg: 24px;
+  --companion-fs-title: 26px;
+}
+
+:root[data-companion-mode='1'][data-companion-font='24'] {
+  --companion-fs-base: 24px;
+  --companion-fs-sm: 19px;
+  --companion-fs-lg: 28px;
+  --companion-fs-title: 30px;
+}
+
+:root[data-companion-mode='1'][data-companion-font='28'] {
+  --companion-fs-base: 28px;
+  --companion-fs-sm: 22px;
+  --companion-fs-lg: 32px;
+  --companion-fs-title: 34px;
+}
+
+.kiosk-viewport--companion {
+  position: relative !important;
+  width: 100% !important;
+  min-height: 100dvh !important;
+  height: auto !important;
+  overflow-x: hidden !important;
+  overflow-y: auto !important;
+  background: #0c1416;
+  color: var(--companion-text, #f8fafc);
+}
+
+.kiosk.kiosk--companion {
   position: static !important;
   top: auto !important;
   left: auto !important;
@@ -41,27 +65,6 @@
   color: var(--companion-text);
 }
 
-.kiosk.kiosk--companion[data-companion-font='20'] {
-  --companion-fs-base: 20px;
-  --companion-fs-sm: 16px;
-  --companion-fs-lg: 24px;
-  --companion-fs-title: 26px;
-}
-
-.kiosk.kiosk--companion[data-companion-font='24'] {
-  --companion-fs-base: 24px;
-  --companion-fs-sm: 19px;
-  --companion-fs-lg: 28px;
-  --companion-fs-title: 30px;
-}
-
-.kiosk.kiosk--companion[data-companion-font='28'] {
-  --companion-fs-base: 28px;
-  --companion-fs-sm: 22px;
-  --companion-fs-lg: 32px;
-  --companion-fs-title: 34px;
-}
-
 /* Companion top utility bar (font scale + mode switcher) */
 .companion-toolbar {
   display: flex;
@@ -72,6 +75,7 @@
   padding: 10px 16px;
   background: #101b1e;
   border-bottom: 1px solid var(--companion-border);
+  color: var(--companion-text);
 }
 
 .companion-toolbar__group {
@@ -91,6 +95,7 @@
   color: var(--companion-text);
   font-size: var(--companion-fs-sm);
   font-weight: 600;
+  line-height: 1.25;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -113,8 +118,9 @@
 /* Mode switcher drawer / hub */
 .companion-mode-drawer {
   padding: 16px;
-  background: #132024;
+  background: var(--companion-surface);
   border-bottom: 1px solid var(--companion-border);
+  color: var(--companion-text);
 }
 
 .companion-mode-grid {
@@ -126,6 +132,7 @@
 }
 
 .companion-mode-card {
+  min-width: 48px;
   min-height: 76px;
   padding: 14px 18px;
   border-radius: 14px;
@@ -146,11 +153,13 @@
 
 .companion-mode-card strong {
   font-size: var(--companion-fs-base);
+  line-height: 1.3;
 }
 
 .companion-mode-card span {
   font-size: var(--companion-fs-sm);
   color: var(--companion-dim);
+  line-height: 1.35;
 }
 
 .companion-hub {
@@ -167,16 +176,18 @@
   margin: 0;
   font-size: var(--companion-fs-title);
   color: var(--companion-text);
+  line-height: 1.25;
 }
 
 .companion-hub p {
   margin: 0;
   font-size: var(--companion-fs-base);
   color: var(--companion-dim);
+  line-height: 1.4;
 }
 
-/* Override fixed 1024x600 screen geometry in companion mode */
-.kiosk--companion .kiosk-screen {
+/* Override fixed 1024x600 screen geometry and redesign CSS under companion mode */
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen {
   position: static;
   width: 100%;
   height: auto;
@@ -187,7 +198,7 @@
   font-size: var(--companion-fs-base);
 }
 
-.kiosk--companion .kiosk-topbar {
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-topbar {
   position: static;
   height: auto;
   min-height: 60px;
@@ -196,17 +207,39 @@
   gap: 8px;
 }
 
-.kiosk--companion .kiosk-topbar__brand-zh {
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-topbar__brand-zh {
   font-size: var(--companion-fs-lg);
 }
 
-.kiosk--companion .kiosk-topbar__user,
-.kiosk--companion .kiosk-topbar__clock,
-.kiosk--companion .kiosk-topbar__game {
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-topbar__game {
+  font-size: var(--companion-fs-base);
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-topbar__user,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-topbar__clock {
   font-size: var(--companion-fs-sm);
 }
 
-.kiosk--companion .kiosk-content {
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-topbar__avatar {
+  width: auto;
+  min-width: 36px;
+  height: 36px;
+  padding: 0 8px;
+  font-size: var(--companion-fs-sm);
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-topbar__home {
+  min-height: 48px;
+  height: auto;
+  padding: 6px 14px;
+  font-size: var(--companion-fs-base);
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-topbar__account {
+  min-height: 48px !important;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-content {
   position: static;
   flex: 1;
   width: 100%;
@@ -216,7 +249,7 @@
   overflow: visible;
 }
 
-.kiosk--companion .kiosk-dock {
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-dock {
   position: sticky;
   bottom: 0;
   z-index: 20;
@@ -229,144 +262,683 @@
   gap: 8px;
 }
 
-.kiosk--companion .kiosk-dock__item {
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-dock__item {
   min-width: 76px;
   min-height: 52px;
   height: auto;
   padding: 8px 12px;
-}
-
-.kiosk--companion .kiosk-dock__label {
   font-size: var(--companion-fs-sm);
 }
 
-.kiosk--companion button,
-.kiosk--companion [role='button'],
-.kiosk--companion a.kiosk-btn {
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-dock__label {
+  font-size: var(--companion-fs-sm);
+  white-space: normal;
+  line-height: 1.25;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion button,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion [role='button'],
+:root[data-companion-mode='1'] .kiosk.kiosk--companion a.kiosk-btn {
   min-height: 48px;
   min-width: 48px;
 }
 
-.kiosk--companion .kiosk-card {
-  height: auto;
-  min-height: 84px;
-  padding: 14px 16px;
-}
-
-.kiosk--companion .kiosk-card__t b,
-.kiosk--companion .kiosk-seclabel,
-.kiosk--companion .kiosk-pagebar__title,
-.kiosk--companion .kiosk-pagebar__back {
-  font-size: var(--companion-fs-base);
-}
-
-.kiosk--companion .kiosk-card__t em,
-.kiosk--companion .kiosk-pagebar__sub,
-.kiosk--companion .kiosk-opthint,
-.kiosk--companion .kiosk-status__v,
-.kiosk--companion .kiosk-status__k {
-  font-size: var(--companion-fs-sm);
-  color: var(--companion-dim);
-}
-
-.kiosk--companion .kiosk-greet b {
-  font-size: var(--companion-fs-title);
-}
-
-.kiosk--companion .kiosk-greet,
-.kiosk--companion .kiosk-resume,
-.kiosk--companion .kiosk-seclabel,
-.kiosk--companion .kiosk-pagebar {
-  height: auto;
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-console__help,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .ai-setup-info,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .local-setup-info,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .growth-help {
+  width: 48px;
+  height: 48px;
+  min-width: 48px;
   min-height: 48px;
 }
 
-.kiosk--companion .kiosk-side__scroll {
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-side__scroll {
   height: auto;
   overflow: visible;
 }
 
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-card {
+  height: auto;
+  min-height: 76px;
+  padding: 14px 16px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-card__t b,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-seclabel h2,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-pagebar__back {
+  font-size: var(--companion-fs-base);
+  line-height: 1.3;
+  white-space: normal;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-pagebar__title {
+  font-size: var(--companion-fs-title);
+  line-height: 1.2;
+  white-space: normal;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-pagebar__back {
+  height: auto;
+  min-height: 48px;
+  padding: 8px 14px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-card__t em,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-pagebar__sub,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-opthint,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-status__k,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-seclabel .secval {
+  font-size: var(--companion-fs-sm);
+  color: var(--companion-dim);
+  white-space: normal;
+  line-height: 1.35;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-status__v {
+  font-size: var(--companion-fs-base);
+  color: var(--companion-text);
+  white-space: normal;
+  line-height: 1.25;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-status__cell {
+  white-space: normal;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen[data-journey='ai-play'] .kiosk-console__title b,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen[data-journey='ai-play'] .kiosk-console__sync,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen[data-journey='ai-play'] .kiosk-status__k {
+  font-size: var(--companion-fs-sm);
+  line-height: 1.3;
+  white-space: normal;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen[data-journey='ai-play'] .kiosk-status__v {
+  font-size: var(--companion-fs-base);
+  line-height: 1.25;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-greet b {
+  font-size: var(--companion-fs-title);
+  white-space: normal;
+  line-height: 1.25;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-greet > span {
+  font-size: var(--companion-fs-sm);
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-greet,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-resume,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-seclabel,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-pagebar {
+  height: auto;
+  min-height: 48px;
+  flex-wrap: wrap;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-btn--primary,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-btn--secondary,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-primary-action {
+  height: auto;
+  min-height: 52px;
+  padding: 10px 16px;
+  font-size: var(--companion-fs-base);
+  line-height: 1.25;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-btn--pill {
+  height: auto;
+  min-height: 48px;
+  padding: 8px 16px;
+  font-size: var(--companion-fs-sm);
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-row {
+  height: auto;
+  min-height: 56px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-row__t b,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-navitem {
+  font-size: var(--companion-fs-base);
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-row__t em {
+  font-size: var(--companion-fs-sm);
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-navitem {
+  height: auto;
+  min-height: 48px;
+  padding: 10px 12px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-stats {
+  height: auto;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-stat {
+  height: auto;
+  min-height: 84px;
+}
+
+/* Play home (play-redesign.css overrides) */
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-play-home .kiosk-greet {
+  height: auto;
+  min-height: 48px;
+  flex-wrap: wrap;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-play-home .kiosk-greet b {
+  font-size: var(--companion-fs-title);
+  white-space: normal;
+  line-height: 1.25;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-play-home .kiosk-greet > span {
+  font-size: var(--companion-fs-sm);
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-play-home .kiosk-seclabel {
+  height: auto;
+  min-height: 36px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-play-home .kiosk-seclabel h2 {
+  font-size: var(--companion-fs-base);
+  line-height: 1.3;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-play-home .kiosk-seclabel .secval,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-play-home .kiosk-play-status {
+  font-size: var(--companion-fs-sm);
+  line-height: 1.35;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-play-home .kiosk-card {
+  height: auto;
+  min-height: 72px;
+  padding: 12px 14px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-play-home .kiosk-play-choice__title,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-play-home .kiosk-card__t b {
+  font-size: var(--companion-fs-base);
+  white-space: normal;
+  line-height: 1.3;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-play-home .kiosk-card__t em {
+  font-size: var(--companion-fs-sm);
+  white-space: normal;
+  line-height: 1.35;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-play-home .is-soon .kiosk-card__t {
+  height: auto;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-play-home .kiosk-card .soon {
+  position: static;
+  font-size: var(--companion-fs-sm);
+  line-height: 1.25;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-play-home .kiosk-resume {
+  height: auto;
+  min-height: 68px;
+  padding: 12px 14px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-play-home .kiosk-resume h4 {
+  font-size: var(--companion-fs-base);
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-play-home .kiosk-resume p {
+  font-size: var(--companion-fs-sm);
+  white-space: normal;
+}
+
+/* Setup screens (setup-redesign.css & local-setup-redesign.css overrides) */
+:root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .kiosk-rail[data-su] {
+  gap: 10px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .kiosk-pagebar {
+  height: auto;
+  min-height: 52px;
+  flex-wrap: wrap;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .kiosk-pagebar__back {
+  height: auto;
+  min-height: 48px;
+  padding: 8px 14px;
+  font-size: var(--companion-fs-base);
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .kiosk-pagebar__title {
+  font-size: var(--companion-fs-title);
+  line-height: 1.2;
+  white-space: normal;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .kiosk-pagebar__sub {
+  font-size: var(--companion-fs-sm);
+  line-height: 1.3;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .kiosk-rail[data-su] .kiosk-seclabel,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .kiosk-seclabel {
+  height: auto;
+  min-height: 48px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .kiosk-seclabel h2 {
+  font-size: var(--companion-fs-base);
+  line-height: 1.3;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .su-cell,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .su-out,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .ai-setup-seat-row .su-cell,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .local-setup-seat-row .su-cell {
+  height: auto;
+  min-height: 68px;
+  padding: 10px 32px 10px 12px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .su-cell__k,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .su-out__k {
+  font-size: var(--companion-fs-sm);
+  line-height: 1.25;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .su-cell__v,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .su-out__v,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) [data-testid='setup-clock'] .su-cell__v {
+  font-size: var(--companion-fs-base);
+  line-height: 1.25;
+  white-space: normal;
+  flex-wrap: wrap;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .su-stake > span {
+  height: auto;
+  min-height: 50px;
+  padding: 6px 10px;
+  font-size: var(--companion-fs-base);
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .kiosk-primary-action {
+  height: auto;
+  min-height: 52px;
+  padding: 10px 16px;
+  font-size: var(--companion-fs-base);
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .su-pop__i {
+  min-height: 48px;
+  height: auto;
+  padding: 8px 10px;
+  font-size: var(--companion-fs-base);
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) [data-testid='setup-strength-pop'] {
+  grid-template-rows: none;
+  grid-auto-rows: minmax(48px, auto);
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .local-setup-redesign .su-nameinput {
+  font-size: var(--companion-fs-base);
+  min-height: 36px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .local-setup-redesign .su-hint {
+  font-size: var(--companion-fs-sm);
+}
+
+/* Game screens (game-redesign.css & engine-game-redesign.css overrides) */
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-pagebar {
+  height: auto;
+  min-height: 56px;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-pagebar__back {
+  height: auto;
+  min-height: 48px;
+  min-width: 112px;
+  padding: 8px 14px;
+  font-size: var(--companion-fs-base);
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-pagebar__title {
+  font-size: var(--companion-fs-title);
+  line-height: 1.2;
+  white-space: normal;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-pagebar__sub {
+  font-size: var(--companion-fs-sm);
+  line-height: 1.3;
+  white-space: normal;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card {
+  padding: 10px 14px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card__name {
+  height: auto;
+  min-height: 32px;
+  flex-wrap: wrap;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card h4 {
+  font-size: var(--companion-fs-base);
+  line-height: 1.2;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card .clock {
+  min-height: 32px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card .clock b {
+  font-size: var(--companion-fs-lg);
+  line-height: 1.15;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card .clock span {
+  font-size: var(--companion-fs-sm);
+  line-height: 1.2;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card .clock--untimed {
+  flex-wrap: wrap;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card .clock--untimed b {
+  font-size: var(--companion-fs-sm);
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card .clock--untimed span {
+  font-size: var(--companion-fs-lg);
+  line-height: 1.15;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card__foot {
+  font-size: var(--companion-fs-sm);
+  line-height: 1.25;
+  white-space: normal;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-fold[data-fold='eval'] {
+  height: auto;
+  min-height: 140px;
+  flex: 0 1 auto;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-fold[data-fold='eval'][data-open='false'] {
+  height: auto;
+  min-height: 48px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-fold .kiosk-fold__head {
+  height: auto;
+  min-height: 48px;
+  padding: 8px 10px;
+  font-size: var(--companion-fs-base);
+  white-space: normal;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-fold .kiosk-fold__head b {
+  font-size: var(--companion-fs-sm);
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .gtoggles,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .gtoggles {
+  height: auto;
+  min-height: 52px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .gtoggles button,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .gtoggles button {
+  width: auto;
+  min-width: 112px;
+  height: auto;
+  min-height: 48px;
+  padding: 8px 14px;
+  font-size: var(--companion-fs-base);
+  white-space: normal;
+  line-height: 1.25;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ghint,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .gtoggles .ghint,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .ghint,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .gtoggles .ghint {
+  width: auto;
+  flex: 1 1 180px;
+  font-size: var(--companion-fs-sm);
+  line-height: 1.35;
+  white-space: normal;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-actions,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-actions {
+  display: grid;
+  grid-auto-flow: row;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-actions button,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-actions button {
+  min-width: 0;
+  height: auto;
+  min-height: 52px;
+  padding: 10px 8px;
+  font-size: var(--companion-fs-base);
+  white-space: normal;
+  line-height: 1.25;
+  text-align: center;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-movenav button {
+  height: auto;
+  min-height: 48px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .engine-button-cluster .items {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .engine-button-cluster .items button {
+  height: auto;
+  min-height: 52px;
+  padding: 10px 28px 10px 10px;
+  font-size: var(--companion-fs-base);
+  white-space: normal;
+  line-height: 1.25;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .engine-button-cluster .items .cnt {
+  font-size: var(--companion-fs-sm);
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .mvrows span {
+  font-size: var(--companion-fs-base);
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .mvrows .n {
+  font-size: var(--companion-fs-sm);
+}
+
 /* Responsive layouts: Phone (<768px), iPad landscape (768-1199px), Desktop (>=1200px) */
-.kiosk--companion .kiosk-layout-l1,
-.kiosk--companion .kiosk-layout-a {
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-layout-l1,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-layout-a {
   display: grid;
   height: auto;
   gap: 16px;
 }
 
-.kiosk--companion .kiosk-board {
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-board {
   width: min(100%, 680px);
   height: auto;
   aspect-ratio: 1 / 1;
   margin: 0 auto;
 }
 
-.kiosk--companion .kiosk-board__play {
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-board__play {
   width: 100%;
   height: 100%;
   aspect-ratio: 1 / 1;
 }
 
-.kiosk--companion .kiosk-board__play canvas {
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-board__play canvas {
   width: 100% !important;
   height: 100% !important;
 }
 
-.kiosk--companion .kiosk-rail {
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-rail {
   min-width: 0;
   gap: 12px;
 }
 
 /* Phone portrait (390x844) */
 @media (max-width: 767px) {
-  .kiosk--companion .kiosk-content {
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-content {
     padding: 12px;
   }
 
-  .kiosk--companion .kiosk-layout-l1,
-  .kiosk--companion .kiosk-layout-a {
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-layout-l1,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-layout-a {
     grid-template-columns: 1fr;
   }
 
-  .kiosk--companion .kiosk-cards {
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-cards,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-play-home .kiosk-cards {
     grid-template-columns: 1fr;
     gap: 10px;
   }
 
-  .kiosk--companion .kiosk-board {
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-board {
     width: min(100%, calc(100vw - 24px));
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .su-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .ai-setup-redesign .ai-setup-opponent-row {
+    grid-template-columns: 1fr;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card:first-child,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card:last-child {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-actions,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-actions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-actions button,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-actions button {
+    width: 100%;
+    min-width: 0;
+    height: auto;
+    min-height: 52px;
+    padding: 10px 8px;
+    white-space: normal;
+    line-height: 1.25;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .gtoggles,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .gtoggles {
+    display: grid;
+    grid-auto-flow: row;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    height: auto;
+    gap: 8px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .gtoggles button,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .gtoggles button {
+    width: 100%;
+    min-width: 0;
+    height: auto;
+    min-height: 48px;
+    padding: 8px 10px;
+    white-space: normal;
+    line-height: 1.25;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ghint,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .gtoggles .ghint,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .ghint,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .gtoggles .ghint {
+    grid-column: 1 / -1;
+    width: 100%;
+    justify-content: flex-start;
+    white-space: normal;
+    line-height: 1.35;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .engine-button-cluster .items {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
 /* iPad landscape (1024x768) */
 @media (min-width: 768px) and (max-width: 1199px) {
-  .kiosk--companion .kiosk-layout-l1 {
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-layout-l1 {
     grid-template-columns: 280px 1fr;
   }
 
-  .kiosk--companion .kiosk-layout-a {
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-layout-a {
     grid-template-columns: minmax(360px, min(56vw, calc(100dvh - 180px))) 1fr;
     align-items: start;
   }
 
-  .kiosk--companion .kiosk-cards {
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-cards,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-play-home .kiosk-cards {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-actions,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-actions {
+    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
   }
 }
 
 /* Desktop (1440x900+) */
 @media (min-width: 1200px) {
-  .kiosk--companion .kiosk-layout-l1 {
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-layout-l1 {
     grid-template-columns: 320px 1fr;
   }
 
-  .kiosk--companion .kiosk-layout-a {
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-layout-a {
     grid-template-columns: minmax(480px, min(62vh, 720px)) minmax(380px, 1fr);
     align-items: start;
   }
 
-  .kiosk--companion .kiosk-cards {
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-cards,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-play-home .kiosk-cards {
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 12px;
   }

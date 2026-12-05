@@ -23,17 +23,29 @@ export function resolveCompanionHostUrl(path: string): string {
   return resolveApiUrl(normalized);
 }
 
+function getWindowOrigin(): string | null {
+  if (typeof window === 'undefined' || !window.location) return null;
+  if (window.location.origin) return window.location.origin;
+  if (window.location.protocol && window.location.host) {
+    return `${window.location.protocol}//${window.location.host}`;
+  }
+  return null;
+}
+
+function fetchResolved(resolved: string, init?: RequestInit): Promise<Response> {
+  if (resolved.startsWith(`${BOX_COMPANION_GATEWAY_ORIGIN}/`) && !init?.credentials) {
+    return fetch(resolved, { ...init, credentials: 'include' });
+  }
+  return init === undefined ? fetch(resolved) : fetch(resolved, init);
+}
+
 export function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   if (typeof input === 'string') {
-    const resolved = resolveApiUrl(input);
-    if (resolved.startsWith(`${BOX_COMPANION_GATEWAY_ORIGIN}/`) && !init?.credentials) {
-      return fetch(resolved, { ...init, credentials: 'include' });
-    }
-    return init === undefined ? fetch(resolved) : fetch(resolved, init);
+    return fetchResolved(resolveApiUrl(input), init);
   }
-  if (input instanceof URL && typeof window !== 'undefined' && window.location && input.origin === window.location.origin) {
-    const resolved = resolveApiUrl(`${input.pathname}${input.search}${input.hash}`);
-    return init === undefined ? fetch(resolved) : fetch(resolved, init);
+  const windowOrigin = getWindowOrigin();
+  if (input instanceof URL && windowOrigin && input.origin === windowOrigin) {
+    return fetchResolved(resolveApiUrl(`${input.pathname}${input.search}${input.hash}`), init);
   }
   return init === undefined ? fetch(input) : fetch(input, init);
 }

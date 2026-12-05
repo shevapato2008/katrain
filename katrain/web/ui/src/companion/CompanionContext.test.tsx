@@ -1,10 +1,11 @@
 import { render, screen, act, renderHook, waitFor, fireEvent } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { resolveApiUrl } from '../utils/apiBase';
+import { resolveApiUrl, apiFetch } from '../utils/apiBase';
 import { websocketUrl } from '../utils/websocketUrl';
 import { CompanionProvider, useCompanion } from './CompanionContext';
 import { SettingsProvider } from '../context/SettingsContext';
+import KioskApp from '../kiosk/KioskApp';
 import { KioskTypographyProvider, useKioskTypography } from '../kiosk/typography/KioskTypographyContext';
 import { TutorialReadAPI } from '../api/tutorialApi';
 import OgsCourseVideoPage from '../kiosk/pages/OgsCourseVideoPage';
@@ -15,20 +16,36 @@ import { API, type GameState } from '../api';
 import PlayInputGuard from '../kiosk/components/vision/PlayInputGuard';
 import CompanionShareModal from '../kiosk/components/game/CompanionShareModal';
 
+let overrideSettingsReturn: Record<string, unknown> | null = null;
+
+vi.mock('../context/SettingsContext', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../context/SettingsContext')>();
+  return {
+    ...actual,
+    useSettings: () => (overrideSettingsReturn ?? actual.useSettings()),
+  };
+});
+
 describe('Single-source companion frontend', () => {
   beforeEach(() => {
+    overrideSettingsReturn = null;
     vi.restoreAllMocks();
     sessionStorage.clear();
     localStorage.clear();
     delete (window as { __SMARTBOX_API_BASE__?: unknown }).__SMARTBOX_API_BASE__;
     delete (window as { __SMARTBOX_COMPANION__?: unknown }).__SMARTBOX_COMPANION__;
+    delete document.documentElement.dataset.companionMode;
+    delete document.documentElement.dataset.companionFont;
   });
 
   afterEach(() => {
+    overrideSettingsReturn = null;
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     delete (window as { __SMARTBOX_API_BASE__?: unknown }).__SMARTBOX_API_BASE__;
     delete (window as { __SMARTBOX_COMPANION__?: unknown }).__SMARTBOX_COMPANION__;
+    delete document.documentElement.dataset.companionMode;
+    delete document.documentElement.dataset.companionFont;
   });
 
   it('routes 7-inch box companion calls to :8095 and enforces same-origin /d/<id> whitelist', () => {
@@ -368,5 +385,104 @@ describe('Single-source companion frontend', () => {
     await waitFor(() => {
       expect(fetchMock.mock.calls.some(([url]) => url === 'http://127.0.0.1:8095/api/companion/demo-ap/start')).toBe(true);
     });
+  });
+
+  it('syncs documentElement companionMode and companionFont across 20/24/28 and cleans up on unmount', async () => {
+    (window as { __SMARTBOX_COMPANION__?: unknown }).__SMARTBOX_COMPANION__ = true;
+    vi.stubGlobal('WebSocket', class { close() {} send() {} });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }));
+
+    const FontControls = () => {
+      const { setFontScale } = useCompanion();
+      return (
+        <div>
+          <button onClick={() => setFontScale(24)}>24</button>
+          <button onClick={() => setFontScale(28)}>28</button>
+          <button onClick={() => setFontScale(20)}>20</button>
+        </div>
+      );
+    };
+
+    const { unmount } = render(
+      <CompanionProvider>
+        <FontControls />
+      </CompanionProvider>,
+    );
+
+    await waitFor(() => {
+      expect(document.documentElement.dataset.companionMode).toBe('1');
+      expect(document.documentElement.dataset.companionFont).toBe('20');
+    });
+
+    fireEvent.click(screen.getByText('24'));
+    expect(document.documentElement.dataset.companionFont).toBe('24');
+
+    fireEvent.click(screen.getByText('28'));
+    expect(document.documentElement.dataset.companionFont).toBe('28');
+
+    fireEvent.click(screen.getByText('20'));
+    expect(document.documentElement.dataset.companionFont).toBe('20');
+
+    unmount();
+    expect(document.documentElement.dataset.companionMode).toBeUndefined();
+    expect(document.documentElement.dataset.companionFont).toBeUndefined();
+  });
+
+  it('renders companion-non-go-hub with data-companion-font when activeMode is xiangqi even if deviceAppearance is cached', async () => {
+    (window as { __SMARTBOX_COMPANION__?: unknown }).__SMARTBOX_COMPANION__ = true;
+    vi.stubGlobal('WebSocket', class { close() {} send() {} });
+    overrideSettingsReturn = {
+      language: 'cn',
+      setLanguage: vi.fn(),
+      deviceAppearance: { language: 'zh', font: 'wenkai' },
+      appearanceLoading: false,
+      appearanceError: false,
+      refreshAppearance: vi.fn(),
+    };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/companion/launcher/status')) {
+        return new Response(JSON.stringify({
+          active_mode: 'xiangqi',
+          generation: 3,
+          switch_job: { state: 'completed', target: 'xiangqi', error: null },
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/kiosk/play?companion=1']}>
+        <KioskApp />
+      </MemoryRouter>,
+    );
+
+    const hub = await screen.findByTestId('companion-non-go-hub');
+    expect(hub).toBeInTheDocument();
+    expect(hub).toHaveAttribute('data-companion-font', '20');
+    expect(screen.getByText(/盒子当前处于「中国象棋」模式/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '特大 28px' }));
+    expect(hub).toHaveAttribute('data-companion-font', '28');
+  });
+
+  it('apiFetch with URL input on :8081 routes /api/companion/* to :8095 with credentials include', async () => {
+    vi.stubGlobal('location', {
+      protocol: 'http:',
+      hostname: '127.0.0.1',
+      port: '8081',
+      host: '127.0.0.1:8081',
+      origin: 'http://127.0.0.1:8081',
+      search: '',
+      pathname: '/kiosk/play',
+    });
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }));
+
+    await apiFetch(new URL('http://127.0.0.1:8081/api/companion/qr'));
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://127.0.0.1:8095/api/companion/qr',
+      expect.objectContaining({ credentials: 'include' }),
+    );
   });
 });

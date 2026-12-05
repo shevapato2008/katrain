@@ -336,7 +336,7 @@ function CompanionChrome({
 
 function KioskAppContent() {
   const { language, setLanguage, deviceAppearance, appearanceLoading, appearanceError, refreshAppearance } = useSettings();
-  const { isCompanion, modes, switchMode, launcherStatus, switchingMode, switchError } = useCompanion();
+  const { isCompanion, fontScale, modes, switchMode, launcherStatus, switchingMode, switchError } = useCompanion();
 
   useEffect(() => {
     // Non-strict kiosks retain their local Chinese-market default. Strict Box
@@ -351,18 +351,26 @@ function KioskAppContent() {
     document.title = '智星盒 StellaBox';
   }, []);
 
-  if (isStrictBoxKiosk && !deviceAppearance) {
+  const launcherActiveMode = launcherStatus?.active_mode ?? null;
+  const nonGoLauncherActive = isCompanion && launcherActiveMode !== null && launcherActiveMode !== 'go';
+
+  if (nonGoLauncherActive || (isStrictBoxKiosk && !deviceAppearance)) {
     if (isCompanion) {
-      const activeMode = launcherStatus?.active_mode ?? 'idle';
+      const activeMode = launcherActiveMode ?? 'idle';
+      const activeModeLabel = modes.find(m => m.id === activeMode)?.label ?? (activeMode === 'idle' ? '桌面待机' : activeMode);
       return (
-        <div className="kiosk kiosk--companion" data-testid="companion-non-go-hub">
+        <div
+          className="kiosk kiosk--companion"
+          data-testid="companion-non-go-hub"
+          data-companion-font={String(fontScale)}
+        >
           <CompanionChrome onGoReady={refreshAppearance} goAvailable={false} />
           <main className="companion-hub" role={appearanceError ? 'alert' : 'status'}>
             <h1>智星盒伴侣 · 模式控制</h1>
             <p>
               {activeMode === 'go'
                 ? kioskText(language, appearanceError ? 'settingsError' : 'settingsLoading')
-                : `盒子当前处于「${modes.find(m => m.id === activeMode)?.label ?? activeMode}」模式，可在此切换到围棋或其它棋类。`}
+                : `盒子当前处于「${activeModeLabel}」模式，可在此切换到围棋或其它棋类。`}
             </p>
             {switchError && <p role="alert">{switchError}</p>}
             <div className="companion-mode-grid">

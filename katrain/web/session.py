@@ -499,14 +499,19 @@ class SessionManager:
         # Keep each whole multi-socket publication ahead of the next one even
         # when a socket yields. No synchronous game/session lock spans this I/O.
         async with session.broadcast_send_lock:
-            if not session.sockets:
+            sockets = list(session.sockets)
+            if not sockets:
                 return
-            stale = []
-            for ws in list(session.sockets):
+
+            async def _send_one(ws):
                 try:
-                    await ws.send_json(payload)
+                    await asyncio.wait_for(ws.send_json(payload), timeout=1.0)
+                    return None
                 except Exception:
-                    stale.append(ws)
+                    return ws
+
+            results = await asyncio.gather(*(_send_one(ws) for ws in sockets))
+            stale = [ws for ws in results if ws is not None]
             for ws in stale:
                 session.sockets.discard(ws)
                 session.spectator_presence.leave_socket(ws)

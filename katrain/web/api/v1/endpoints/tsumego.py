@@ -1,6 +1,7 @@
 """Tsumego API endpoints."""
 
 import logging
+import time
 from typing import Optional, List, Literal
 
 import httpx
@@ -9,6 +10,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 
+from katrain.web.core.box_sso import emit_companion_internal_event
 from katrain.web.core.db import get_db
 from katrain.web.core.models_db import TsumegoProblem, UserTsumegoProgress
 from katrain.web.core.tsumego_progress_repo import merge_tsumego_progress
@@ -383,7 +385,22 @@ async def update_progress(
     # Board mode: online → remote; offline → local write + sync-queue enqueue
     dispatcher = getattr(request.app.state, "repository_dispatcher", None)
     if dispatcher is not None:
-        return await dispatcher.tsumego_update_progress(current_user.id, problem_id, data.model_dump())
+        result = await dispatcher.tsumego_update_progress(current_user.id, problem_id, data.model_dump())
+        if data.completed:
+            await emit_companion_internal_event(
+                request.app,
+                "/api/internal/report-event",
+                {
+                    "kind": "tsumego_completed",
+                    "problem_id": problem_id,
+                    "user_id": current_user.id,
+                    "completed": True,
+                    "attempts": data.attempts,
+                    "last_duration": data.lastDuration,
+                    "completed_at": time.time(),
+                },
+            )
+        return result
 
     # Verify problem exists
     problem = db.query(TsumegoProblem).filter(TsumegoProblem.id == problem_id).first()
@@ -428,4 +445,18 @@ async def update_progress(
         db.add(progress)
 
     db.commit()
+    if data.completed:
+        await emit_companion_internal_event(
+            request.app,
+            "/api/internal/report-event",
+            {
+                "kind": "tsumego_completed",
+                "problem_id": problem_id,
+                "user_id": current_user.id,
+                "completed": True,
+                "attempts": data.attempts,
+                "last_duration": data.lastDuration,
+                "completed_at": time.time(),
+            },
+        )
     return {"success": True}

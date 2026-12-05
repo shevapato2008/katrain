@@ -27,6 +27,7 @@ from katrain.web.api.v1.endpoints.ai_ladder import (
     analyze_ranked_territory,
     mark_ai_ladder_remote_terminal,
 )
+from katrain.web.core.box_sso import emit_companion_internal_event
 from katrain.web.core.catalog_cache import add_catalog_cache_middleware
 from katrain.web.core.config import settings
 from katrain.web.core.db import engine as kifu_db_engine
@@ -830,7 +831,16 @@ async def _initialize_board(app: FastAPI, log):
         for room in bridge.revoke_generation(generation):
             app.state.session_manager.remove_session(room.local_session_id)
 
+    async def notify_companion_sso_revoked(old_generation: int) -> None:
+        await emit_companion_internal_event(
+            app,
+            "/api/internal/sso-revoked",
+            {"old_generation": old_generation},
+            wait=True,
+        )
+
     app.state.box_sso.on_revoke_generation = revoke_pvp_generation
+    app.state.box_sso.add_revoke_listener(notify_companion_sso_revoked)
 
     manager = app.state.session_manager
     try:
@@ -1253,6 +1263,107 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
     app.state.ranked_analysis_activity = RankedAnalysisActivity()
     app.state.membership_guard_active = settings.MEMBERSHIP_MODE != "legacy"
 
+    class CompanionSeqConflictError(Exception):
+        def __init__(self, current_game_id: str | None, current_seq: int, state: dict[str, Any]):
+            self.current_game_id = current_game_id
+            self.current_seq = current_seq
+            self.state = state
+
+    @app.exception_handler(CompanionSeqConflictError)
+    async def companion_seq_conflict_to_409(request: Request, exc: CompanionSeqConflictError):
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": "seq_conflict",
+                "current_game_id": exc.current_game_id,
+                "current_seq": exc.current_seq,
+                "state": exc.state,
+            },
+        )
+
+    def _parse_companion_sync_headers(http_request: Request) -> tuple[str | None, str | None, int | None]:
+        client_id = http_request.headers.get("x-companion-client-id")
+        if client_id is not None:
+            client_id = client_id.strip() or None
+        expected_game_id = http_request.headers.get("x-expected-game-id")
+        if expected_game_id is not None:
+            expected_game_id = expected_game_id.strip() or None
+        raw_seq = http_request.headers.get("x-expected-seq")
+        expected_seq: int | None = None
+        if raw_seq is not None and raw_seq.strip():
+            try:
+                expected_seq = int(raw_seq.strip())
+            except ValueError:
+                raise HTTPException(status_code=400, detail="invalid X-Expected-Seq")
+        return client_id, expected_game_id, expected_seq
+
+    def _assert_companion_sync_locked(session, expected_game_id: str | None, expected_seq: int | None) -> None:
+        if expected_game_id is None and expected_seq is None:
+            return
+        katrain_obj = getattr(session, "katrain", None)
+        if katrain_obj is None:
+            return
+        ai_lock = getattr(katrain_obj, "ai_ladder_commit_lock", None)
+        with (ai_lock if ai_lock is not None else nullcontext()):
+            state = katrain_obj.get_state()
+            current_game_id = state.get("game_id") if isinstance(state, dict) else None
+            current_seq = (
+                state.get("seq", getattr(katrain_obj, "state_seq", 0))
+                if isinstance(state, dict)
+                else getattr(katrain_obj, "state_seq", 0)
+            )
+            game_mismatch = expected_game_id is not None and current_game_id != expected_game_id
+            seq_mismatch = expected_seq is not None and current_seq != expected_seq
+            if game_mismatch or seq_mismatch:
+                raise CompanionSeqConflictError(current_game_id, current_seq, state)
+
+    @contextmanager
+    def _companion_origin_scope(katrain_obj, client_id: str | None):
+        scope = getattr(katrain_obj, "origin_client_scope", None)
+        if callable(scope) and hasattr(katrain_obj, "_origin_client_tls"):
+            with scope(client_id):
+                yield
+        else:
+            yield
+
+    async def _emit_game_finished_event(app, session, current_user, end, result: str | None) -> None:
+        if end is not None and getattr(end, "_companion_report_emitted", False):
+            return
+        if end is not None:
+            try:
+                setattr(end, "_companion_report_emitted", True)
+            except Exception:
+                pass
+        game = getattr(end, "game", None) or getattr(getattr(session, "katrain", None), "game", None)
+        cn = getattr(game, "current_node", None) if game is not None else None
+        moves_count = 0
+        if cn is not None and hasattr(cn, "nodes_from_root"):
+            try:
+                moves_count = max(0, len(cn.nodes_from_root) - 1)
+            except Exception:
+                moves_count = 0
+        board_size = None
+        if game is not None and getattr(game, "board_size", None) is not None:
+            try:
+                board_size = list(game.board_size)
+            except Exception:
+                board_size = None
+        user_id = getattr(current_user, "id", None) if current_user is not None else getattr(session, "user_id", None)
+        payload = {
+            "kind": "game_finished",
+            "session_id": session.session_id,
+            "game_id": getattr(game, "game_id", None) if game is not None else None,
+            "user_id": user_id,
+            "game_type": getattr(
+                session, "game_type", getattr(getattr(session, "katrain", None), "game_type", "free")
+            ),
+            "result": result,
+            "board_size": board_size,
+            "moves_count": moves_count,
+            "finished_at": time.time(),
+        }
+        await emit_companion_internal_event(app, "/api/internal/report-event", payload)
+
     @app.exception_handler(EndgameConflict)
     async def endgame_conflict_to_409(request: Request, exc: EndgameConflict):
         """r1:运行时的终局 / 提交判别没通过 → 409。端点自己接住的只有两种:认输与不带绑定的超时撞上 `already_ended`
@@ -1617,16 +1728,24 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
         return {"session_id": session.session_id, "state": session.katrain.get_state()}
 
     @app.post("/api/local/confirm")
-    async def confirm_local_move(request: LocalConfirmRequest, current_user: User = Depends(get_current_user_optional)):
+    async def confirm_local_move(
+        http_request: Request,
+        request: LocalConfirmRequest,
+        current_user: User = Depends(get_current_user_optional),
+    ):
         from katrain.web.core.local_confirmation import LocalConfirmationConflict, local_confirmation_for
 
+        origin_client_id, expected_game_id, expected_seq = _parse_companion_sync_headers(http_request)
         session = _get_session_or_404(manager, request.session_id)
         guard_session_reader(session, current_user, "confirm local move")
+        with session.lock:
+            _assert_companion_sync_locked(session, expected_game_id, expected_seq)
         before = _terminal_of(session)
 
         def commit(coords, color):
             with persistent_analysis_activity(current_user, session, "move", "move analysis"):
-                session.katrain("play", coords, guard=True, expected_player=color)
+                with _companion_origin_scope(session.katrain, origin_client_id):
+                    session.katrain("play", coords, guard=True, expected_player=color)
 
         try:
             accepted = await local_confirmation_for(session).confirm(
@@ -1669,7 +1788,10 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
         return {"session_id": session.session_id, "accepted": accepted, "state": state}
 
     @app.post("/api/move")
-    async def play_move(request: MoveRequest, current_user: User = Depends(get_current_user_optional)):
+    async def play_move(
+        http_request: Request, request: MoveRequest, current_user: User = Depends(get_current_user_optional)
+    ):
+        origin_client_id, expected_game_id, expected_seq = _parse_companion_sync_headers(http_request)
         session = _get_session_or_404(manager, request.session_id)
         if getattr(session.katrain, "game_type", None) == "pvp_local":
             guard_session_reader(session, current_user, "play move")
@@ -1851,6 +1973,7 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
         with analysis_context:
             with session.lock:
                 guard_ai_ladder_ranked_human_action(session, current_user, "play-move")
+                _assert_companion_sync_locked(session, expected_game_id, expected_seq)
                 if effective_node_id is not None or effective_color is not None:
                     with getattr(session.katrain, "ai_ladder_commit_lock", nullcontext()):
                         live_node_id, live_turn = _read_live_node_and_turn(session)
@@ -1876,24 +1999,25 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                 # r1:非研究会话带 guard —— 这一手所在的局面线已结束 / 轮到 AI 就拒(409),双停第二手记终局事实。
                 # 研究会话照旧打谱,不冻结。
                 katrain = session.katrain
-                if getattr(session, "game_type", None) == "pvp_local" and not is_awaiting_count(katrain):
-                    # The server owns the clock verdict. A move arriving after the deadline must
-                    # not switch turns before `/api/timeout` can identify the player who expired.
-                    cn = katrain.game.current_node
-                    if katrain.clock_exhausted():
-                        katrain(
-                            "timeout",
-                            expected_game_id=katrain.game.game_id,
-                            expected_node_id=id(cn),
-                            color=cn.next_player,
-                        )
+                with _companion_origin_scope(katrain, origin_client_id):
+                    if getattr(session, "game_type", None) == "pvp_local" and not is_awaiting_count(katrain):
+                        # The server owns the clock verdict. A move arriving after the deadline must
+                        # not switch turns before `/api/timeout` can identify the player who expired.
+                        cn = katrain.game.current_node
+                        if katrain.clock_exhausted():
+                            katrain(
+                                "timeout",
+                                expected_game_id=katrain.game.game_id,
+                                expected_node_id=id(cn),
+                                color=cn.next_player,
+                            )
+                        else:
+                            katrain("play", None if coords is None else tuple(coords), guard=session.mode != "research")
                     else:
-                        katrain("play", None if coords is None else tuple(coords), guard=session.mode != "research")
-                else:
-                    play_kwargs = {"guard": session.mode != "research"}
-                    if bot_player is not None:
-                        play_kwargs["expected_player"] = bot_player
-                    katrain("play", None if coords is None else tuple(coords), **play_kwargs)
+                        play_kwargs = {"guard": session.mode != "research"}
+                        if bot_player is not None:
+                            play_kwargs["expected_player"] = bot_player
+                        katrain("play", None if coords is None else tuple(coords), **play_kwargs)
                 end = _new_terminal(session, before)
                 state = session.katrain.get_state()
                 session.last_state = state
@@ -1911,7 +2035,10 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
         return {"session_id": session.session_id, "state": state}
 
     @app.post("/api/undo")
-    def undo_move(request: UndoRedoRequest, current_user: User | None = Depends(get_current_user_optional)):
+    def undo_move(
+        http_request: Request, request: UndoRedoRequest, current_user: User | None = Depends(get_current_user_optional)
+    ):
+        origin_client_id, expected_game_id, expected_seq = _parse_companion_sync_headers(http_request)
         session = _get_session_or_404(manager, request.session_id)
         guard_bot_mutation(session)
         guard_ai_ladder_ranked_session(session, "undo")
@@ -1922,13 +2049,18 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
         register_persistent_analysis(current_user, session, "undo", "undo analysis")
         _guard_engine_move_pending(app, request.session_id)
         with session.lock:
-            session.katrain("undo", request.n_times)
+            _assert_companion_sync_locked(session, expected_game_id, expected_seq)
+            with _companion_origin_scope(session.katrain, origin_client_id):
+                session.katrain("undo", request.n_times)
             state = session.katrain.get_state()
             session.last_state = state
         return {"session_id": session.session_id, "state": state}
 
     @app.post("/api/redo")
-    def redo_move(request: UndoRedoRequest, current_user: User | None = Depends(get_current_user_optional)):
+    def redo_move(
+        http_request: Request, request: UndoRedoRequest, current_user: User | None = Depends(get_current_user_optional)
+    ):
+        origin_client_id, expected_game_id, expected_seq = _parse_companion_sync_headers(http_request)
         session = _get_session_or_404(manager, request.session_id)
         guard_bot_mutation(session)
         guard_ai_ladder_ranked_session(session, "redo")
@@ -1939,7 +2071,9 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
         register_persistent_analysis(current_user, session, "redo", "redo analysis")
         _guard_engine_move_pending(app, request.session_id)
         with session.lock:
-            session.katrain("redo", request.n_times)
+            _assert_companion_sync_locked(session, expected_game_id, expected_seq)
+            with _companion_origin_scope(session.katrain, origin_client_id):
+                session.katrain("redo", request.n_times)
             state = session.katrain.get_state()
             session.last_state = state
         return {"session_id": session.session_id, "state": state}
@@ -1960,7 +2094,10 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
         return {"sgf": sgf}
 
     @app.post("/api/sgf/load")
-    def load_sgf(request: LoadSGFRequest, current_user: User | None = Depends(get_current_user_optional)):
+    def load_sgf(
+        http_request: Request, request: LoadSGFRequest, current_user: User | None = Depends(get_current_user_optional)
+    ):
+        origin_client_id, expected_game_id, expected_seq = _parse_companion_sync_headers(http_request)
         session = _get_session_or_404(manager, request.session_id)
         guard_bot_mutation(session)
         guard_ai_ladder_ranked_session(session, "load-sgf")
@@ -1974,13 +2111,18 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
         if not skip_analysis:
             register_persistent_analysis(current_user, session, "load-sgf", "SGF analysis")
         with session.lock, _vision_game_replacement(app, session):
-            session.katrain("load_sgf", request.sgf, skip_initial_analysis=skip_analysis)
+            _assert_companion_sync_locked(session, expected_game_id, expected_seq)
+            with _companion_origin_scope(session.katrain, origin_client_id):
+                session.katrain("load_sgf", request.sgf, skip_initial_analysis=skip_analysis)
             state = session.katrain.get_state()
             session.last_state = state
         return {"session_id": session.session_id, "state": state}
 
     @app.post("/api/new-game")
-    def new_game(request: NewGameRequest, current_user: User | None = Depends(get_current_user_optional)):
+    def new_game(
+        http_request: Request, request: NewGameRequest, current_user: User | None = Depends(get_current_user_optional)
+    ):
+        origin_client_id, expected_game_id, expected_seq = _parse_companion_sync_headers(http_request)
         session = _get_session_or_404(manager, request.session_id)
         guard_bot_mutation(session)
         guard_ai_ladder_ranked_session(session, "new-game")
@@ -1999,6 +2141,7 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
         app.state.ranked_analysis_activity.end_session(session.session_id)
         with persistent_analysis_activity(current_user, session, "new-game", "new game analysis"):
             with session.lock, _vision_game_replacement(app, session):
+                _assert_companion_sync_locked(session, expected_game_id, expected_seq)
                 session.game_ended = False
                 # A new game is starting: clear the "already recorded" guard from any
                 # previous game on this (possibly reused) session so it becomes recordable again.
@@ -2022,20 +2165,26 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                 if request.clear_cache:
                     session.katrain.engine.on_new_game()
 
-                session.katrain(
-                    "new_game",
-                    size=request.size,
-                    handicap=request.handicap,
-                    komi=request.komi,
-                    rules=request.rules,
-                    ladder_rung=request.ladder_rung,
-                )
+                with _companion_origin_scope(session.katrain, origin_client_id):
+                    session.katrain(
+                        "new_game",
+                        size=request.size,
+                        handicap=request.handicap,
+                        komi=request.komi,
+                        rules=request.rules,
+                        ladder_rung=request.ladder_rung,
+                    )
                 state = session.katrain.get_state()
                 session.last_state = state
         return {"session_id": session.session_id, "state": state}
 
     @app.post("/api/game/setup")
-    def game_setup(request: GameSettingsRequest, current_user: User | None = Depends(get_current_user_optional)):
+    def game_setup(
+        http_request: Request,
+        request: GameSettingsRequest,
+        current_user: User | None = Depends(get_current_user_optional),
+    ):
+        origin_client_id, expected_game_id, expected_seq = _parse_companion_sync_headers(http_request)
         session = _get_session_or_404(manager, request.session_id)
         guard_bot_mutation(session)
         guard_ai_ladder_ranked_session(session, "game-setup")
@@ -2045,6 +2194,7 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
         mode = request.mode
         settings = request.settings
         with session.lock, _vision_game_replacement(app, session):
+            _assert_companion_sync_locked(session, expected_game_id, expected_seq)
             session.game_ended = False
             # A (re)configured game is starting: clear the "already recorded" guard from
             # any previous game on this (possibly reused) session so it becomes recordable again.
@@ -2063,132 +2213,136 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                     if p.get("name"):
                         session.katrain.game.root.set_property("P" + bw, p["name"])
 
-            if mode == "newgame" or mode == "setupposition":
-                if settings.get("clear_cache"):
-                    session.katrain.engine.on_new_game()
-                session.katrain(
-                    "new_game", size=settings.get("size"), handicap=settings.get("handicap"), komi=settings.get("komi")
-                )
-                if mode == "setupposition":
+            with _companion_origin_scope(session.katrain, origin_client_id):
+                if mode == "newgame" or mode == "setupposition":
+                    if settings.get("clear_cache"):
+                        session.katrain.engine.on_new_game()
                     session.katrain(
-                        "selfplay_setup",
-                        until_move=settings.get("setup_move"),
-                        target_b_advantage=settings.get("setup_advantage"),
+                        "new_game", size=settings.get("size"), handicap=settings.get("handicap"), komi=settings.get("komi")
                     )
-            elif mode == "editgame":
-                session.katrain(
-                    "_do_edit_game",
-                    size=settings.get("size"),
-                    handicap=settings.get("handicap"),
-                    komi=settings.get("komi"),
-                    rules=settings.get("rules"),
-                )
-            elif mode in ("free", "ranked"):
-                # Kiosk human-vs-AI game setup
-                color = settings.get("color", "black")
-                # fail-closed:下一行对**任何**不等于 "black" 的值都落到白。
-                # 不挡的话送个 "nigiri" 进来是 100% 坐白,而屏上说的是「猜先」。
-                if color not in ("black", "white"):
-                    raise HTTPException(status_code=400, detail=f"unsupported color: {color!r}")
-                human_bw = "B" if color == "black" else "W"
-                ai_bw = "W" if color == "black" else "B"
-                ai_strategy = settings.get("ai_strategy", "ai:default")
-                rank_slider = int(settings.get("rank", 14))  # 0-28 slider value
+                    if mode == "setupposition":
+                        session.katrain(
+                            "selfplay_setup",
+                            until_move=settings.get("setup_move"),
+                            target_b_advantage=settings.get("setup_advantage"),
+                        )
+                elif mode == "editgame":
+                    session.katrain(
+                        "_do_edit_game",
+                        size=settings.get("size"),
+                        handicap=settings.get("handicap"),
+                        komi=settings.get("komi"),
+                        rules=settings.get("rules"),
+                    )
+                elif mode in ("free", "ranked"):
+                    # Kiosk human-vs-AI game setup
+                    color = settings.get("color", "black")
+                    # fail-closed:下一行对**任何**不等于 "black" 的值都落到白。
+                    # 不挡的话送个 "nigiri" 进来是 100% 坐白,而屏上说的是「猜先」。
+                    if color not in ("black", "white"):
+                        raise HTTPException(status_code=400, detail=f"unsupported color: {color!r}")
+                    human_bw = "B" if color == "black" else "W"
+                    ai_bw = "W" if color == "black" else "B"
+                    ai_strategy = settings.get("ai_strategy", "ai:default")
+                    rank_slider = int(settings.get("rank", 14))  # 0-28 slider value
 
-                # Set human player name from logged-in user
-                human_name = current_user.username if current_user else ""
-                session.katrain(
-                    "update_player",
-                    bw=human_bw,
-                    player_type="player:human",
-                    player_subtype="player:human",
-                    name=human_name,
-                )
-                session.katrain("update_player", bw=ai_bw, player_type="player:ai", player_subtype=ai_strategy)
+                    # Set human player name from logged-in user
+                    human_name = current_user.username if current_user else ""
+                    session.katrain(
+                        "update_player",
+                        bw=human_bw,
+                        player_type="player:human",
+                        player_subtype="player:human",
+                        name=human_name,
+                    )
+                    session.katrain("update_player", bw=ai_bw, player_type="player:ai", player_subtype=ai_strategy)
 
-                # Store game_type on session for auto-save at game end
-                session.game_type = mode
+                    # Store game_type on session for auto-save at game end
+                    session.game_type = mode
 
-                if ai_strategy == "ai:human":
-                    session.katrain.update_config(f"ai/ai:human/human_kyu_rank", 20 - rank_slider)
-                else:
-                    session.katrain.update_config(f"ai/{ai_strategy}/kyu_rank", rank_slider - 19)
+                    if ai_strategy == "ai:human":
+                        session.katrain.update_config(f"ai/ai:human/human_kyu_rank", 20 - rank_slider)
+                    else:
+                        session.katrain.update_config(f"ai/{ai_strategy}/kyu_rank", rank_slider - 19)
 
-                time_enabled = settings.get("time_enabled", False)
-                if time_enabled:
-                    session.katrain.update_config("timer/main_time", settings.get("main_time", 0))
-                    session.katrain.update_config("timer/byo_length", settings.get("byo_length", 30))
-                    session.katrain.update_config("timer/byo_periods", settings.get("byo_periods", 3))
-                    session.katrain.update_config("timer/paused", False)
-                else:
-                    session.katrain.update_config("timer/main_time", 0)
-                    session.katrain.update_config("timer/byo_length", 0)
-                    session.katrain.update_config("timer/paused", True)
+                    time_enabled = settings.get("time_enabled", False)
+                    if time_enabled:
+                        session.katrain.update_config("timer/main_time", settings.get("main_time", 0))
+                        session.katrain.update_config("timer/byo_length", settings.get("byo_length", 30))
+                        session.katrain.update_config("timer/byo_periods", settings.get("byo_periods", 3))
+                        session.katrain.update_config("timer/paused", False)
+                    else:
+                        session.katrain.update_config("timer/main_time", 0)
+                        session.katrain.update_config("timer/byo_length", 0)
+                        session.katrain.update_config("timer/paused", True)
 
-                handicap, komi, rules = _kiosk_game_terms(settings, 6.5, "japanese")
-                session.katrain(
-                    "new_game",
-                    size=settings.get("board_size", 19),
-                    handicap=handicap,
-                    komi=komi,
-                    rules=rules,
-                    game_type=mode,  # R3/R5: rated/ranked games forbid analysis (anti-cheat)
-                )
+                    handicap, komi, rules = _kiosk_game_terms(settings, 6.5, "japanese")
+                    session.katrain(
+                        "new_game",
+                        size=settings.get("board_size", 19),
+                        handicap=handicap,
+                        komi=komi,
+                        rules=rules,
+                        game_type=mode,  # R3/R5: rated/ranked games forbid analysis (anti-cheat)
+                    )
 
-            elif mode == "pvp_local":
-                # Two humans face-to-face on one kiosk. Explicitly force BOTH seats to
-                # player:human — reset_players preserves prior player_type, so a session
-                # recycled from a previous AI game could leave a stale player:ai seat that
-                # would wrongly auto-trigger genmove after the first human (vision) move.
-                black_name = settings.get("black_name") or ""
-                white_name = settings.get("white_name") or ""
-                session.katrain(
-                    "update_player",
-                    bw="B",
-                    player_type="player:human",
-                    player_subtype="player:human",
-                    name=black_name,
-                )
-                session.katrain(
-                    "update_player",
-                    bw="W",
-                    player_type="player:human",
-                    player_subtype="player:human",
-                    name=white_name,
-                )
-                session.game_type = "pvp_local"
+                elif mode == "pvp_local":
+                    # Two humans face-to-face on one kiosk. Explicitly force BOTH seats to
+                    # player:human — reset_players preserves prior player_type, so a session
+                    # recycled from a previous AI game could leave a stale player:ai seat that
+                    # would wrongly auto-trigger genmove after the first human (vision) move.
+                    black_name = settings.get("black_name") or ""
+                    white_name = settings.get("white_name") or ""
+                    session.katrain(
+                        "update_player",
+                        bw="B",
+                        player_type="player:human",
+                        player_subtype="player:human",
+                        name=black_name,
+                    )
+                    session.katrain(
+                        "update_player",
+                        bw="W",
+                        player_type="player:human",
+                        player_subtype="player:human",
+                        name=white_name,
+                    )
+                    session.game_type = "pvp_local"
 
-                time_enabled = settings.get("time_enabled", False)
-                if time_enabled:
-                    session.katrain.update_config("timer/main_time", settings.get("main_time", 0))
-                    session.katrain.update_config("timer/byo_length", settings.get("byo_length", 30))
-                    session.katrain.update_config("timer/byo_periods", settings.get("byo_periods", 3))
-                    session.katrain.update_config("timer/paused", False)
-                else:
-                    session.katrain.update_config("timer/main_time", 0)
-                    session.katrain.update_config("timer/byo_length", 0)
-                    session.katrain.update_config("timer/paused", True)
+                    time_enabled = settings.get("time_enabled", False)
+                    if time_enabled:
+                        session.katrain.update_config("timer/main_time", settings.get("main_time", 0))
+                        session.katrain.update_config("timer/byo_length", settings.get("byo_length", 30))
+                        session.katrain.update_config("timer/byo_periods", settings.get("byo_periods", 3))
+                        session.katrain.update_config("timer/paused", False)
+                    else:
+                        session.katrain.update_config("timer/main_time", 0)
+                        session.katrain.update_config("timer/byo_length", 0)
+                        session.katrain.update_config("timer/paused", True)
 
-                handicap, komi, rules = _kiosk_game_terms(settings, 7.5, "chinese")
-                session.katrain(
-                    "new_game",
-                    size=settings.get("board_size", 19),
-                    handicap=handicap,
-                    komi=komi,
-                    rules=rules,
-                    game_type="pvp_local",
-                )
-                if black_name:
-                    session.katrain.game.root.set_property("PB", black_name)
-                if white_name:
-                    session.katrain.game.root.set_property("PW", white_name)
+                    handicap, komi, rules = _kiosk_game_terms(settings, 7.5, "chinese")
+                    session.katrain(
+                        "new_game",
+                        size=settings.get("board_size", 19),
+                        handicap=handicap,
+                        komi=komi,
+                        rules=rules,
+                        game_type="pvp_local",
+                    )
+                    if black_name:
+                        session.katrain.game.root.set_property("PB", black_name)
+                    if white_name:
+                        session.katrain.game.root.set_property("PW", white_name)
 
             state = session.katrain.get_state()
             session.last_state = state
         return {"session_id": session.session_id, "state": state}
 
     @app.post("/api/edit-game")
-    def edit_game(request: EditGameRequest, current_user: User | None = Depends(get_current_user_optional)):
+    def edit_game(
+        http_request: Request, request: EditGameRequest, current_user: User | None = Depends(get_current_user_optional)
+    ):
+        origin_client_id, expected_game_id, expected_seq = _parse_companion_sync_headers(http_request)
         session = _get_session_or_404(manager, request.session_id)
         guard_bot_mutation(session)
         guard_ai_ladder_ranked_session(session, "edit-game")
@@ -2196,15 +2350,18 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
         _guard_platform_game_board_mutation(app, request.session_id)
         register_persistent_analysis(current_user, session, "edit-game", "edit game analysis")
         with session.lock:
-            session.katrain(
-                "edit_game", size=request.size, handicap=request.handicap, komi=request.komi, rules=request.rules
-            )
+            _assert_companion_sync_locked(session, expected_game_id, expected_seq)
+            with _companion_origin_scope(session.katrain, origin_client_id):
+                session.katrain(
+                    "edit_game", size=request.size, handicap=request.handicap, komi=request.komi, rules=request.rules
+                )
             state = session.katrain.get_state()
             session.last_state = state
         return {"session_id": session.session_id, "state": state}
 
     @app.post("/api/nav")
-    def navigate(request: NavRequest, current_user: User = Depends(get_current_user_optional)):
+    def navigate(http_request: Request, request: NavRequest, current_user: User = Depends(get_current_user_optional)):
+        origin_client_id, expected_game_id, expected_seq = _parse_companion_sync_headers(http_request)
         session = _get_session_or_404(manager, request.session_id)
         guard_bot_mutation(session)
         _guard_engine_move_pending(app, request.session_id)
@@ -2233,7 +2390,9 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
         # lease so an in-flight free-session analysis cannot race a ranked start.
         if current_user is None:
             with session.lock:
-                session.katrain("nav", request.node_id)
+                _assert_companion_sync_locked(session, expected_game_id, expected_seq)
+                with _companion_origin_scope(session.katrain, origin_client_id):
+                    session.katrain("nav", request.node_id)
                 state = session.katrain.get_state()
                 session.last_state = state
         else:
@@ -2246,7 +2405,9 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                 raise HTTPException(status_code=403, detail="navigation is restricted to a session participant")
             with persistent_analysis_activity(current_user, session, "nav", "navigation analysis"):
                 with session.lock:
-                    session.katrain("nav", request.node_id)
+                    _assert_companion_sync_locked(session, expected_game_id, expected_seq)
+                    with _companion_origin_scope(session.katrain, origin_client_id):
+                        session.katrain("nav", request.node_id)
                     state = session.katrain.get_state()
                     session.last_state = state
         return {"session_id": session.session_id, "state": state}
@@ -2902,11 +3063,16 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
     globals()["_RECORD_FN"] = _record_ai_game
 
     @app.post("/api/resign")
-    async def resign(request: ResignRequest, current_user: User = Depends(get_current_user_optional)):
+    async def resign(
+        http_request: Request, request: ResignRequest, current_user: User = Depends(get_current_user_optional)
+    ):
+        origin_client_id, expected_game_id, expected_seq = _parse_companion_sync_headers(http_request)
         try:
             session = manager.get_session(request.session_id)
         except KeyError:
             return _session_gone_reply(request.session_id)
+        with session.lock:
+            _assert_companion_sync_locked(session, expected_game_id, expected_seq)
         if getattr(session, "game_type", None) == "pvp_lobby":
             return await forward_box_pvp_action(session, current_user, "POST", "/api/resign", {"color": request.color})
         _require_multiplayer_participant(session, current_user)
@@ -2969,40 +3135,42 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
 
         if not platform_game:
             with session.lock:
+                _assert_companion_sync_locked(session, expected_game_id, expected_seq)
                 before = _terminal_of(session)
                 try:
-                    if ranked_ai:
-                        snapshot = guard_ai_ladder_ranked_owner(session, current_user, "resign")
-                        guard_ai_ladder_ranked_not_ended(session, "resign")
-                        winner = "W" if snapshot.user_color == "B" else "B"
-                        result = f"{winner}+R"
-                        # r1:结果只经对局提交锁里的唯一写入口写(与 AI 提交、远端终局标记互斥)。
-                        session.katrain._commit_end_state(result)
-                        if hasattr(session.katrain, "_state"):
-                            session.katrain._state["end_result"] = result
-                        # This branch writes the result straight onto the tree instead of going
-                        # through `session.katrain(...)`, so the `update_state` -> `_on_state`
-                        # callback that normally sets `game_ended` never fires. Nothing else sets
-                        # it on this path, and it is the only thing that stops the ranked heartbeat:
-                        # without this line a resigned game goes on reporting a player at the board
-                        # forever, the cloud reservation never becomes takeable, and the account is
-                        # locked out of ranked play on every device it owns.
-                        session.game_ended = True
-                    else:
-                        # N21:多人局按**请求者的座位**判负(`winner_id` 下面也是这么算的,两边必须一致);
-                        # 单机局不传,交给 `_do_resign` 从座位推。
-                        loser = None
-                        if is_multiplayer and current_user is not None:
-                            if current_user.id == session.player_b_id:
-                                loser = "B"
-                            elif current_user.id == session.player_w_id:
-                                loser = "W"
-                        if local_pvp:
-                            loser = request.color
-                        if loser is None:
-                            session.katrain("resign")
+                    with _companion_origin_scope(session.katrain, origin_client_id):
+                        if ranked_ai:
+                            snapshot = guard_ai_ladder_ranked_owner(session, current_user, "resign")
+                            guard_ai_ladder_ranked_not_ended(session, "resign")
+                            winner = "W" if snapshot.user_color == "B" else "B"
+                            result = f"{winner}+R"
+                            # r1:结果只经对局提交锁里的唯一写入口写(与 AI 提交、远端终局标记互斥)。
+                            session.katrain._commit_end_state(result)
+                            if hasattr(session.katrain, "_state"):
+                                session.katrain._state["end_result"] = result
+                            # This branch writes the result straight onto the tree instead of going
+                            # through `session.katrain(...)`, so the `update_state` -> `_on_state`
+                            # callback that normally sets `game_ended` never fires. Nothing else sets
+                            # it on this path, and it is the only thing that stops the ranked heartbeat:
+                            # without this line a resigned game goes on reporting a player at the board
+                            # forever, the cloud reservation never becomes takeable, and the account is
+                            # locked out of ranked play on every device it owns.
+                            session.game_ended = True
                         else:
-                            session.katrain("resign", loser)
+                            # N21:多人局按**请求者的座位**判负(`winner_id` 下面也是这么算的,两边必须一致);
+                            # 单机局不传,交给 `_do_resign` 从座位推。
+                            loser = None
+                            if is_multiplayer and current_user is not None:
+                                if current_user.id == session.player_b_id:
+                                    loser = "B"
+                                elif current_user.id == session.player_w_id:
+                                    loser = "W"
+                            if local_pvp:
+                                loser = request.color
+                            if loser is None:
+                                session.katrain("resign")
+                            else:
+                                session.katrain("resign", loser)
                 except EndgameConflict as e:
                     if e.reason != "already_ended":
                         raise
@@ -3050,6 +3218,7 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                 session,
                 {"type": "game_end", "data": {"reason": "resign", "winner_id": winner_id, "result": result}},
             )
+            await _emit_game_finished_event(app, session, current_user, end, result)
         elif not is_multiplayer and end is not None:
             await _finish_ended_game(session, app, current_user, end)
             state = session.katrain.get_state()
@@ -3221,6 +3390,7 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
         游客局照样补分出胜负,只是不落账。"""
         if getattr(session, "bot_game", False) is True:
             await app.state.pvp_lobby_bots.finish_terminal(session, end)
+            await _emit_game_finished_event(app, session, current_user, end, getattr(end, "result", None))
             return
         if session.player_b_id is not None or session.player_w_id is not None:
             if getattr(session, "game_type", "free") != "free":
@@ -3265,6 +3435,7 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                     session,
                     {"type": "game_end", "data": {"reason": "two_pass", "winner_id": winner_id, "result": result}},
                 )
+                await _emit_game_finished_event(app, session, current_user, end, result)
             return
         if getattr(session, "mode", "play") == "research":
             return
@@ -3292,6 +3463,7 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
             final = filled or (terminal if isinstance(terminal, GameEnd) and terminal.node is end.node else end)
             if current_user is not None and session.user_id is not None:
                 await _record_ai_game(session, app, current_user, final.result)
+            await _emit_game_finished_event(app, session, current_user, end, final.result)
 
     globals()["_FINISH_ENDED_GAME_FN"] = _finish_ended_game
 
@@ -3395,10 +3567,15 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
         return {**result, "stale": False}
 
     @app.post("/api/count/request")
-    async def request_count(request: CountRequest, current_user: User = Depends(get_current_user_optional)):
+    async def request_count(
+        http_request: Request, request: CountRequest, current_user: User = Depends(get_current_user_optional)
+    ):
         """Request to end game by counting. For HvAI, completes immediately. For HvH, sends request to opponent."""
+        origin_client_id, expected_game_id, expected_seq = _parse_companion_sync_headers(http_request)
         session = _get_session_or_404(manager, request.session_id)
         guard_session_reader(session, current_user, "count")
+        with session.lock:
+            _assert_companion_sync_locked(session, expected_game_id, expected_seq)
         if getattr(session, "game_type", None) == "pvp_lobby":
             return await forward_box_pvp_action(
                 session, current_user, "POST", "/api/count/request", request.model_dump(exclude={"session_id"})
@@ -3471,7 +3648,9 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
 
                 # If other player requests, treat as accept
                 with session.lock:
-                    result = _complete_count(session, app, current_user)
+                    _assert_companion_sync_locked(session, expected_game_id, expected_seq)
+                    with _companion_origin_scope(session.katrain, origin_client_id):
+                        result = _complete_count(session, app, current_user)
                     session.pending_count_request = None
                     session.pending_count_timestamp = None
                     state = session.katrain.get_state()
@@ -3504,8 +3683,10 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
             await asyncio.to_thread(session.katrain.ensure_current_score, node=node)
             with session.lock:
                 guard_ai_ladder_ranked_human_action(session, current_user, "request-count")
+                _assert_companion_sync_locked(session, expected_game_id, expected_seq)
                 before = _terminal_of(session)
-                result = _complete_count(session, app, current_user, node=node)
+                with _companion_origin_scope(session.katrain, origin_client_id):
+                    result = _complete_count(session, app, current_user, node=node)
                 end = _new_terminal(session, before)
                 state = session.katrain.get_state()
                 session.last_state = state
@@ -3516,8 +3697,11 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
             return {"session_id": session.session_id, "state": state, "result": result}
 
     @app.post("/api/count/respond")
-    async def respond_count(request: CountResponse, current_user: User = Depends(get_current_user)):
+    async def respond_count(
+        http_request: Request, request: CountResponse, current_user: User = Depends(get_current_user)
+    ):
         """Respond to a count request (HvH only). Accept or reject."""
+        origin_client_id, expected_game_id, expected_seq = _parse_companion_sync_headers(http_request)
         session = _get_session_or_404(manager, request.session_id)
         if getattr(session, "game_type", None) == "pvp_lobby":
             return await forward_box_pvp_action(
@@ -3546,7 +3730,9 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
         if request.accept:
             # Accept: complete the count
             with session.lock:
-                result = _complete_count(session, app, current_user)
+                _assert_companion_sync_locked(session, expected_game_id, expected_seq)
+                with _companion_origin_scope(session.katrain, origin_client_id):
+                    result = _complete_count(session, app, current_user)
                 session.pending_count_request = None
                 session.pending_count_timestamp = None
                 state = session.katrain.get_state()
@@ -3562,11 +3748,14 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
             return {"session_id": session.session_id, "accepted": False}
 
     @app.post("/api/timeout")
-    async def timeout(request: TimeoutRequest, current_user: User = Depends(get_current_user_optional)):
+    async def timeout(
+        http_request: Request, request: TimeoutRequest, current_user: User = Depends(get_current_user_optional)
+    ):
         """End game due to timeout - current player loses on time.
 
         r1 C1:kiosk 带上期望的局 / 手 / 方,`_do_timeout` 在对局提交锁里核对轮次、用服务端时钟核实;核实不了一律拒绝(409),
         不判负。galaxy 的旧调用不带这三个字段,语义照旧(撞上已结束的局是 200 空操作)。"""
+        origin_client_id, expected_game_id, expected_seq = _parse_companion_sync_headers(http_request)
         try:
             session = manager.get_session(request.session_id)
         except KeyError:
@@ -3589,30 +3778,32 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
         wrote = True
         with session.lock:
             guard_ai_ladder_ranked_human_action(session, current_user, "timeout")
+            _assert_companion_sync_locked(session, expected_game_id, expected_seq)
             before = _terminal_of(session)
             try:
                 katrain = session.katrain
-                if local_pvp and (is_awaiting_count(katrain) or katrain.game.current_node.end_state):
-                    wrote = False
-                elif bound:
-                    session.katrain(
-                        "timeout",
-                        expected_game_id=request.expected_game_id,
-                        expected_node_id=request.expected_node_id,
-                        color=request.color,
-                    )
-                elif local_pvp or bot_game:
-                    # Bind legacy requests to the server's current turn. Bot games
-                    # must never use the unverified Galaxy timeout path.
-                    cn = katrain.game.current_node
-                    katrain(
-                        "timeout",
-                        expected_game_id=katrain.game.game_id,
-                        expected_node_id=id(cn),
-                        color=cn.next_player,
-                    )
-                else:
-                    session.katrain("timeout")
+                with _companion_origin_scope(katrain, origin_client_id):
+                    if local_pvp and (is_awaiting_count(katrain) or katrain.game.current_node.end_state):
+                        wrote = False
+                    elif bound:
+                        session.katrain(
+                            "timeout",
+                            expected_game_id=request.expected_game_id,
+                            expected_node_id=request.expected_node_id,
+                            color=request.color,
+                        )
+                    elif local_pvp or bot_game:
+                        # Bind legacy requests to the server's current turn. Bot games
+                        # must never use the unverified Galaxy timeout path.
+                        cn = katrain.game.current_node
+                        katrain(
+                            "timeout",
+                            expected_game_id=katrain.game.game_id,
+                            expected_node_id=id(cn),
+                            color=cn.next_player,
+                        )
+                    else:
+                        session.katrain("timeout")
             except EndgameConflict as e:
                 # 被拒前先刷新 last_state:随后的 GET /api/state 给出此刻的局面与计时基准,前端据此重同步。
                 state = session.katrain.get_state()
@@ -3656,6 +3847,7 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                 session,
                 {"type": "game_end", "data": {"reason": "timeout", "winner_id": winner_id, "result": result}},
             )
+            await _emit_game_finished_event(app, session, current_user, end, result)
         elif not is_multiplayer and end is not None:
             await _finish_ended_game(session, app, current_user, end)
             state = session.katrain.get_state()

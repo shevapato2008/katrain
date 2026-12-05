@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
+import inspect
+import logging
+import os
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from katrain.web.core.config import settings
 
 BRIDGE_KEY_HEADER = "x-smartbox-bridge-key"
+COMPANION_BRIDGE_KEY_HEADER = "x-companion-bridge-key"
+DEFAULT_COMPANION_BRIDGE_KEY_PATH = "/etc/smartbox/companion-bridge.key"
+DEFAULT_COMPANION_INTERNAL_URL = "http://127.0.0.1:8095"
 GO_COOKIE_NAME = "sb_go_token"
 LOOPBACK_HOSTS = {"127.0.0.1", "::1"}
+
+_logger = logging.getLogger("katrain_web")
+_background_companion_tasks: set[asyncio.Task[Any]] = set()
 
 # Reserved local account for guest mode (see superpowers/tracks/box-sso-2026-07-13
 # guest-mode spec). Nobody may register or log in as this username directly --
@@ -24,6 +36,60 @@ def is_guest_user(user: Any) -> bool:
 
 def strict_box_sso_enabled() -> bool:
     return settings.KATRAIN_MODE == "board" and settings.KATRAIN_BOX_SSO
+
+
+def read_companion_bridge_key() -> str | None:
+    key_path = os.getenv("SMARTBOX_COMPANION_BRIDGE_KEY_PATH", DEFAULT_COMPANION_BRIDGE_KEY_PATH)
+    try:
+        key = Path(key_path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return key or None
+
+
+def authorize_companion_bridge(client_host: str | None, presented_key: str | None) -> bool:
+    if settings.KATRAIN_IDENTITY_GO_SOCKET:
+        return False
+    if client_host not in LOOPBACK_HOSTS or not presented_key:
+        return False
+    expected = read_companion_bridge_key()
+    return bool(expected) and hmac.compare_digest(expected, presented_key)
+
+
+async def post_companion_internal(path: str, payload: dict[str, Any], *, timeout: float = 1.0) -> bool:
+    base_url = os.getenv("SMARTBOX_COMPANION_INTERNAL_URL", DEFAULT_COMPANION_INTERNAL_URL).rstrip("/")
+    headers: dict[str, str] = {}
+    bridge_key = read_companion_bridge_key()
+    if bridge_key:
+        headers["X-Companion-Bridge-Key"] = bridge_key
+    try:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+            resp = await client.post(f"{base_url}{path}", json=payload, headers=headers)
+            return 200 <= resp.status_code < 300
+    except Exception as exc:
+        _logger.debug("Companion internal POST %s failed (best-effort): %s", path, exc)
+        return False
+
+
+async def emit_companion_internal_event(
+    app: Any, path: str, payload: dict[str, Any], *, wait: bool = False
+) -> None:
+    dispatcher = getattr(getattr(app, "state", None), "companion_event_dispatcher", None)
+    if callable(dispatcher):
+        res = dispatcher(path, payload)
+        if inspect.isawaitable(res):
+            await res
+        return
+    if wait:
+        await post_companion_internal(path, payload)
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    task = loop.create_task(post_companion_internal(path, payload))
+    _background_companion_tasks.add(task)
+    task.add_done_callback(_background_companion_tasks.discard)
 
 
 class BoxSSOState:
@@ -40,6 +106,26 @@ class BoxSSOState:
         self.active_user_id: int | None = None
         self._sockets: set[Any] = set()
         self.on_revoke_generation = None
+        self._revoke_listeners: list[Any] = []
+
+    def add_revoke_listener(self, callback: Any) -> None:
+        if callback is not None and callback not in self._revoke_listeners:
+            self._revoke_listeners.append(callback)
+
+    async def _notify_revoke(self, generation: int) -> None:
+        if self.on_revoke_generation is not None:
+            result = self.on_revoke_generation(generation)
+            if inspect.isawaitable(result):
+                await result
+        for listener in list(self._revoke_listeners):
+            if listener is self.on_revoke_generation:
+                continue
+            try:
+                result = listener(generation)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:
+                _logger.warning("box_sso revoke listener failed for generation %s", generation, exc_info=True)
 
     def authorize_bridge(self, client_host: str | None, presented_key: str | None) -> bool:
         if settings.KATRAIN_IDENTITY_GO_SOCKET:
@@ -72,8 +158,7 @@ class BoxSSOState:
         if self.active_generation is not None and generation != self.active_generation:
             old_generation = self.active_generation
             await self._close_sockets("Box generation replaced")
-            if self.on_revoke_generation is not None:
-                await self.on_revoke_generation(old_generation)
+            await self._notify_revoke(old_generation)
         self.active_generation = generation
         self.active_user_id = user_id
 
@@ -96,8 +181,7 @@ class BoxSSOState:
         self.active_generation = None
         self.active_user_id = None
         await self._close_sockets("Box session revoked")
-        if self.on_revoke_generation is not None:
-            await self.on_revoke_generation(generation)
+        await self._notify_revoke(generation)
         return True
 
     async def _close_sockets(self, reason: str) -> None:

@@ -1,3 +1,4 @@
+from datetime import timedelta
 import logging
 from typing import Any, Optional
 
@@ -10,7 +11,10 @@ from pydantic import BaseModel
 from katrain.web.core.auth import verify_password, create_access_token, create_refresh_token
 from katrain.web.core.box_sso import (
     BRIDGE_KEY_HEADER,
+    COMPANION_BRIDGE_KEY_HEADER,
     GUEST_USERNAME,
+    LOOPBACK_HOSTS,
+    authorize_companion_bridge,
     is_guest_user,
     resolve_http_token,
     strict_box_sso_enabled,
@@ -439,6 +443,63 @@ async def box_sso_guest_bootstrap(request: Request, body: GuestBootstrapRequest)
     return {
         "access_token": create_access_token(data={"sub": shadow_user["username"]}, box_generation=generation),
         "token_type": "bearer",
+    }
+
+
+@router.post("/box-sso/companion-session")
+async def box_sso_companion_session(request: Request) -> Any:
+    """Derive a short-lived sb_go_token bound to the active box generation for companion-gateway.
+
+    Loopback-only and bridge-key authenticated; never advances generation or touches cloud tokens.
+    """
+    if not strict_box_sso_enabled():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    client_host = request.client.host if request.client else None
+    if client_host not in LOOPBACK_HOSTS:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
+    if settings.KATRAIN_IDENTITY_GO_SOCKET:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Identity Go socket companion-session unsupported",
+        )
+    state = getattr(request.app.state, "box_sso", None)
+    if state is None:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Box SSO unavailable")
+
+    companion_ok = authorize_companion_bridge(client_host, request.headers.get(COMPANION_BRIDGE_KEY_HEADER))
+    smartbox_ok = state.authorize_bridge(client_host, request.headers.get(BRIDGE_KEY_HEADER))
+    if not (companion_ok or smartbox_ok):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
+
+    generation = state.active_generation
+    user_id = state.active_user_id
+    if generation is None or user_id is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No active box SSO session")
+
+    user_dict = request.app.state.user_repo.get_user_by_id(user_id)
+    if user_dict is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Active box user not found")
+
+    is_guest = user_dict.get("username") == GUEST_USERNAME
+    ttl_seconds = 600
+    token = create_access_token(
+        data={
+            "sub": user_dict["username"],
+            "companion": True,
+            "user_id": user_id,
+            "is_guest": is_guest,
+        },
+        expires_delta=timedelta(seconds=ttl_seconds),
+        box_generation=generation,
+    )
+    return {
+        "sb_go_token": token,
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_in": ttl_seconds,
+        "generation": generation,
+        "user_id": user_id,
+        "is_guest": is_guest,
     }
 
 

@@ -2,6 +2,7 @@ import logging
 import time
 import threading
 import copy
+from contextlib import contextmanager
 from typing import Callable, NamedTuple, Optional
 
 from katrain.web.kivy_compat import ensure_kivy
@@ -145,9 +146,16 @@ class WebGame(Game):
             if self.katrain and hasattr(self.katrain, "update_timer"):
                 self.katrain.update_timer()
 
+            prev_node = getattr(self, "current_node", None)
             blocked = self.insert_mode
             if not blocked:
                 super().set_current_node(node)
+                if (
+                    self.current_node is not prev_node
+                    and self.katrain
+                    and getattr(self.katrain, "game", None) is self
+                ):
+                    self.katrain._record_board_mutation_locked()
 
             # Reset timer baseline for the *new* node/player
             if self.katrain and hasattr(self.katrain, "last_timer_update"):
@@ -161,6 +169,23 @@ class WebGame(Game):
 
         if legacy_analysis_allowed(runtime=self.katrain):
             return super().analyze_all_nodes(*args, **kwargs)
+
+    def undo(self, n_times=1, stop_on_mistake=None):
+        with self.katrain.ai_ladder_commit_lock:
+            prev_node = self.current_node
+            was_insert = self.insert_mode
+            super().undo(n_times=n_times, stop_on_mistake=stop_on_mistake)
+            if (
+                was_insert
+                and self.current_node is not prev_node
+                and self.katrain
+                and getattr(self.katrain, "game", None) is self
+            ):
+                self.katrain._record_board_mutation_locked()
+
+    def redo(self, n_times=1, stop_on_mistake=None):
+        with self.katrain.ai_ladder_commit_lock:
+            super().redo(n_times=n_times, stop_on_mistake=stop_on_mistake)
 
     def play(self, move, ignore_ko=False, analyze=True):
         # r1:整段进对局提交锁(RLock 可重入:`_do_play` 与 AI 提交段调到这里时已经拿着它)。
@@ -179,6 +204,9 @@ class WebGame(Game):
             # Reset timer baseline for the *new* node/player
             if self.katrain and hasattr(self.katrain, "last_timer_update"):
                 self.katrain.last_timer_update = time.time()
+
+            if self.katrain and getattr(self.katrain, "game", None) is self:
+                self.katrain._record_board_mutation_locked()
 
             return node
 
@@ -211,6 +239,9 @@ class WebKaTrain(KaTrainBase):
         self._rank_owner_game_eligible = False
         self.ai_lock = threading.Lock()
         self.ai_ladder_commit_lock = threading.RLock()
+        self.state_seq = 0
+        self.last_origin_client_id: Optional[str] = None
+        self._origin_client_tls = threading.local()
         self._ai_move_pending = False
         self._broadcast_lock = threading.Lock()
         self._last_broadcast_time = 0.0
@@ -591,6 +622,21 @@ class WebKaTrain(KaTrainBase):
             if type(user_id) is int and user_id > 0
         }
 
+    @contextmanager
+    def origin_client_scope(self, client_id: Optional[str]):
+        prev = getattr(self._origin_client_tls, "client_id", None)
+        self._origin_client_tls.client_id = client_id
+        try:
+            yield
+        finally:
+            self._origin_client_tls.client_id = prev
+
+    def _record_board_mutation_locked(self) -> int:
+        with self.ai_ladder_commit_lock:
+            self.state_seq += 1
+            self.last_origin_client_id = getattr(self._origin_client_tls, "client_id", None)
+            return self.state_seq
+
     def get_state(self):
         """Returns a JSON-serializable representation of the current game state.
 
@@ -724,6 +770,8 @@ class WebKaTrain(KaTrainBase):
 
         state = {
             "game_id": self.game.game_id,
+            "seq": getattr(self, "state_seq", 0),
+            "origin_client_id": getattr(self, "last_origin_client_id", None),
             "board_size": list(self.game.board_size),
             "komi": self.game.komi,
             "handicap": int(self.game.root.handicap or 0),
@@ -990,6 +1038,8 @@ class WebKaTrain(KaTrainBase):
                 player_info.calculated_rank = None
                 self.update_player(bw, player_type=player_info.player_type, player_subtype=player_info.player_subtype)
 
+            self._record_board_mutation_locked()
+
         # A source change must immediately replace cached last_state, especially
         # when loading someone else's SGF into an existing private play session.
         self.update_state(_force=True)
@@ -997,35 +1047,39 @@ class WebKaTrain(KaTrainBase):
     def _do_edit_game(
         self, size=None, handicap=None, komi=None, rules=None, platform_engine_color=None, platform_player_ranks=None
     ):
-        # G1/G2: set independently of the board-config `changed` gate below, and only
-        # when explicitly provided, so a later plain edit_game call (e.g. a board-size
-        # tweak) never clears a previously-set value (M6 persistence).
-        if platform_engine_color is not None:
-            self.platform_engine_color = platform_engine_color
-        if platform_player_ranks is not None:
-            self.platform_player_ranks = dict(platform_player_ranks)
-
         changed = False
-        if size and list(self.game.board_size) != [size, size]:
-            self.game.root.set_property("SZ", size)
-            self.update_config("game/size", size)
-            changed = True
-        if handicap is not None and self.game.root.handicap != handicap:
-            self.game.root.set_property("HA", handicap)
-            self.game.root.place_handicap_stones(handicap)
-            # See the matching comment in _do_new_game: place_handicap_stones is a
-            # pure SGF-property mutation and never recomputes game.board/chains.
-            self.game._calculate_groups()
-            self.update_config("game/handicap", handicap)
-            changed = True
-        if komi is not None and self.game.root.komi != komi:
-            self.game.root.set_property("KM", komi)
-            self.update_config("game/komi", komi)
-            changed = True
-        if rules and self.game.root.ruleset != rules:
-            self.game.root.set_property("RU", rules)
-            self.update_config("game/rules", rules)
-            changed = True
+        with self.ai_ladder_commit_lock:
+            # G1/G2: set independently of the board-config `changed` gate below, and only
+            # when explicitly provided, so a later plain edit_game call (e.g. a board-size
+            # tweak) never clears a previously-set value (M6 persistence).
+            if platform_engine_color is not None:
+                self.platform_engine_color = platform_engine_color
+            if platform_player_ranks is not None:
+                self.platform_player_ranks = dict(platform_player_ranks)
+
+            if size and list(self.game.board_size) != [size, size]:
+                self.game.root.set_property("SZ", size)
+                self.update_config("game/size", size)
+                changed = True
+            if handicap is not None and self.game.root.handicap != handicap:
+                self.game.root.set_property("HA", handicap)
+                self.game.root.place_handicap_stones(handicap)
+                # See the matching comment in _do_new_game: place_handicap_stones is a
+                # pure SGF-property mutation and never recomputes game.board/chains.
+                self.game._calculate_groups()
+                self.update_config("game/handicap", handicap)
+                changed = True
+            if komi is not None and self.game.root.komi != komi:
+                self.game.root.set_property("KM", komi)
+                self.update_config("game/komi", komi)
+                changed = True
+            if rules and self.game.root.ruleset != rules:
+                self.game.root.set_property("RU", rules)
+                self.update_config("game/rules", rules)
+                changed = True
+
+            if changed:
+                self._record_board_mutation_locked()
 
         if changed:
             if self.engine:
@@ -1981,6 +2035,7 @@ class WebKaTrain(KaTrainBase):
             # 升降级成绩被 422 拒收、永不重试(RK3562 2026-09-20~22 三局)。
             game.root.set_property("RE", result)
             game.terminal = GameEnd(game, target, result)
+            self._record_board_mutation_locked()
             return game.terminal
 
     def _do_resign(self, loser: Optional[str] = None):

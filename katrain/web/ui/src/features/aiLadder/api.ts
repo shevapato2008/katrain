@@ -8,6 +8,7 @@ import type {
   AiLadderStartResponse,
 } from './types';
 import { authHeaders as localAuthHeaders } from '../../api';
+import { apiFetch } from '../../utils/apiBase';
 
 export class AiLadderApiError extends Error {
   readonly status: number;
@@ -83,7 +84,7 @@ export interface AiLadderTerritoryResult {
 export const getAiLadderTerritoryQuota = async (
   sessionId: string,
   signal?: AbortSignal,
-): Promise<AiLadderTerritoryQuota> => parseResponse(await fetch(
+): Promise<AiLadderTerritoryQuota> => parseResponse(await apiFetch(
   `/api/ai-ladder/territory?session_id=${encodeURIComponent(sessionId)}`,
   { headers: localAuthHeaders(), credentials: 'same-origin', signal },
 ));
@@ -91,7 +92,7 @@ export const getAiLadderTerritoryQuota = async (
 export const requestAiLadderTerritory = async (
   sessionId: string,
   requestId: string,
-): Promise<AiLadderTerritoryResult> => parseResponse(await fetch('/api/ai-ladder/territory', {
+): Promise<AiLadderTerritoryResult> => parseResponse(await apiFetch('/api/ai-ladder/territory', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json', ...localAuthHeaders() },
   credentials: 'same-origin',
@@ -118,13 +119,13 @@ export const getAiLadderGameStatus = async (
   gameId: string,
   token?: string,
   signal?: AbortSignal,
-): Promise<AiLadderGameLifecycle> => parseGameLifecycleResponse(await fetch(
+): Promise<AiLadderGameLifecycle> => parseGameLifecycleResponse(await apiFetch(
   `/api/v1/ai-ladder/games/${encodeURIComponent(gameId)}/status`,
   { headers: authHeaders(token), credentials: 'same-origin', signal },
 ), gameId, true);
 
 export const getAiLadderStatus = async (token?: string, signal?: AbortSignal): Promise<AiLadderReadyStatus> =>
-  parseResponse(await fetch('/api/v1/ai-ladder/status', {
+  parseResponse(await apiFetch('/api/v1/ai-ladder/status', {
     headers: authHeaders(token),
     credentials: 'same-origin',
     signal,
@@ -135,7 +136,7 @@ export const getAiLadderSettlementReceipt = async (
   token?: string,
   signal?: AbortSignal,
 ): Promise<AiLadderSettlementReceipt> =>
-  parseResponse(await fetch(`/api/v1/ai-ladder/settlements/${encodeURIComponent(gameId)}`, {
+  parseResponse(await apiFetch(`/api/v1/ai-ladder/settlements/${encodeURIComponent(gameId)}`, {
     headers: authHeaders(token),
     credentials: 'same-origin',
     signal,
@@ -145,7 +146,7 @@ export const startAiLadderGame = async (
   preferences: AiLadderStartPreferences,
   token?: string,
 ): Promise<AiLadderStartResponse> =>
-  parseResponse(await fetch('/api/v1/ai-ladder/start', {
+  parseResponse(await apiFetch('/api/v1/ai-ladder/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
     credentials: 'same-origin',
@@ -163,7 +164,7 @@ export const retryAiLadderSettlement = async (
   gameId: string,
   token?: string,
 ): Promise<{ game_id: string; sync: AiLadderSettlementSync | null }> =>
-  parseResponse(await fetch(`/api/v1/ai-ladder/games/${encodeURIComponent(gameId)}/settlement/retry`, {
+  parseResponse(await apiFetch(`/api/v1/ai-ladder/games/${encodeURIComponent(gameId)}/settlement/retry`, {
     method: 'POST',
     headers: authHeaders(token),
     credentials: 'same-origin',
@@ -173,7 +174,7 @@ export const endAiLadderGame = async (
   gameId: string,
   token?: string,
 ): Promise<AiLadderGameLifecycle> => {
-  const response = await fetch(`/api/v1/ai-ladder/games/${encodeURIComponent(gameId)}/end`, {
+  const response = await apiFetch(`/api/v1/ai-ladder/games/${encodeURIComponent(gameId)}/end`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
     credentials: 'same-origin',

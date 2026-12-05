@@ -5,6 +5,7 @@
  * 再 filter,和被否掉的「每手轮询 SGF」是同一类错。
  */
 import type { DataAuthority } from '../../api/userGamesApi';
+import { apiFetch } from '../../utils/apiBase';
 
 const AUTHORITIES: readonly DataAuthority[] = ['this_node', 'cloud', 'local_cache'];
 
@@ -87,7 +88,7 @@ export const isGrowthSummary = (value: unknown): value is GrowthSummary => {
 };
 
 export const getGrowthSummary = async (token?: string, signal?: AbortSignal): Promise<GrowthSummary> => {
-  const response = await fetch('/api/v1/growth/summary', {
+  const response = await apiFetch('/api/v1/growth/summary', {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
     signal,
   });
@@ -184,7 +185,7 @@ export const isGrowthDiagnosis = (value: unknown): value is GrowthDiagnosis => {
 };
 
 export const getGrowthDiagnosis = async (token?: string, signal?: AbortSignal): Promise<GrowthDiagnosis> => {
-  const response = await fetch('/api/v1/growth/diagnosis', {
+  const response = await apiFetch('/api/v1/growth/diagnosis', {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
     signal,
   });
@@ -274,7 +275,7 @@ export const ACTIVITY_WINDOW_DAYS = 365;
 export const getGrowthActivity = async (token?: string, signal?: AbortSignal): Promise<GrowthActivity> => {
   // `tz_offset` 是「东几区」的分钟数:北京 = 480。`getTimezoneOffset` 的符号相反(北京 = -480)。
   const tzOffset = -new Date().getTimezoneOffset();
-  const response = await fetch(
+  const response = await apiFetch(
     `/api/v1/growth/activity?days=${ACTIVITY_WINDOW_DAYS}&tz_offset=${tzOffset}`,
     { headers: token ? { Authorization: `Bearer ${token}` } : {}, signal },
   );

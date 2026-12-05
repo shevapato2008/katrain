@@ -15,6 +15,7 @@ import {
 } from '../utils/sgfParser';
 import type { SGFNode, ParsedSGF } from '../utils/sgfParser';
 import { useTsumegoProgress, readLocalProgress, writeLocalProgress } from '../context/TsumegoProgressContext';
+import { apiFetch } from '../utils/apiBase';
 
 export interface ProblemDetail {
   id: string;
@@ -299,7 +300,7 @@ export function useTsumegoProblem(problemId: string, options?: { boardVariant?: 
     setProblem(null);
     touchedRef.current = false;
 
-    fetch(`/api/v1/tsumego/problems/${problemId}${boardVariant ? `?board_variant=${boardVariant}` : ''}`)
+    apiFetch(`/api/v1/tsumego/problems/${problemId}${boardVariant ? `?board_variant=${boardVariant}` : ''}`)
       .then(res => {
         // 只有 404 才是「题不存在」。盒上连不上云端是 503(N9)—— 一律说成 not found 等于
         // 把「没网」讲成「没这道题」。其它状态码照各页 fetch 的惯例抛 `HTTP <status>`。

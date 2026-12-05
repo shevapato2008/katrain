@@ -1,3 +1,5 @@
+import { isCompanionRuntime } from '../../companion/companionSync';
+
 const TEXT_TAGS = 'button,input,select,textarea,span,b,strong,small,em,i,p,h1,h2,h3,h4,h5,h6,label,div,td,th,li,a,time,dt,dd';
 const FIXED_TEXT = '.brand-zh,.kiosk-topbar__brand,.kiosk-icon,.MuiSvgIcon-root,'
   + '[class*="ruler"],[class*="coord"],[data-kiosk-type-fixed]';
@@ -14,6 +16,7 @@ function hasOwnText(element: HTMLElement): boolean {
 
 /** Measure unscaled text once. Subsequent size changes only update a CSS variable. */
 export function installKioskTextSizing(): () => void {
+  if (isCompanionRuntime()) return () => undefined;
   let frame = 0;
   const pending = new Set<HTMLElement>();
   const scan = () => {

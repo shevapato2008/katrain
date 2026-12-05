@@ -35,6 +35,7 @@ import TsumegoProblemControls, {
   TsumegoProblemActions,
 } from '../components/tsumego/TsumegoProblemControls';
 import SuccessOverlay from '../components/tsumego/SuccessOverlay';
+import { apiFetch } from '../../utils/apiBase';
 
 interface ProblemListItem {
   id: string;
@@ -114,7 +115,7 @@ const TsumegoProblemPage: React.FC = () => {
       setCurrentIndex(idx);
     } else {
       // Fetch problem list
-      fetch(`/api/v1/tsumego/levels/${problem.level}/categories/${problem.category}?limit=100`)
+      apiFetch(`/api/v1/tsumego/levels/${problem.level}/categories/${problem.category}?limit=100`)
         .then(res => res.json())
         .then((data: ProblemListItem[]) => {
           setProblemList(data);

@@ -1,3 +1,4 @@
+import { apiFetch } from '../utils/apiBase';
 /**
  * API client for personal game library (user_games) and analysis data.
  * 认证：有 JWT 就打 Authorization 头；严格盒端 SSO 里没有 JWT，靠同源 HttpOnly
@@ -113,7 +114,7 @@ export interface CreateUserGameParams {
  * (实测：复盘列表因此恒显示「本机 0 局」，而接口本身 200、云端有 21 局)。
  */
 async function authFetch<T>(path: string, token: string | null | undefined, options?: RequestInit): Promise<T> {
-  const response = await fetch(path, {
+  const response = await apiFetch(path, {
     ...options,
     headers: {
       'Content-Type': 'application/json',

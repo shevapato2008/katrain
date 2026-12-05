@@ -1,3 +1,6 @@
+import { apiFetch } from './utils/apiBase';
+import { getCompanionWriteHeaders, notifySeqConflict } from './companion/companionSync';
+
 /** An absent or invalid membership count is unknown, never an estimate from sockets. */
 export function verifiedSpectatorCount(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
@@ -50,6 +53,8 @@ export interface LocalConfirmRequest {
 
 export interface GameState {
   game_id: string;
+  seq?: number;
+  origin_client_id?: string | null;
   /** Opaque full-path fingerprint captured in the same frame as this board. */
   expected_position_key?: string | null;
   board_size: [number, number];
@@ -473,11 +478,13 @@ export class ApiError extends Error {
    * body 不是 JSON 或没有这一格时是 `undefined`。按原因码出文案的一方读它,不要去 parse `message`。
    */
   detail?: unknown;
-  constructor(status: number, message: string, detail?: unknown) {
+  conflictState?: GameState;
+  constructor(status: number, message: string, detail?: unknown, conflictState?: GameState) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.detail = detail;
+    this.conflictState = conflictState;
   }
 }
 
@@ -509,7 +516,7 @@ export interface PhoneAuthErrorDetail { code: PhoneAuthErrorCode; retry_after?: 
 // (which may contain private request data).
 async function phoneAuthPost<T>(path: string, payload: PhoneChallengeRequest | PhoneLoginRequest | PhoneRegisterRequest | PhoneContinueRequest, signal?: AbortSignal): Promise<T> {
   if (isStrictBoxKiosk) throw new ApiError(403, 'Direct login disabled', { code: 'identity_changed' });
-  const response = await fetch(`/api/v1/auth/phone/${path}`, {
+  const response = await apiFetch(`/api/v1/auth/phone/${path}`, {
     method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal,
   });
   if (!response.ok) {
@@ -524,7 +531,7 @@ async function phoneAuthPost<T>(path: string, payload: PhoneChallengeRequest | P
 // localStorage fallback. Cookie-only sessions retain same-origin credentials.
 async function privatePhoneRequest<T>(path: string, token: string | null, signal?: AbortSignal, payload?: PhoneBindChallengeRequest | PhoneBindRequest | PhoneChallengeRequest | PhonePasswordRequest): Promise<T> {
   if (isStrictBoxKiosk) throw new ApiError(403, 'Use launcher account', { code: 'bind_not_allowed' });
-  const response = await fetch(`/api/v1/auth/phone/${path}`, {
+  const response = await apiFetch(`/api/v1/auth/phone/${path}`, {
     method: payload ? 'POST' : 'GET', credentials: 'same-origin', cache: 'no-store', signal,
     headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(payload ? { 'Content-Type': 'application/json' } : {}) },
     ...(payload ? { body: JSON.stringify(payload) } : {}),
@@ -605,9 +612,13 @@ export async function apiPost(
   token?: string | null,
   options?: { timeoutMs?: number },
 ) {
-  const headers: Record<string, string> = { "Content-Type": "application/json", ...authHeaders(token) };
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...authHeaders(token),
+    ...getCompanionWriteHeaders(path, payload),
+  };
   const execute = async (signal?: AbortSignal) => {
-    const response = await fetch(path, {
+    const response = await apiFetch(path, {
       method: "POST",
       headers,
       body: JSON.stringify(payload || {}),
@@ -616,12 +627,18 @@ export async function apiPost(
     if (!response.ok) {
       const body = await response.text();
       let detail: unknown;
+      let conflictState: GameState | undefined;
       try {
-        detail = (JSON.parse(body) as { detail?: unknown }).detail;
+        const parsed = JSON.parse(body) as { detail?: unknown; state?: GameState };
+        detail = parsed.detail;
+        if (response.status === 409 && detail === 'seq_conflict' && parsed.state) {
+          conflictState = parsed.state;
+          notifySeqConflict(payload, parsed.state);
+        }
       } catch {
         detail = undefined; // 不是 JSON(网关 502 页)或 JSON 是 null —— 没有 detail 可读
       }
-      throw new ApiError(response.status, `Request failed ${response.status}: ${body}`, detail);
+      throw new ApiError(response.status, `Request failed ${response.status}: ${body}`, detail, conflictState);
     }
     return response.json();
   };
@@ -686,7 +703,7 @@ export const API = {
   createPhoneBindChallenge: (payload: PhoneBindChallengeRequest, token: string | null, signal?: AbortSignal): Promise<PhoneChallenge> => privatePhoneRequest('challenges', token, signal, payload),
   phoneBind: (payload: PhoneBindRequest, token: string | null, signal?: AbortSignal): Promise<PhoneBindingResult> => privatePhoneRequest('bind', token, signal, payload),
   engineHealth: async (): Promise<EngineHealthResponse> => {
-    const response = await fetch('/api/v1/health');
+    const response = await apiFetch('/api/v1/health');
     if (!response.ok) throw new Error(`Failed to get engine health (${response.status})`);
     return response.json();
   },
@@ -696,7 +713,7 @@ export const API = {
      那边是「离开时顺手收拾」;这里失败了**不能装作已退出**,所以抛。 */
   deleteSession: async (sessionId: string): Promise<void> => {
     await withBoundedTimeout(10_000, async (signal) => {
-      const response = await fetch(`/api/session/${encodeURIComponent(sessionId)}`, {
+      const response = await apiFetch(`/api/session/${encodeURIComponent(sessionId)}`, {
         method: "DELETE",
         headers: authHeaders(),
         signal,
@@ -716,7 +733,7 @@ export const API = {
   getState: async (sessionId: string, token?: string): Promise<SessionResponse> => {
     const params = new URLSearchParams({ session_id: sessionId });
     const headers: Record<string, string> = authHeaders(token);
-    const response = await fetch(`/api/state?${params.toString()}`, { headers });
+    const response = await apiFetch(`/api/state?${params.toString()}`, { headers });
     if (!response.ok) throw new ApiError(response.status, "Failed to get state");
     return { session_id: sessionId, state: (await response.json()).state };
   },
@@ -746,7 +763,7 @@ export const API = {
     apiPost("/api/sgf/load", { session_id: sessionId, sgf, skip_analysis: skipAnalysis }),
   saveSGF: async (sessionId: string): Promise<{ sgf: string }> => {
     const params = new URLSearchParams({ session_id: sessionId });
-    const response = await fetch(`/api/sgf/save?${params.toString()}`);
+    const response = await apiFetch(`/api/sgf/save?${params.toString()}`);
     if (!response.ok) throw new Error("Failed to save SGF");
     return response.json();
   },
@@ -757,7 +774,7 @@ export const API = {
      console.error，屏上什么都不会说。 */
   getConfig: async (sessionId: string, setting: string, token?: string): Promise<any> => {
     const params = new URLSearchParams({ session_id: sessionId, setting });
-    const response = await fetch(`/api/config?${params.toString()}`, { headers: authHeaders(token) });
+    const response = await apiFetch(`/api/config?${params.toString()}`, { headers: authHeaders(token) });
     if (!response.ok) throw new Error("Failed to get config");
     return (await response.json()).value;
   },
@@ -820,32 +837,32 @@ export const API = {
   analyzeCurrent: (sessionId: string): Promise<any> =>
     apiPost("/api/analysis/current", { session_id: sessionId }),
   analysisProgress: async (sessionId: string, token?: string): Promise<{ session_id: string; analyzed: number; total: number }> => {
-    const response = await fetch(`/api/analysis/progress?session_id=${sessionId}`, { headers: authHeaders(token) });
+    const response = await apiFetch(`/api/analysis/progress?session_id=${sessionId}`, { headers: authHeaders(token) });
     if (!response.ok) throw new ApiError(response.status, `Failed to fetch analysis progress (${response.status})`);
     return response.json();
   },
   getGameReport: (sessionId: string, depth_filter?: number[]): Promise<any> => 
     apiPost("/api/analysis/report", { session_id: sessionId, depth_filter }),
   getAIConstants: async (): Promise<{ strategies: string[], options: Record<string, any>, key_properties: string[], default_strategy: string }> => {
-    const response = await fetch('/api/ai-constants');
+    const response = await apiFetch('/api/ai-constants');
     if (!response.ok) throw new Error("Failed to fetch AI constants");
     return response.json();
   },
   estimateRank: (strategy: string, settings: any): Promise<{ rank: string }> =>
     apiPost("/api/ai/estimate-rank", { strategy, settings }),
   getLadderRungs: async (): Promise<{ rungs: LadderRung[] }> => {
-    const response = await fetch('/api/ladder-rungs');
+    const response = await apiFetch('/api/ladder-rungs');
     if (!response.ok) throw new Error("Failed to fetch ladder rungs");
     return response.json();
   },
   getTranslations: async (lang: string) => {
     const params = new URLSearchParams({ lang });
-    const response = await fetch(`/api/translations?${params.toString()}`);
+    const response = await apiFetch(`/api/translations?${params.toString()}`);
     if (!response.ok) throw new Error("Failed to fetch translations");
     return response.json();
   },
   login: async (username: string, password: string): Promise<{ access_token: string, token_type: string }> => {
-    const response = await fetch("/api/v1/auth/login", {
+    const response = await apiFetch("/api/v1/auth/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ username, password }),
@@ -857,7 +874,7 @@ export const API = {
     return response.json();
   },
   register: async (username: string, password: string): Promise<any> => {
-    const response = await fetch("/api/v1/auth/register", {
+    const response = await apiFetch("/api/v1/auth/register", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ username, password }),
@@ -869,14 +886,14 @@ export const API = {
     return response.json();
   },
   getMe: async (token: string): Promise<any> => {
-    const response = await fetch("/api/v1/auth/me", {
+    const response = await apiFetch("/api/v1/auth/me", {
       headers: { "Authorization": `Bearer ${token}` },
     });
     if (!response.ok) throw new Error("Failed to get user info");
     return response.json();
   },
   followUser: async (token: string, username: string): Promise<any> => {
-    const response = await fetch(`/api/v1/users/follow/${username}`, {
+    const response = await apiFetch(`/api/v1/users/follow/${username}`, {
       method: "POST",
       headers: { "Authorization": `Bearer ${token}` },
     });
@@ -884,7 +901,7 @@ export const API = {
     return response.json();
   },
   unfollowUser: async (token: string, username: string): Promise<any> => {
-    const response = await fetch(`/api/v1/users/follow/${username}`, {
+    const response = await apiFetch(`/api/v1/users/follow/${username}`, {
       method: "DELETE",
       headers: { "Authorization": `Bearer ${token}` },
     });
@@ -892,14 +909,14 @@ export const API = {
     return response.json();
   },
   getFollowing: async (token: string): Promise<any[]> => {
-    const response = await fetch("/api/v1/users/following", {
+    const response = await apiFetch("/api/v1/users/following", {
       headers: { "Authorization": `Bearer ${token}` },
     });
     if (!response.ok) throw new Error("Failed to get following list");
     return response.json();
   },
   getFollowers: async (token: string): Promise<any[]> => {
-    const response = await fetch("/api/v1/users/followers", {
+    const response = await apiFetch("/api/v1/users/followers", {
       headers: { "Authorization": `Bearer ${token}` },
     });
     if (!response.ok) throw new Error("Failed to get followers list");
@@ -910,7 +927,7 @@ export const API = {
 
   // Vision API
   visionStatus: (): Promise<VisionStatusResponse> =>
-    fetch("/api/v1/vision/status").then(r => r.json()),
+    apiFetch("/api/v1/vision/status").then(r => r.json()),
   visionConfirmPoseLock: (): Promise<void> =>
     apiPost("/api/v1/vision/pose-lock/confirm", {}),
   visionBind: (sessionId: string): Promise<void> =>
@@ -930,7 +947,7 @@ export const API = {
     try {
       return await Promise.race([
         (async () => {
-          const response = await fetch('/api/v1/vision/sync/reset', {
+          const response = await apiFetch('/api/v1/vision/sync/reset', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', ...authHeaders() },
             body: JSON.stringify({ adopt: 'digital', session_id: sessionId, game_id: gameId }),
@@ -968,7 +985,7 @@ export const API = {
   // 摄像头此刻看到的整盘(识别坐标)。摆谱「摆好了，继续」拿它当 setup 目标 —— 整盘逐子精确匹配
   // 在中后盘可能被一颗认不稳的子卡住,按现状接着摆是唯一不改后端的出口。
   visionDetectedBoard: (): Promise<VisionDetectedBoardResponse> =>
-    fetch("/api/v1/vision/detected-board").then(r => r.json()),
+    apiFetch("/api/v1/vision/detected-board").then(r => r.json()),
   visionConfirmReviewMove: (payload: VisionReviewConfirmPayload, token?: string): Promise<VisionReviewConfirmResponse> =>
     apiPost("/api/v1/vision/review/confirm", payload, token, { timeoutMs: 15_000 }),
   visionResampleReview: (payload?: VisionReviewResamplePayload, token?: string): Promise<{ ok: boolean }> =>
@@ -992,7 +1009,7 @@ export const API = {
   logout: async (token?: string): Promise<any> => {
     const request: RequestInit = { method: "POST" };
     if (token) request.headers = { "Authorization": `Bearer ${token}` };
-    const response = await fetch("/api/v1/auth/logout", {
+    const response = await apiFetch("/api/v1/auth/logout", {
       ...request,
     });
     if (!response.ok) {
@@ -1011,7 +1028,7 @@ export const API = {
   platformSmsRequest: (platform: string, phone: string, token: string | null | undefined) =>
     apiPost(`/api/v1/platforms/${platform}/sms/request`, { phone }, token),
   platformEngineLevels: async (platform: string, token: string | null | undefined): Promise<{ levels: EngineLevel[] }> => {
-    const response = await fetch(`/api/v1/platforms/${platform}/engine/levels`, {
+    const response = await apiFetch(`/api/v1/platforms/${platform}/engine/levels`, {
       headers: authHeaders(token),
     });
     if (!response.ok) throw new Error("Failed to get engine levels");
@@ -1032,14 +1049,14 @@ export const API = {
   ): Promise<EngineAnalysisResponse> =>
     apiPost(`/api/v1/platforms/${platform}/engine/analysis`, { session_id: sessionId, kind, lamps }, token),
   platformEngineItems: async (platform: string, token: string | null | undefined): Promise<EngineItemCounts> => {
-    const response = await fetch(`/api/v1/platforms/${platform}/engine/items`, {
+    const response = await apiFetch(`/api/v1/platforms/${platform}/engine/items`, {
       headers: authHeaders(token),
     });
     if (!response.ok) throw new Error("Failed to get engine item counts");
     return response.json();
   },
   platformLogout: async (platform: string, token: string | null | undefined): Promise<{ status: string; platform: string }> => {
-    const response = await fetch(`/api/v1/platforms/${platform}/logout`, {
+    const response = await apiFetch(`/api/v1/platforms/${platform}/logout`, {
       method: "DELETE",
       headers: authHeaders(token),
     });
@@ -1047,7 +1064,7 @@ export const API = {
     return response.json();
   },
   platformStatus: async (token: string | null | undefined): Promise<PlatformStatusResponse> => {
-    const response = await fetch("/api/v1/platforms/status", {
+    const response = await apiFetch("/api/v1/platforms/status", {
       headers: authHeaders(token),
     });
     if (!response.ok) throw new Error("Failed to get platform status");
@@ -1058,28 +1075,28 @@ export const API = {
     if (query) search.set('q', query);
     if (lobby) { search.set('page', String(lobby.page)); search.set('filter', lobby.filter); }
     const params = search.size ? `?${search}` : '';
-    const response = await fetch(`/api/v1/platforms/${platform}/users${params}`, {
+    const response = await apiFetch(`/api/v1/platforms/${platform}/users${params}`, {
       headers: authHeaders(token),
     });
     if (!response.ok) throw new ApiError(response.status, `Failed to get users (${response.status})`);
     return response.json();
   },
   platformPlayerProfile: async (platform: string, peerCode: string, token: string | null | undefined): Promise<{ profile: GolaxyPlayerProfile }> => {
-    const response = await fetch(`/api/v1/platforms/${platform}/users/${encodeURIComponent(peerCode)}/profile`, {
+    const response = await apiFetch(`/api/v1/platforms/${platform}/users/${encodeURIComponent(peerCode)}/profile`, {
       headers: authHeaders(token),
     });
     if (!response.ok) throw new ApiError(response.status, `Failed to get player profile (${response.status})`);
     return response.json();
   },
   platformPlayerGames: async (platform: string, peerCode: string, token: string | null | undefined, page = 0): Promise<{ total: number | null; games: GolaxyPlayerGame[] }> => {
-    const response = await fetch(`/api/v1/platforms/${platform}/users/${encodeURIComponent(peerCode)}/games?page=${page}`, {
+    const response = await apiFetch(`/api/v1/platforms/${platform}/users/${encodeURIComponent(peerCode)}/games?page=${page}`, {
       headers: authHeaders(token),
     });
     if (!response.ok) throw new ApiError(response.status, `Failed to get player games (${response.status})`);
     return response.json();
   },
   platformFollowPlayer: async (platform: string, peerCode: string, follow: boolean, token: string | null | undefined): Promise<{ profile: GolaxyPlayerProfile }> => {
-    const response = await fetch(`/api/v1/platforms/${platform}/users/${encodeURIComponent(peerCode)}/follow`, {
+    const response = await apiFetch(`/api/v1/platforms/${platform}/users/${encodeURIComponent(peerCode)}/follow`, {
       method: follow ? 'POST' : 'DELETE',
       headers: authHeaders(token),
     });
@@ -1088,14 +1105,14 @@ export const API = {
   },
   platformRooms: async (platform: string, token: string | null | undefined, page?: number): Promise<{ rooms: GolaxyRoom[] }> => {
     const params = page === undefined ? '' : `?page=${page}`;
-    const response = await fetch(`/api/v1/platforms/${platform}/rooms${params}`, {
+    const response = await apiFetch(`/api/v1/platforms/${platform}/rooms${params}`, {
       headers: authHeaders(token),
     });
     if (!response.ok) throw new ApiError(response.status, `Failed to get rooms (${response.status})`);
     return response.json();
   },
   platformRoomSnapshot: async (roomId: string, token: string | null | undefined, signal?: AbortSignal): Promise<GolaxySpectatorSnapshot> => {
-    const response = await fetch(`/api/v1/platforms/golaxy/rooms/${encodeURIComponent(roomId)}/snapshot`, {
+    const response = await apiFetch(`/api/v1/platforms/golaxy/rooms/${encodeURIComponent(roomId)}/snapshot`, {
       headers: authHeaders(token),
       signal,
     });
@@ -1103,7 +1120,7 @@ export const API = {
     return response.json();
   },
   platformChallenges: async (platform: string, token: string | null | undefined): Promise<{ challenges: PlatformChallenge[] }> => {
-    const response = await fetch(`/api/v1/platforms/${platform}/challenges`, {
+    const response = await apiFetch(`/api/v1/platforms/${platform}/challenges`, {
       headers: authHeaders(token),
     });
     if (!response.ok) throw new Error("Failed to get challenges");
@@ -1114,7 +1131,7 @@ export const API = {
   platformAcceptChallenge: (platform: string, challengeId: string, token: string | null | undefined): Promise<{ session_id: string; game?: unknown }> =>
     apiPost(`/api/v1/platforms/${platform}/challenge/accept`, { challenge_id: challengeId }, token),
   platformActiveGame: async (platform: string, token: string | null | undefined): Promise<{ session_id: string | null; pending_challenge_id?: string | null }> => {
-    const response = await fetch(`/api/v1/platforms/${platform}/active-game`, { headers: authHeaders(token) });
+    const response = await apiFetch(`/api/v1/platforms/${platform}/active-game`, { headers: authHeaders(token) });
     if (!response.ok) throw new Error('Failed to get active platform game');
     return response.json();
   },
@@ -1138,7 +1155,7 @@ export const API = {
     scanId: string,
     token: string | null | undefined,
   ): Promise<{ state: string }> => {
-    const response = await fetch(
+    const response = await apiFetch(
       `/api/v1/platforms/${platform}/scan/state?scan_id=${encodeURIComponent(scanId)}`,
       { headers: authHeaders(token) },
     );

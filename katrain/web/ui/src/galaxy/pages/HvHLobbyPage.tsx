@@ -7,6 +7,7 @@ import { getAiLadderStatus } from '../../features/aiLadder/api';
 import { websocketUrl } from '../../utils/websocketUrl';
 import PlayPageLayout from '../components/layout/PlayPageLayout';
 import './HvHLobbyPage.css';
+import { apiFetch } from '../../utils/apiBase';
 
 type OnlineUser = { id: number; username: string; public_username?: string | null; ladder_rung: number | null; rank_label: string | null; presence: 'idle' | 'playing' };
 type ActiveGame = { player_b_public_username?: string | null; player_w_public_username?: string | null; session_id: string; player_b: string; player_w: string; player_b_id?: number; player_w_id?: number; player_b_rank_label?: string | null; player_w_rank_label?: string | null; move_count: number };
@@ -49,8 +50,8 @@ export default function HvHLobbyPage() {
     if (!token) return;
     try {
       const [u, g] = await Promise.all([
-        fetch('/api/v1/users/online', { headers: { Authorization: `Bearer ${token}` } }),
-        fetch('/api/v1/games/active/multiplayer', { headers: { Authorization: `Bearer ${token}` } }),
+        apiFetch('/api/v1/users/online', { headers: { Authorization: `Bearer ${token}` } }),
+        apiFetch('/api/v1/games/active/multiplayer', { headers: { Authorization: `Bearer ${token}` } }),
       ]);
       if (!u.ok || !g.ok) throw new Error('大厅暂时无法连接，请稍后重试。');
       const [uRows, gRows]: unknown[] = await Promise.all([u.json(), g.json()]);
@@ -109,7 +110,7 @@ export default function HvHLobbyPage() {
   }, [token, fetchLists, navigate]);
   useEffect(() => {
     if (!token) return;
-    fetch('/api/v1/users/following', { headers: { Authorization: `Bearer ${token}` } }).then((r) => r.ok ? r.json() : []).then((rows: unknown) => {
+    apiFetch('/api/v1/users/following', { headers: { Authorization: `Bearer ${token}` } }).then((r) => r.ok ? r.json() : []).then((rows: unknown) => {
       setFollowing(Array.isArray(rows) ? rows.map((row) => Number(row.id)).filter(Number.isFinite) : []);
     }).catch(() => setFollowing([]));
   }, [token]);

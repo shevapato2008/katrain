@@ -1,5 +1,5 @@
 import { lazy, Suspense } from 'react';
-import { BrowserRouter, Navigate, Routes, Route } from 'react-router-dom';
+import { BrowserRouter, Navigate, Routes, Route, useLocation } from 'react-router-dom';
 import { ThemeProvider, CssBaseline } from '@mui/material';
 import { zenTheme } from './theme';
 import { AuthProvider } from './context/AuthContext';
@@ -21,6 +21,11 @@ const VideoRecorderPage = __KIOSK_2D_ONLY__
   ? null
   : lazy(() => import('./pages/VideoRecorderPage'));
 
+const PreserveSearchNavigate = ({ to }: { to: string }) => {
+  const { search } = useLocation();
+  return <Navigate to={`${to}${search}`} replace />;
+};
+
 const AppRouter = () => {
   return (
     <ThemeProvider theme={zenTheme}>
@@ -39,7 +44,7 @@ const AppRouter = () => {
                   <Route path="/record" element={<VideoRecorderPage />} />
                 )}
                 {__KIOSK_2D_ONLY__ && (
-                  <Route path="/*" element={<Navigate to="/kiosk" replace />} />
+                  <Route path="/*" element={<PreserveSearchNavigate to="/kiosk" />} />
                 )}
               </Routes>
             </Suspense>

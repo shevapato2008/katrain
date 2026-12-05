@@ -4,6 +4,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { useSettings } from '../../context/SettingsContext';
 import { useTranslation } from '../../hooks/useTranslation';
 import ContentPageHeader from '../components/layout/ContentPageHeader';
+import { apiFetch } from '../../utils/apiBase';
 
 interface CategoryInfo {
   category: string;
@@ -26,7 +27,7 @@ const TsumegoCategoriesPage = () => {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    fetch(`/api/v1/tsumego/levels/${level}/categories`)
+    apiFetch(`/api/v1/tsumego/levels/${level}/categories`)
       .then(res => res.json())
       .then(data => {
         setCategories(data);

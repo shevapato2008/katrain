@@ -8,6 +8,7 @@
 
 import { apiPost, authHeaders } from '../api';
 import type { DataAuthority } from './userGamesApi';
+import { apiFetch } from '../utils/apiBase';
 
 export interface TsumegoProgressEntry {
   completed: boolean;
@@ -51,7 +52,7 @@ export const TsumegoAPI = {
     // 127.0.0.1 上的共享 cookie;后端 `resolve_http_token` 在严格模式下只认 cookie。
     // 写死 `Authorization: Bearer null` 或用 `if (token)` 把请求挡在前端,
     // 都会让盒子上的进度**永远不同步**(而本机开发看不出来)。`authHeaders` 两种都管。
-    const response = await fetch('/api/v1/tsumego/progress', {
+    const response = await apiFetch('/api/v1/tsumego/progress', {
       headers: authHeaders(token),
     });
     if (!response.ok) {

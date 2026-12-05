@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { useLocation } from 'react-router-dom';
 import PhysicalBoardGuard from './PhysicalBoardGuard';
 import { readSessionPlayOnBoard } from '../../utils/playInput';
+import { isCompanionRuntime } from '../../../companion/companionSync';
 
 /**
  * 对局那四条路由外面的那一层。
@@ -25,6 +26,7 @@ import { readSessionPlayOnBoard } from '../../utils/playInput';
 const PlayInputGuard = ({ children }: { children: ReactNode }) => {
   const { t } = useTranslation();
   const { pathname } = useLocation();
+  if (isCompanionRuntime()) return <>{children}</>;
   return readSessionPlayOnBoard(pathname).onBoard
     ? <PhysicalBoardGuard requireRecognition sub={t('vision:guard_play_sub', '在实体盘上对弈，要先让摄像头看清盘面')}>{children}</PhysicalBoardGuard>
     : <>{children}</>;

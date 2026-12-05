@@ -6,6 +6,7 @@ import { useTranslation } from '../../hooks/useTranslation';
 import { useTsumegoProgress } from '../../context/TsumegoProgressContext';
 import { loadErrorCopy } from './tsumegoUnits';
 import { KioskPagebar } from '../shell/KioskPagebar';
+import { apiFetch } from '../../utils/apiBase';
 
 interface ProblemItem {
   id: string;
@@ -39,7 +40,7 @@ const TsumegoLevelPage = () => {
     const isFirst = pageNum === 1;
     if (isFirst) { setLoading(true); setError(null); setProblems([]); } else setLoadingMore(true);
 
-    fetch(`/api/v1/tsumego/levels/${level}/problems?page=${pageNum}&page_size=${PAGE_SIZE}`, { signal })
+    apiFetch(`/api/v1/tsumego/levels/${level}/problems?page=${pageNum}&page_size=${PAGE_SIZE}`, { signal })
       .then(res => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.json();

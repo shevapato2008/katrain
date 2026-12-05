@@ -46,6 +46,10 @@ export interface VisionSyncState {
 
 // ---- Hook ------------------------------------------------------------------
 
+export interface UseVisionSyncOptions {
+  manageBinding?: boolean;
+}
+
 const MAX_EVENTS = 100;
 
 export function useVisionSync(
@@ -53,13 +57,17 @@ export function useVisionSync(
   onBound?: (sessionId: string) => void | Promise<void>,
   gameId?: string | number | null,
   enabled = true,
+  options?: UseVisionSyncOptions,
 ): VisionSyncState {
+  const manageBinding = options?.manageBinding ?? true;
   const [syncEvents, setSyncEvents] = useState<VisionSyncEvent[]>([]);
   const [latestEvent, setLatestEvent] = useState<VisionSyncEvent | null>(null);
   const [setupProgress, setSetupProgress] = useState<{ matched: number; total: number; missing: Array<[number, number]>; extra: Array<[number, number, number]> } | null>(null);
   const [isSetupComplete, setIsSetupComplete] = useState(false);
   const [connected, setConnected] = useState(false);
-  const [bindState, setBindState] = useState<VisionSyncState['bindState']>(enabled && sessionId ? 'preparing' : 'idle');
+  const [bindState, setBindState] = useState<VisionSyncState['bindState']>(
+    enabled && sessionId ? (manageBinding ? 'preparing' : 'ready') : 'idle',
+  );
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
   const gameIdRef = useRef(gameId);
@@ -115,6 +123,10 @@ export function useVisionSync(
 
     let binding = false;
     const bind = async () => {
+      if (!manageBinding) {
+        if (sessionId && !cancelled) setBindState('ready');
+        return true;
+      }
       if (!sessionId || binding || cancelled) return false;
       binding = true;
       const requestedGameId = gameIdRef.current;
@@ -140,7 +152,8 @@ export function useVisionSync(
     retryBindRef.current = bind;
 
     const connect = async () => {
-      if (sessionId) await bind();
+      if (sessionId && manageBinding) await bind();
+      else if (sessionId && !manageBinding && !cancelled) setBindState('ready');
       if (cancelled) return;
 
       /* `/ws/vision` 是盒端本地通道，服务端不鉴权（server.py 的 vision_websocket
@@ -176,7 +189,7 @@ export function useVisionSync(
         currentSocket.close();
         if (wsRef.current === currentSocket) wsRef.current = null;
       }
-      if (sessionId) {
+      if (sessionId && manageBinding) {
         API.visionUnbind().catch((err) => console.error('Vision unbind failed during cleanup', err));
       }
       setSyncEvents([]);
@@ -186,7 +199,7 @@ export function useVisionSync(
       setConnected(false);
       setBindState('idle');
     };
-  }, [sessionId, handleMessage, enabled]);
+  }, [sessionId, handleMessage, enabled, manageBinding]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -197,10 +210,14 @@ export function useVisionSync(
       setSyncEvents([]);
       setSetupProgress(null);
       setIsSetupComplete(false);
-      setBindState('preparing');
-      void retryBindRef.current();
+      if (manageBinding) {
+        setBindState('preparing');
+        void retryBindRef.current();
+      } else {
+        setBindState('ready');
+      }
     }
-  }, [sessionId, gameId, enabled]);
+  }, [sessionId, gameId, enabled, manageBinding]);
 
   return { syncEvents, latestEvent, setupProgress, isSetupComplete, connected, bindState, retryBind };
 }

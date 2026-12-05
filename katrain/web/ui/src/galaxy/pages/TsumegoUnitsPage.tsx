@@ -6,6 +6,7 @@ import { useSettings } from '../../context/SettingsContext';
 import { useTranslation } from '../../hooks/useTranslation';
 import ContentPageHeader from '../components/layout/ContentPageHeader';
 import { readLocalProgress } from '../../context/TsumegoProgressContext';
+import { apiFetch } from '../../utils/apiBase';
 
 interface ProgressData {
   completed: boolean;
@@ -72,7 +73,7 @@ const TsumegoUnitsPage = () => {
 
   useEffect(() => {
     // Load all problem IDs for this category
-    fetch(`/api/v1/tsumego/levels/${level}/categories/${category}?limit=1000`)
+    apiFetch(`/api/v1/tsumego/levels/${level}/categories/${category}?limit=1000`)
       .then(res => {
         if (!res.ok) {
           throw new Error(`API error: ${res.status}`);
@@ -99,7 +100,7 @@ const TsumegoUnitsPage = () => {
 
     // If logged in, also fetch from server
     if (user && token) {
-      fetch('/api/v1/tsumego/progress', {
+      apiFetch('/api/v1/tsumego/progress', {
         headers: {
           'Authorization': `Bearer ${token}`
         }

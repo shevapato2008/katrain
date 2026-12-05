@@ -4,6 +4,7 @@ import { Box, Typography, List, ListItem, ListItemAvatar, ListItemText, Avatar, 
 import PersonRemoveIcon from '@mui/icons-material/PersonRemove';
 import { useAuth } from '../../context/AuthContext';
 import { i18n } from '../../i18n';
+import { apiFetch } from '../../utils/apiBase';
 
 interface Friend {
     id: number;
@@ -22,7 +23,7 @@ const FriendsPanel = ({ noBorder }: { noBorder?: boolean }) => {
         if (!token) return;
         setLoading(true);
         try {
-            const response = await fetch('/api/v1/users/following', {
+            const response = await apiFetch('/api/v1/users/following', {
                 headers: { 'Authorization': `Bearer ${token}` }
             });
             if (response.ok) {
@@ -44,7 +45,7 @@ const FriendsPanel = ({ noBorder }: { noBorder?: boolean }) => {
 
     const handleUnfollow = async (username: string) => {
         try {
-            const response = await fetch(`/api/v1/users/follow/${username}`, {
+            const response = await apiFetch(`/api/v1/users/follow/${username}`, {
                 method: 'DELETE',
                 headers: { 'Authorization': `Bearer ${token}` }
             });

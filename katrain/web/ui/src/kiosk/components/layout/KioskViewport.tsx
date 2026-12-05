@@ -1,4 +1,5 @@
 import { type ReactNode } from 'react';
+import { useCompanion } from '../../../companion/CompanionContext';
 
 /**
  * ⚠️ **整棵 kiosk 树的视口盒子 —— 它是承重的,不是排版留白。**
@@ -15,11 +16,12 @@ import { type ReactNode } from 'react';
  * `kiosk-shell-contract.spec.ts` 闸一因此永久豁免这一个文件(原先豁免的是那一层旋转包裹)。
  */
 function KioskViewport({ children }: { children: ReactNode }) {
+  const { isCompanion } = useCompanion();
   return (
     <div
-      className="kiosk-viewport"
+      className={isCompanion ? 'kiosk-viewport kiosk-viewport--companion' : 'kiosk-viewport'}
       data-testid="kiosk-viewport"
-      style={{
+      style={isCompanion ? undefined : {
         position: 'fixed', top: 0, left: 0,
         width: '100vw', height: '100vh', overflow: 'hidden', transformOrigin: 'top left',
       }}

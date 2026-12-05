@@ -77,6 +77,7 @@ const previewCoords = (stones: string[], size: number): string[] => stones.flatM
  * 能不能滚归 `tests/kiosk-tsumego-wrong.spec.ts` 那条真浏览器闸。
  */
 import './trainingReviewed.css';
+import { apiFetch } from '../../utils/apiBase';
 
 const TsumegoUnitListPage = ({ set = 'unit' }: {
   /** `unit` = 第 N 单元那 20 道(屏 13 本来那一屏);`wrong` = 错题页(见文件头)。 */
@@ -159,7 +160,7 @@ const TsumegoUnitListPage = ({ set = 'unit' }: {
   useEffect(() => {
     if (!previewId || previewCache[previewId]) return;
     const controller = new AbortController();
-    fetch(`/api/v1/tsumego/problems/${previewId}?board_variant=kiosk19`, { signal: controller.signal })
+    apiFetch(`/api/v1/tsumego/problems/${previewId}?board_variant=kiosk19`, { signal: controller.signal })
       .then((res) => {
         if (!res.ok) throw new Error(res.status === 404 ? 'Problem not found' : `HTTP ${res.status}`);
         return res.json() as Promise<ProblemDetail>;

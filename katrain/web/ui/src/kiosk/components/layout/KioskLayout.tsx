@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Box } from '@mui/material';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { KioskFrame } from '../../shell/KioskFrame';
@@ -7,6 +8,8 @@ import { dockLevelOf } from '../../shell/dockRoutes';
 import { GoConsoleRail } from './GoConsoleRail';
 import { leaveToLauncher } from '../../shell/boxUrls';
 import EngineWarmupBanner from './EngineWarmupBanner';
+import { useCompanion } from '../../../companion/CompanionContext';
+import CompanionShareModal from '../game/CompanionShareModal';
 
 /**
  * 哪些 L1 屏出左边的镜像栏。规范 §5 的判据是**「这个模块的活动会不会发生在实体盘上」**——
@@ -38,6 +41,8 @@ interface KioskLayoutProps { username?: string; accessBlocked?: boolean }
 const KioskShell = ({ username, accessBlocked = false }: KioskLayoutProps) => {
   const location = useLocation();
   const navigate = useNavigate();
+  const { isCompanion } = useCompanion();
+  const [shareOpen, setShareOpen] = useState(false);
 
   // 层级**只**由 dockRoutes 的词典说了算,不由路由前缀说了算。
   // 一个真相来源:Dock 出不出、中间区 434 还是 516、主页键给不给,全从这一个数派生。
@@ -65,17 +70,21 @@ const KioskShell = ({ username, accessBlocked = false }: KioskLayoutProps) => {
           identity={{ username }}
           // 主页键只在一级页出现(规范 §6「一级页面可在固定系统动作区显示主页入口」)。
           // 二/三级页要退的是**这一屏**,那是页控条上的返回,不是回智星盒主页。
-          onHome={level === 1 ? () => leaveToLauncher() : undefined}
-          onAccount={() => navigate('/kiosk/membership')}
+          onHome={level === 1 ? () => (isCompanion ? navigate(`/kiosk/play${location.search}`) : leaveToLauncher()) : undefined}
+          onAccount={() => navigate(`/kiosk/membership${location.search}`)}
+          onCompanionShare={!isCompanion ? () => setShareOpen(true) : undefined}
         />
       )}
       dock={level === 1 ? (
-        <KioskDock pathname={location.pathname} onTab={(p) => navigate(p)} />
+        <KioskDock pathname={location.pathname} onTab={(p) => navigate(`${p}${location.search}`)} />
       ) : undefined}
       // Temporary engine startup feedback belongs to the fixed canvas overlay layer,
       // not to the permanent device-status cluster inside KioskTopbar.
       // 跨平台子树不传 —— 它报的是本地引擎,那几屏打的是远端平台,见上面的注释。
-      extras={showEngineBanner ? <EngineWarmupBanner /> : undefined}
+      extras={<>
+        {showEngineBanner && <EngineWarmupBanner />}
+        {!isCompanion && <CompanionShareModal open={shareOpen} onClose={() => setShareOpen(false)} />}
+      </>}
     >
       {/* ⚠️ `.kiosk-layout-l1` 是 `grid-template-columns: 296px 680px`(tokens.css:430),
           **右栏由页面自己提供根节点** —— `<Outlet/>` 渲染出来的那一层就是第二列。

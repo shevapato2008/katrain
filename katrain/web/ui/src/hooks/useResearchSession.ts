@@ -12,6 +12,7 @@ import type { GameState } from '../api';
 import { useAuth } from '../context/AuthContext';
 import { usePaidPosition } from '../features/analysis/usePaidPosition';
 import type { BillingQuote } from '../features/membership/types';
+import { apiFetch } from '../utils/apiBase';
 
 export interface UseResearchSessionReturn {
     // Session state
@@ -113,7 +114,7 @@ export function useResearchSession(options: UseResearchSessionOptions = {}): Use
         if (base.sessionId) {
             try {
                 // 同样要带身份：会话归属校验认的是 current_user.id
-                await fetch(`/api/session/${base.sessionId}`, { method: 'DELETE', headers: authHeaders() });
+                await apiFetch(`/api/session/${base.sessionId}`, { method: 'DELETE', headers: authHeaders() });
             } catch { /* ignore */ }
         }
         base.disconnect();

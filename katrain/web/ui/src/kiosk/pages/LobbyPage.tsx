@@ -12,6 +12,7 @@ import { websocketUrl } from '../../utils/websocketUrl';
 import { isStrictBoxKiosk } from '../shell/boxUrls';
 import './LobbyPage.css';
 import './platformReviewed.css';
+import { apiFetch } from '../../utils/apiBase';
 
 type Person = { id: number; username: string; public_username?: string | null; ladder_rung: number | null; rank_label: string | null; presence: 'idle' | 'playing' };
 type Game = { player_b_public_username?: string | null; player_w_public_username?: string | null; session_id: string; player_b: string; player_w: string; player_b_id?: number; player_w_id?: number; player_b_rank_label?: string | null; player_w_rank_label?: string | null; move_count: number; spectator_count?: number };
@@ -79,8 +80,8 @@ export default function LobbyPage() {
     const current = () => request === listRequest.current && scopeRef.current === scope;
     try {
       const [u, g] = await Promise.all([
-        fetch('/api/v1/users/online', { signal: controller.signal, headers: token ? { Authorization: `Bearer ${token}` } : undefined }),
-        fetch('/api/v1/games/active/multiplayer', { signal: controller.signal, headers: token ? { Authorization: `Bearer ${token}` } : undefined }),
+        apiFetch('/api/v1/users/online', { signal: controller.signal, headers: token ? { Authorization: `Bearer ${token}` } : undefined }),
+        apiFetch('/api/v1/games/active/multiplayer', { signal: controller.signal, headers: token ? { Authorization: `Bearer ${token}` } : undefined }),
       ]);
       if (!u.ok || !g.ok) throw new Error();
       const [uRows, gRows]: unknown[] = await Promise.all([u.json(), g.json()]);
@@ -97,7 +98,7 @@ export default function LobbyPage() {
     let cancelled = false;
     setCentralId(null);
     setIdentityError(false);
-    fetch('/api/pvp/identity', { headers: token ? { Authorization: `Bearer ${token}` } : undefined, credentials: 'same-origin' })
+    apiFetch('/api/pvp/identity', { headers: token ? { Authorization: `Bearer ${token}` } : undefined, credentials: 'same-origin' })
       .then((r) => { if (!r.ok) throw new Error(); return r.json(); })
       .then((data: unknown) => {
         const id = data && typeof data === 'object' ? (data as Record<string, unknown>).user_id : null;

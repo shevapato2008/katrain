@@ -3,6 +3,7 @@ import { Box, Button, Paper, Typography } from '@mui/material';
 import { Refresh, VideocamOff } from '@mui/icons-material';
 
 import { geometrySourceText, type GeometryTranslator } from './geometryText';
+import { apiFetch, resolveApiUrl } from '../../../utils/apiBase';
 
 interface GeometryVideoPanelProps {
   t?: GeometryTranslator;
@@ -58,7 +59,7 @@ const GeometryVideoPanel = ({
       let bitmap: ImageBitmap | undefined;
       let failed = true;
       try {
-        const response = await fetch(src, { cache: 'no-store', signal: controller.signal });
+        const response = await apiFetch(src, { cache: 'no-store', signal: controller.signal });
         if (!response.ok) throw new Error(`snapshot ${response.status}`);
         if (!live || controller.signal.aborted) throw new Error('snapshot cancelled');
         const body = await response.blob();
@@ -172,7 +173,7 @@ const GeometryVideoPanel = ({
         ) : (
           <img
             key={streamKey}
-            src={src}
+            src={resolveApiUrl(src)}
             alt={alt}
             onLoad={handleLoad}
             onError={() => setStreamError(true)}

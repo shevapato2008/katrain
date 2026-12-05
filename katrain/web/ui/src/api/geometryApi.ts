@@ -1,3 +1,4 @@
+import { apiFetch } from '../utils/apiBase';
 // Geometry lock API (empty-board zero-touch calibration). Used by the setup page
 // to lock the board geometry that 摆谱 capture + QA depend on.
 
@@ -147,16 +148,16 @@ export interface GeometryPreflightResult {
 }
 
 export const GeometryAPI = {
-  preflight: async (): Promise<GeometryPreflightResult> => json(await fetch(`${API_BASE}/preflight`, {
+  preflight: async (): Promise<GeometryPreflightResult> => json(await apiFetch(`${API_BASE}/preflight`, {
     method: 'POST', signal: AbortSignal.timeout(15000),
   })),
   lock: async (): Promise<GeometryLockResult> => {
-    const res = await fetch(`${API_BASE}/lock`, { method: 'POST' });
+    const res = await apiFetch(`${API_BASE}/lock`, { method: 'POST' });
     if (!res.ok) throw new Error(`geometry/lock failed ${res.status}`);
     return res.json();
   },
   status: async (): Promise<GeometryStatus> => {
-    const res = await fetch(`${API_BASE}/status`);
+    const res = await apiFetch(`${API_BASE}/status`);
     const data = await json<GeometryStatus & { locked?: boolean }>(res);
     if (data.phase) return data;
     return {
@@ -166,21 +167,21 @@ export const GeometryAPI = {
       capabilities: { camera_ready: false, led_ready: data.capabilities?.led_ready ?? null, geometry_ready: false },
     };
   },
-  calibrate: async (trigger: 'auto' | 'manual'): Promise<GeometryStatus> => json(await fetch(`${API_BASE}/calibrate`, {
+  calibrate: async (trigger: 'auto' | 'manual'): Promise<GeometryStatus> => json(await apiFetch(`${API_BASE}/calibrate`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ trigger, empty_confirmed: true }),
   })),
-  confirmExisting: async (): Promise<GeometryStatus> => json(await fetch(`${API_BASE}/confirm-existing`, { method: 'POST' })),
+  confirmExisting: async (): Promise<GeometryStatus> => json(await apiFetch(`${API_BASE}/confirm-existing`, { method: 'POST' })),
   cancel: async (): Promise<GeometryStatus> => withBoundedTimeout(
     CANCEL_TIMEOUT_MS,
-    async (signal) => json(await fetch(`${API_BASE}/cancel`, { method: 'POST', signal })),
+    async (signal) => json(await apiFetch(`${API_BASE}/cancel`, { method: 'POST', signal })),
   ),
-  recheckLighting: async (): Promise<GeometryStatus> => json(await fetch(`${API_BASE}/recheck-lighting`, { method: 'POST' })),
-  layout: async (): Promise<GeometryLayout> => json(await fetch(`${API_BASE}/layout`)),
+  recheckLighting: async (): Promise<GeometryStatus> => json(await apiFetch(`${API_BASE}/recheck-lighting`, { method: 'POST' })),
+  layout: async (): Promise<GeometryLayout> => json(await apiFetch(`${API_BASE}/layout`)),
   // 自己读 detail:共享的 json() 失败时只给状态码,而屏上要靠 detail 分辨「找不到外框」与其它失败。
   relocate: async (): Promise<GeometryStatus> => {
-    const res = await fetch(`${API_BASE}/relocate`, { method: 'POST' });
+    const res = await apiFetch(`${API_BASE}/relocate`, { method: 'POST' });
     if (!res.ok) {
       const detail = await res.json().then((b) => (typeof b?.detail === 'string' ? b.detail : null)).catch(() => null);
       throw new Error(`geometry relocate failed ${res.status}${detail ? `: ${detail}` : ''}`);

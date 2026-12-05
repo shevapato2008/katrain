@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { calculateKioskScale, KIOSK_CANVAS_H, KIOSK_CANVAS_W } from './kioskScale';
+import { useCompanion } from '../../companion/CompanionContext';
 
 function useKioskScale(): number {
   const [scale, setScale] = useState(() => calculateKioskScale(window.innerWidth, window.innerHeight));
@@ -33,11 +34,13 @@ export function KioskFrame({ level, topbar, dock, extras, children, journey }: {
   journey?: string;
 }) {
   const scale = useKioskScale();
+  const { isCompanion, fontScale } = useCompanion();
   return (
     <div
-      className="kiosk"
+      className={isCompanion ? 'kiosk kiosk--companion' : 'kiosk'}
       data-testid="kiosk-frame"
-      style={{
+      data-companion-font={isCompanion ? String(fontScale) : undefined}
+      style={isCompanion ? undefined : {
         position: 'absolute', top: '50%', left: '50%',
         width: KIOSK_CANVAS_W, height: KIOSK_CANVAS_H,
         transform: `translate(-50%, -50%) scale(${scale})`,

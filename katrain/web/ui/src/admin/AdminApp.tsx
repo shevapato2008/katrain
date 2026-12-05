@@ -18,9 +18,10 @@ import LobbyPage from './lobby/LobbyPage';
 import AdminSidebar from './AdminSidebar';
 import { isLabPage, type AdminPage } from './adminPages';
 import './AdminApp.css';
+import { apiFetch } from '../utils/apiBase';
 
 const TOKEN_KEY = 'katrain_admin_session';
-const api = createAdminApi((input, init) => fetch(input, init), () => localStorage.getItem(TOKEN_KEY));
+const api = createAdminApi((input, init) => apiFetch(input, init), () => localStorage.getItem(TOKEN_KEY));
 const ENV_LABELS: Record<string, string> = { local: '本机环境', test: '测试环境', prod: '生产环境' };
 const emptyBoard = (): SGFPayload => ({ size: 19, stones: { B: [], W: [] } });
 const moveCount = (board: SGFPayload) => board.stones.B.length + board.stones.W.length;

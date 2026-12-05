@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import type { GameState } from '../../api';
 import { getAiLadderStatus } from '../../features/aiLadder/api';
 import { accountRank, knownRank, type PlayerRanks } from '../utils/playerRank';
+import { apiFetch } from '../../utils/apiBase';
 
 interface Options {
   sessionId?: string;
@@ -31,7 +32,7 @@ export function usePlayerRanks({ sessionId, gameState: gs, user, token, isAuthen
   if (result.scope !== scope) setResult({ scope, ranks: {} });
   const load = useCallback(async (signal: AbortSignal): Promise<PlayerRanks> => {
     if (lobby) {
-      const response = await fetch('/api/v1/games/active/multiplayer', {
+      const response = await apiFetch('/api/v1/games/active/multiplayer', {
         headers: token ? { Authorization: `Bearer ${token}` } : undefined, credentials: 'same-origin', signal,
       });
       if (!response.ok) throw new Error('Player ranks unavailable');

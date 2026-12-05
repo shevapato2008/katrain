@@ -29,12 +29,14 @@ import '../kiosk-shell/setup-redesign.css';
 import '../kiosk-shell/local-setup-redesign.css';
 import '../kiosk-shell/game-redesign.css';
 import '../kiosk-shell/dialog-typography.css';
+import '../companion/companion.css';
 
-import { lazy, Suspense, useEffect } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { ThemeProvider, CssBaseline } from '@mui/material';
 import { kioskTheme } from './theme';
 import { KioskTypographyProvider, useKioskTypography } from './typography/KioskTypographyContext';
+import { CompanionProvider, useCompanion, type CompanionFontScale, type CompanionModeId } from '../companion/CompanionContext';
 import { installKioskTextSizing } from './typography/applyTextSizing';
 import { accessAllowed, kioskAccessPolicy } from '../components/auth/accessPolicy';
 import { useAuth } from '../context/AuthContext';
@@ -89,10 +91,18 @@ const OgsCourseChapterPage = lazy(() => import('./pages/OgsCourseChapterPage'));
 const OgsCourseExercisePage = lazy(() => import('./pages/OgsCourseExercisePage'));
 const OgsCourseVideoPage = lazy(() => import('./pages/OgsCourseVideoPage'));
 
+const PreserveSearchNavigate = ({ to }: { to: string }) => {
+  const { search } = useLocation();
+  return <Navigate to={`${to}${search}`} replace />;
+};
+
 const LegacyPlatformLobbyRedirect = () => {
   const { search } = useLocation();
-  return <Navigate to={new URLSearchParams(search).get('platform') === 'ogs'
-    ? '/kiosk/play/cross-platform/ogs' : '/kiosk/play'} replace />;
+  const params = new URLSearchParams(search);
+  const target = params.get('platform') === 'ogs'
+    ? '/kiosk/play/cross-platform/ogs' : '/kiosk/play';
+  const companion = params.get('companion');
+  return <Navigate to={companion ? `${target}?companion=${encodeURIComponent(companion)}` : target} replace />;
 };
 
 export const KioskRoutes = () => {
@@ -134,11 +144,11 @@ export const KioskRoutes = () => {
               不是这一层。前端少一道门不等于后端少一道。
           `*` 兜底也必须在守卫外面:留在里面的话,游客输一个不存在的路径会连兜底都匹配不到。 */}
       <Route element={<KioskLayout username={headerUsername} accessBlocked={accessBlocked} />}>
-        <Route index element={<Navigate to="play" replace />} />
+        <Route index element={<PreserveSearchNavigate to="play" />} />
 
         {/* --- 游客可达:自由对弈那条链 --- */}
         <Route path="play" element={<PlayPage />} />
-        <Route path="play/cross-platform" element={<Navigate to="/kiosk/play" replace />} />
+        <Route path="play/cross-platform" element={<PreserveSearchNavigate to="/kiosk/play" />} />
         <Route path="play/ai/setup/:mode" element={<AiSetupPage />} />
         <Route path="play/ai/game/:sessionId" element={<PlayInputGuard><GamePage /></PlayInputGuard>} />
 
@@ -194,7 +204,7 @@ export const KioskRoutes = () => {
           <Route path="kifu" element={<KifuPage />} />
           <Route path="kifu/:kifuId" element={<KifuReportDetailPage />} />
           <Route path="kifu/:kifuId/replay" element={<KifuDetailPage />} />
-          <Route path="baipu" element={<Navigate to="/kiosk/kifu" replace />} />
+          <Route path="baipu" element={<PreserveSearchNavigate to="/kiosk/kifu" />} />
           <Route path="baipu/session/:source" element={<BaipuSessionRoute />} />
           <Route path="report" element={<ReportsPage />} />
           <Route path="report/:taskId" element={<ReportDetailPage />} />
@@ -216,7 +226,7 @@ export const KioskRoutes = () => {
 
         {/* 兜底在守卫**外面**:留在里面的话,游客输一个不存在的路径连它都匹配不到
             (守卫会先把整棵子树换成 `<Navigate to="/kiosk/login">`),屏上是白的。 */}
-        <Route path="*" element={<Navigate to="play" replace />} />
+        <Route path="*" element={<PreserveSearchNavigate to="play" />} />
       </Route>
     </Routes></Suspense>
   );
@@ -231,8 +241,103 @@ function KioskTypographyGate({ children }: { children: React.ReactNode }) {
   return children;
 }
 
-const KioskApp = () => {
+const FONT_SCALES: readonly { scale: CompanionFontScale; label: string }[] = [
+  { scale: 20, label: '标准 20px' },
+  { scale: 24, label: '大字 24px' },
+  { scale: 28, label: '特大 28px' },
+];
+
+function CompanionChrome({
+  onGoReady,
+  goAvailable,
+}: {
+  onGoReady: () => void;
+  goAvailable: boolean;
+}) {
+  const {
+    isCompanion,
+    fontScale,
+    setFontScale,
+    modes,
+    switchMode,
+    launcherStatus,
+    switchingMode,
+    switchError,
+    wsConnected,
+  } = useCompanion();
+  const [drawerOpen, setDrawerOpen] = useState(false);
+
+  if (!isCompanion) return null;
+
+  const activeMode = launcherStatus?.active_mode ?? (goAvailable ? 'go' : 'idle');
+
+  const handleModeClick = async (modeId: CompanionModeId) => {
+    const ok = await switchMode(modeId);
+    if (ok && modeId === 'go') {
+      onGoReady();
+    }
+    setDrawerOpen(false);
+  };
+
+  return (
+    <>
+      <div className="companion-toolbar" data-testid="companion-toolbar">
+        <div className="companion-toolbar__group">
+          <button
+            type="button"
+            className="companion-toolbar__btn companion-toolbar__btn--primary"
+            aria-expanded={drawerOpen}
+            onClick={() => setDrawerOpen(open => !open)}
+          >
+            切换棋类模式
+          </button>
+          <span className="companion-toolbar__status">
+            当前：{modes.find(m => m.id === activeMode)?.label ?? (activeMode === 'idle' ? '桌面待机' : activeMode)}
+            {wsConnected ? ' · 已同步' : ''}
+          </span>
+        </div>
+        <div className="companion-toolbar__group" role="group" aria-label="适老字号">
+          {FONT_SCALES.map(({ scale, label }) => (
+            <button
+              key={scale}
+              type="button"
+              className="companion-toolbar__btn"
+              aria-pressed={fontScale === scale}
+              onClick={() => setFontScale(scale)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+      {drawerOpen && (
+        <section className="companion-mode-drawer" aria-label="棋类模式切换">
+          {switchError && <p role="alert">{switchError}</p>}
+          <div className="companion-mode-grid">
+            {modes.map(mode => (
+              <button
+                key={mode.id}
+                type="button"
+                className="companion-mode-card"
+                aria-current={activeMode === mode.id ? 'true' : undefined}
+                disabled={switchingMode !== null}
+                onClick={() => { void handleModeClick(mode.id); }}
+              >
+                <strong>{mode.label} · {mode.enLabel}</strong>
+                <span>{switchingMode === mode.id ? '正在切换…' : mode.description}</span>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+    </>
+  );
+}
+
+function KioskAppContent() {
   const { language, setLanguage, deviceAppearance, appearanceLoading, appearanceError, refreshAppearance } = useSettings();
+  const { isCompanion, modes, switchMode, launcherStatus, switchingMode, switchError } = useCompanion();
+
   useEffect(() => {
     // Non-strict kiosks retain their local Chinese-market default. Strict Box
     // startup waits for the wizard authority below and never persists a choice.
@@ -246,14 +351,64 @@ const KioskApp = () => {
     document.title = '智星盒 StellaBox';
   }, []);
 
-  if (isStrictBoxKiosk && !deviceAppearance) return <main className="kiosk-appearance-state" role={appearanceError ? 'alert' : 'status'}>
-    <p>{kioskText(language, appearanceError ? 'settingsError' : 'settingsLoading')}</p>
-    {appearanceError && <button onClick={refreshAppearance}>{kioskText(language, 'retry')}</button>}
-  </main>;
+  if (isStrictBoxKiosk && !deviceAppearance) {
+    if (isCompanion) {
+      const activeMode = launcherStatus?.active_mode ?? 'idle';
+      return (
+        <div className="kiosk kiosk--companion" data-testid="companion-non-go-hub">
+          <CompanionChrome onGoReady={refreshAppearance} goAvailable={false} />
+          <main className="companion-hub" role={appearanceError ? 'alert' : 'status'}>
+            <h1>智星盒伴侣 · 模式控制</h1>
+            <p>
+              {activeMode === 'go'
+                ? kioskText(language, appearanceError ? 'settingsError' : 'settingsLoading')
+                : `盒子当前处于「${modes.find(m => m.id === activeMode)?.label ?? activeMode}」模式，可在此切换到围棋或其它棋类。`}
+            </p>
+            {switchError && <p role="alert">{switchError}</p>}
+            <div className="companion-mode-grid">
+              {modes.map(mode => (
+                <button
+                  key={mode.id}
+                  type="button"
+                  className="companion-mode-card"
+                  aria-current={activeMode === mode.id ? 'true' : undefined}
+                  disabled={switchingMode !== null}
+                  onClick={() => {
+                    void switchMode(mode.id).then((ok) => {
+                      if (ok && mode.id === 'go') refreshAppearance();
+                    });
+                  }}
+                >
+                  <strong>{mode.label} · {mode.enLabel}</strong>
+                  <span>{switchingMode === mode.id ? '正在切换…' : mode.description}</span>
+                </button>
+              ))}
+            </div>
+            <div>
+              <button
+                type="button"
+                className="companion-toolbar__btn companion-toolbar__btn--primary"
+                onClick={refreshAppearance}
+                disabled={appearanceLoading}
+              >
+                {kioskText(language, 'retry')}
+              </button>
+            </div>
+          </main>
+        </div>
+      );
+    }
+    return <main className="kiosk-appearance-state" role={appearanceError ? 'alert' : 'status'}>
+      <p>{kioskText(language, appearanceError ? 'settingsError' : 'settingsLoading')}</p>
+      {appearanceError && <button onClick={refreshAppearance}>{kioskText(language, 'retry')}</button>}
+    </main>;
+  }
+
   return (
     <KioskTypographyProvider language={language} deviceFont={isStrictBoxKiosk && deviceAppearance ? DEVICE_UI_FONT[deviceAppearance.font] : undefined}>
       <ThemeProvider theme={kioskTheme}>
         <CssBaseline />
+        <CompanionChrome onGoReady={refreshAppearance} goAvailable />
         {isStrictBoxKiosk && appearanceError && <aside className="kiosk-appearance-refresh" role="alert">
           {kioskText(language, 'settingsError')} <button disabled={appearanceLoading} onClick={refreshAppearance}>{kioskText(language, 'retry')}</button>
         </aside>}
@@ -274,6 +429,12 @@ const KioskApp = () => {
       </ThemeProvider>
     </KioskTypographyProvider>
   );
-};
+}
+
+const KioskApp = () => (
+  <CompanionProvider>
+    <KioskAppContent />
+  </CompanionProvider>
+);
 
 export default KioskApp;

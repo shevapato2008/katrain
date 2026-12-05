@@ -1,3 +1,4 @@
+import { apiFetch } from '../utils/apiBase';
 /** Account-owned immutable SGF snapshots and optimistic cursor writes. */
 export type HistoryAuthority = 'cloud' | 'local_cache' | 'this_node';
 export type HistorySyncState = 'synced' | 'pending' | 'conflict' | 'refused';
@@ -39,7 +40,7 @@ async function request<T>(path: string, credentials: HistoryCredentials, method 
   try {
     if (credentials.signal?.aborted) controller.abort();
     const work = async () => {
-      const response = await fetch(`${BASE}${path}`, {
+      const response = await apiFetch(`${BASE}${path}`, {
         method, headers, credentials: 'same-origin', signal: controller.signal,
         ...(body === undefined ? {} : { body: JSON.stringify(body), keepalive: method === 'PUT' }),
       });

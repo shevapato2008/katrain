@@ -5,6 +5,7 @@ import { useTranslation } from '../../hooks/useTranslation';
 import { CATEGORY_META, categoryRank, levelChinese, loadErrorCopy, readLastLevel, readPracticeResume } from './tsumegoUnits';
 import { KioskScrollZone } from '../shell/KioskScrollZone';
 import './trainingReviewed.css';
+import { apiFetch } from '../../utils/apiBase';
 
 interface LevelInfo {
   level: string;
@@ -38,7 +39,7 @@ const TsumegoPage = () => {
   const load = useCallback(() => {
     setLevels(null);
     setError(null);
-    fetch('/api/v1/tsumego/levels')
+    apiFetch('/api/v1/tsumego/levels')
       .then(res => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.json();

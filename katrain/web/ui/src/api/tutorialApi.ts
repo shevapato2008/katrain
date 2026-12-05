@@ -9,6 +9,7 @@ import type {
 } from '../types/tutorial';
 import type { OgsCourseIndex, OgsStep } from '../types/ogsCourse';
 import { OGS_TEST_API_BASE, OGS_VIDEO_MANIFEST_URL, parseOgsVideoManifest } from '../types/ogsVideo';
+import { apiFetch, resolveApiUrl } from '../utils/apiBase';
 
 // kiosk/board builds talk to the board-mode read-only proxy (/board/tutorials/*,
 // which forwards to the remote catalog + 302s assets to the public media gateway);
@@ -19,8 +20,8 @@ const READ_BASE = OGS_TEST_API_BASE ?? BASE;
 
 async function apiGet<T>(path: string): Promise<T> {
   const resp = OGS_TEST_API_BASE
-    ? await fetch(`${READ_BASE}${path}`, { credentials: 'omit', referrerPolicy: 'no-referrer' })
-    : await fetch(`${READ_BASE}${path}`);
+    ? await apiFetch(`${READ_BASE}${path}`, { credentials: 'omit', referrerPolicy: 'no-referrer' })
+    : await apiFetch(`${READ_BASE}${path}`);
   if (!resp.ok) throw new Error(`Tutorial API ${resp.status}: ${await resp.text()}`);
   return resp.json() as Promise<T>;
 }
@@ -28,7 +29,7 @@ async function apiGet<T>(path: string): Promise<T> {
 async function apiPut<T>(path: string, body: unknown, token?: string): Promise<T> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (token) headers['Authorization'] = `Bearer ${token}`;
-  const resp = await fetch(`${BASE}${path}`, {
+  const resp = await apiFetch(`${BASE}${path}`, {
     method: 'PUT',
     headers,
     body: JSON.stringify(body),
@@ -40,7 +41,7 @@ async function apiPut<T>(path: string, body: unknown, token?: string): Promise<T
 async function apiPost<T>(path: string, body: unknown, token?: string): Promise<T> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (token) headers['Authorization'] = `Bearer ${token}`;
-  const resp = await fetch(`${BASE}${path}`, {
+  const resp = await apiFetch(`${BASE}${path}`, {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
@@ -92,7 +93,7 @@ export const TutorialAPI = {
     apiPut(`/figures/${figureId}/verify`, {}, token),
 
   // Assets
-  assetUrl: (relativePath: string): string => `${READ_BASE}/assets/${relativePath}`,
+  assetUrl: (relativePath: string): string => resolveApiUrl(`${READ_BASE}/assets/${relativePath}`),
 };
 
 // Read-only view of the tutorial API.
@@ -102,7 +103,7 @@ export const TutorialAPI = {
 // Enforced by src/api/__tests__/tutorialReadonly.guard.test.ts.
 export const TutorialReadAPI = {
   getOgsVideoManifest: async (signal?: AbortSignal) => {
-    const response = await fetch(OGS_VIDEO_MANIFEST_URL, { signal, credentials: 'omit', referrerPolicy: 'no-referrer' });
+    const response = await apiFetch(OGS_VIDEO_MANIFEST_URL, { signal, credentials: 'omit', referrerPolicy: 'no-referrer' });
     if (!response.ok) throw new Error(`OGS video manifest ${response.status}`);
     return parseOgsVideoManifest(await response.json());
   },

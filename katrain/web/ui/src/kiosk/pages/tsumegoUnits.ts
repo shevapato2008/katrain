@@ -1,5 +1,6 @@
 import type { IconName } from '../shell/icons';
 import { getCurrentKioskActivityStorage } from '../storage/kioskActivityStorage';
+import { apiFetch } from '../../utils/apiBase';
 
 /**
  * Tsumego unit-grouping constants + the Phase 4 prev/next sequence contract.
@@ -31,7 +32,7 @@ export async function fetchTsumegoSequence(
   signal: AbortSignal,
 ): Promise<string[]> {
   if (category !== 'all') {
-    const res = await fetch(`/api/v1/tsumego/levels/${level}/categories/${category}?limit=1000`, { signal });
+    const res = await apiFetch(`/api/v1/tsumego/levels/${level}/categories/${category}?limit=1000`, { signal });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json() as ProblemSummary[];
     return Array.isArray(data) ? data.map((problem) => problem.id) : [];
@@ -43,7 +44,7 @@ export async function fetchTsumegoSequence(
   let total = Number.POSITIVE_INFINITY;
 
   while (ids.length < total) {
-    const res = await fetch(`/api/v1/tsumego/levels/${level}/problems?page=${page}&page_size=${pageSize}`, { signal });
+    const res = await apiFetch(`/api/v1/tsumego/levels/${level}/problems?page=${page}&page_size=${pageSize}`, { signal });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json() as ProblemPage;
     const items = Array.isArray(data.items) ? data.items : [];

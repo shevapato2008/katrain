@@ -12,6 +12,7 @@ import type {
   CommentPollResponse,
 } from '../types/live';
 import { i18n } from '../i18n';
+import { apiFetch } from '../utils/apiBase';
 
 // Galaxy is the only caller. The kiosk has no live module (Fan 2026-09-22) and the board-mode
 // /api/v1/board/live proxy is gone (2026-09-23); scripts/verify-kiosk.sh fails the kiosk build
@@ -27,7 +28,7 @@ function assertWritable(): void {
 }
 
 async function apiGet<T>(path: string): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`);
+  const response = await apiFetch(`${API_BASE}${path}`);
   if (!response.ok) {
     const body = await response.text();
     throw new Error(`Request failed ${response.status}: ${body}`);
@@ -36,7 +37,7 @@ async function apiGet<T>(path: string): Promise<T> {
 }
 
 async function apiPost<T>(path: string, payload?: any): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`, {
+  const response = await apiFetch(`${API_BASE}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: payload ? JSON.stringify(payload) : undefined,
@@ -49,7 +50,7 @@ async function apiPost<T>(path: string, payload?: any): Promise<T> {
 }
 
 async function apiPostAuth<T>(path: string, token: string, payload?: any): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`, {
+  const response = await apiFetch(`${API_BASE}${path}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -65,7 +66,7 @@ async function apiPostAuth<T>(path: string, token: string, payload?: any): Promi
 }
 
 async function apiDeleteAuth<T>(path: string, token: string): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`, {
+  const response = await apiFetch(`${API_BASE}${path}`, {
     method: 'DELETE',
     headers: {
       'Authorization': `Bearer ${token}`,

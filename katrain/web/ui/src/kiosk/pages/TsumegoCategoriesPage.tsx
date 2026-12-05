@@ -16,6 +16,7 @@ import {
 } from './tsumegoUnits';
 
 import './trainingReviewed.css';
+import { apiFetch } from '../../utils/apiBase';
 
 interface CategoryInfo {
   category: string;
@@ -49,7 +50,7 @@ const TsumegoCategoriesPage = () => {
     setError(null);
     setCategoryIds({});
 
-    fetch(`/api/v1/tsumego/levels/${lvl}/categories`, { signal })
+    apiFetch(`/api/v1/tsumego/levels/${lvl}/categories`, { signal })
       .then((res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.json();
@@ -59,7 +60,7 @@ const TsumegoCategoriesPage = () => {
         setLoading(false);
 
         data.forEach((cat) => {
-          fetch(`/api/v1/tsumego/levels/${lvl}/categories/${cat.category}?limit=1000`, { signal })
+          apiFetch(`/api/v1/tsumego/levels/${lvl}/categories/${cat.category}?limit=1000`, { signal })
             .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
             .then((problems: ProblemSummary[]) => {
               if (Array.isArray(problems)) {

@@ -49,6 +49,10 @@ export interface BoardProps {
   onMove: (x: number, y: number) => void;
   onNavigate?: (nodeId: number) => void;
   analysisToggles: Record<string, boolean>;
+  boardSize?: number;
+  stones?: GameState['stones'];
+  width?: number;
+  height?: number;
   playerColor?: 'B' | 'W' | null;
   engineOverlay?: EngineOverlay | null;
   /** Top-N AI hint candidates (free play 支招), synchronized with physical Red/Yellow/Green LEDs. */
@@ -104,17 +108,67 @@ const EVAL_COLORS = [
   "rgba(74, 107, 92, 0.85)",   // Jade green <= 0.5 (excellent)
 ];
 
-const Board: React.FC<BoardProps> = ({
-  gameState, onMove, onNavigate, analysisToggles, playerColor, engineOverlay = null,
+export type StandaloneBoardProps = Omit<BoardProps, 'gameState' | 'onMove' | 'analysisToggles'> & {
+  gameState?: GameState;
+  onMove?: (x: number, y: number) => void;
+  analysisToggles?: Record<string, boolean>;
+  boardSize?: number;
+  stones?: GameState['stones'];
+  width?: number;
+  height?: number;
+};
+
+const DEFAULT_ANALYSIS_TOGGLES: Record<string, boolean> = {};
+const NOOP_MOVE = () => {};
+
+const Board: React.FC<BoardProps | StandaloneBoardProps> = ({
+  gameState: rawGameState, onMove = NOOP_MOVE, onNavigate, analysisToggles = DEFAULT_ANALYSIS_TOGGLES,
+  boardSize: fallbackBoardSize = 19, stones: fallbackStones = [], width: explicitWidth, height: explicitHeight,
+  playerColor, engineOverlay = null,
   hintMoves = null, rankedCandidates = null,
   externalRulers = false, suppressEndResultOverlay = false, onPaintedNode,
   previewMove = null, interactionDisabled = false,
 }) => {
+  const gameState = React.useMemo<GameState>(() => rawGameState ?? ({
+    game_id: 'standalone',
+    board_size: [fallbackBoardSize, fallbackBoardSize],
+    komi: 7.5,
+    handicap: 0,
+    ruleset: 'chinese',
+    current_node_id: 0,
+    current_node_index: 0,
+    history: [],
+    player_to_move: 'B',
+    stones: fallbackStones,
+    last_move: null,
+    prisoner_count: { B: 0, W: 0 },
+    analysis: null,
+    commentary: '',
+    is_root: true,
+    is_pass: false,
+    end_result: null,
+    children: [],
+    ghost_stones: [],
+    players_info: {
+      B: { player_type: 'player:human', player_subtype: 'human', name: 'Black', calculated_rank: null, periods_used: 0, main_time_used: 0 },
+      W: { player_type: 'player:human', player_subtype: 'human', name: 'White', calculated_rank: null, periods_used: 0, main_time_used: 0 },
+    },
+    note: '',
+    ui_state: {
+      show_children: false, show_dots: false, show_hints: false, show_policy: false,
+      show_ownership: false, show_move_numbers: false, show_coordinates: true, zen_mode: false,
+    },
+    language: 'cn',
+  }), [rawGameState, fallbackBoardSize, fallbackStones]);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const digitFont = useKioskCanvasDigits(canvasRef);
   const containerRef = useRef<HTMLDivElement>(null);
   const imagesRef = useRef<Record<string, HTMLImageElement>>({});
-  const [canvasSize, setCanvasSize] = useState(800);
+  const explicitSize = explicitWidth && explicitHeight
+    ? Math.max(200, Math.min(1200, Math.floor(Math.min(explicitWidth, explicitHeight))))
+    : null;
+  const [canvasSize, setCanvasSize] = useState(explicitSize ?? 800);
+  const [dpr, setDpr] = useState(() => (typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1));
   const [imagesReady, setImagesReady] = useState(false);
   const [assetsVersion, setAssetsVersion] = useState(0);
   const { boardStyle, stoneStyle } = useBoardAppearance();
@@ -143,9 +197,15 @@ const Board: React.FC<BoardProps> = ({
     return () => { cancelled = true; };
   }, [boardStyle, stoneStyle]);
 
-  // Track container size for responsive canvas
+  // Track container size and devicePixelRatio for responsive crisp canvas
   useEffect(() => {
     const updateCanvasSize = () => {
+      const nextDpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
+      setDpr(nextDpr);
+      if (explicitSize !== null) {
+        setCanvasSize(explicitSize);
+        return;
+      }
       if (containerRef.current) {
         const { width, height } = containerRef.current.getBoundingClientRect();
         // Use the smaller dimension to keep the board square, minus padding
@@ -181,7 +241,7 @@ const Board: React.FC<BoardProps> = ({
       window.removeEventListener('resize', updateCanvasSize);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [externalRulers]);
+  }, [externalRulers, explicitSize]);
 
   // Add a ref for animation time
   const startTimeRef = useRef<number>(Date.now());
@@ -197,19 +257,19 @@ const Board: React.FC<BoardProps> = ({
       const interval = setInterval(renderBoard, 100);
       return () => clearInterval(interval);
     }
-  }, [gameState, analysisToggles, canvasSize, engineOverlay, hintMoves, rankedCandidates, externalRulers, suppressEndResultOverlay, imagesReady, assetsVersion, boardStyle, stoneStyle, previewMove, interactionDisabled, digitFont]);
+  }, [gameState, analysisToggles, canvasSize, dpr, engineOverlay, hintMoves, rankedCandidates, externalRulers, suppressEndResultOverlay, imagesReady, assetsVersion, boardStyle, stoneStyle, previewMove, interactionDisabled, digitFont]);
 
-  const boardLayout = (canvas: HTMLCanvasElement, boardSize: number) => {
+  const boardLayout = (logicalSize: number, boardSize: number) => {
     const m = externalRulers ? 0.5 : 1.5;
     const gridMargins = { x: [m, m], y: [m, m] }; // Symmetric: Left/Right, Bottom/Top
     const xGridSpaces = boardSize - 1 + gridMargins.x[0] + gridMargins.x[1];
     const yGridSpaces = boardSize - 1 + gridMargins.y[0] + gridMargins.y[1];
-    const raw = Math.min(canvas.width / xGridSpaces, canvas.height / yGridSpaces);
+    const raw = Math.min(logicalSize / xGridSpaces, logicalSize / yGridSpaces);
     const gridSize = externalRulers ? raw : Math.floor(raw);
     const boardWidth = xGridSpaces * gridSize;
     const boardHeight = yGridSpaces * gridSize;
-    const offsetX = Math.round((canvas.width - boardWidth) / 2);
-    const offsetY = Math.round((canvas.height - boardHeight) / 2);
+    const offsetX = Math.round((logicalSize - boardWidth) / 2);
+    const offsetY = Math.round((logicalSize - boardHeight) / 2);
     return { gridMargins, gridSize, boardWidth, boardHeight, offsetX, offsetY };
   };
 
@@ -235,10 +295,16 @@ const Board: React.FC<BoardProps> = ({
     if (!ctx) return;
 
     const boardSize = gameState.board_size[0];
-    const layout = boardLayout(canvas, boardSize);
+    const layout = boardLayout(canvasSize, boardSize);
     const palette = getBoardStylePalette(boardStyle);
 
+    if (typeof ctx.setTransform === 'function') {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+    }
     ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (typeof ctx.setTransform === 'function') {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
 
     // Background
     if (imagesRef.current.board) {
@@ -611,7 +677,7 @@ const Board: React.FC<BoardProps> = ({
 
       // Overlay
       ctx.fillStyle = "rgba(0, 0, 0, 0.6)";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillRect(0, 0, canvasSize, canvasSize);
 
       // Text
       ctx.fillStyle = "white";
@@ -713,12 +779,14 @@ const Board: React.FC<BoardProps> = ({
     const canvas = canvasRef.current;
     if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
+    const rectW = rect.width || canvasSize;
+    const rectH = rect.height || canvasSize;
+    const scaleX = canvasSize / rectW;
+    const scaleY = canvasSize / rectH;
     const x = (event.clientX - rect.left) * scaleX;
     const y = (event.clientY - rect.top) * scaleY;
     const boardSize = gameState.board_size[0];
-    const layout = boardLayout(canvas, boardSize);
+    const layout = boardLayout(canvasSize, boardSize);
     const relX = (x - layout.offsetX) / layout.gridSize - layout.gridMargins.x[0];
     const relY = (y - layout.offsetY) / layout.gridSize - layout.gridMargins.y[1];
     const gridX = Math.round(relX);
@@ -745,24 +813,9 @@ const Board: React.FC<BoardProps> = ({
     if (interactionDisabled) return;
     if (gameState.end_result) return;
     if (playerColor && gameState.player_to_move !== playerColor) return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
-    const x = (event.clientX - rect.left) * scaleX;
-    const y = (event.clientY - rect.top) * scaleY;
-
-    const boardSize = gameState.board_size[0];
-    const layout = boardLayout(canvas, boardSize);
-    const relX = (x - layout.offsetX) / layout.gridSize - layout.gridMargins.x[0];
-    const relY = (y - layout.offsetY) / layout.gridSize - layout.gridMargins.y[1];
-    const gridX = Math.round(relX);
-    const invertedY = Math.round(relY);
-    const gridY = boardSize - 1 - invertedY;
-
-    if (gridX >= 0 && gridX < boardSize && gridY >= 0 && gridY < boardSize) {
-      const action = resolveBoardIntersectionAction(gameState, gridX, gridY, Boolean(onNavigate));
+    const pos = canvasToGridPos(event);
+    if (pos) {
+      const action = resolveBoardIntersectionAction(gameState, pos.x, pos.y, Boolean(onNavigate));
       if (action.kind === 'move') {
         onMove(action.x, action.y);
       } else if (action.kind === 'navigate') {
@@ -770,6 +823,8 @@ const Board: React.FC<BoardProps> = ({
       }
     }
   };
+
+  const bufferSize = Math.round(canvasSize * dpr);
 
   return (
     <div
@@ -786,12 +841,14 @@ const Board: React.FC<BoardProps> = ({
       <canvas
         data-preview-coord={previewMove ? `${previewMove.x},${previewMove.y}` : undefined}
         ref={canvasRef}
-        width={canvasSize}
-        height={canvasSize}
+        width={bufferSize}
+        height={bufferSize}
         onClick={handleCanvasClick}
         onMouseMove={handleMouseMove}
         onMouseLeave={handleMouseLeave}
         style={{
+          width: `${canvasSize}px`,
+          height: `${canvasSize}px`,
           maxWidth: '100%',
           maxHeight: '100%',
           display: 'block',

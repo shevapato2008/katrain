@@ -1,3 +1,4 @@
+import { apiFetch } from '../utils/apiBase';
 // LED control API (UI-tolerant path). Coordinates are canonical (row=0 top,
 // col=0 left) — sent straight through; the backend LUT maps to chain indices.
 // Failures are surfaced via the return value but never thrown at the caller's
@@ -27,7 +28,7 @@ export interface LedResult {
 }
 
 async function post(path: string, body?: unknown): Promise<LedResult> {
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await apiFetch(`${API_BASE}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -50,7 +51,7 @@ export const LedAPI = {
     ack: 'OK' | 'WEAK' | 'ABSENT' | null;
     last_errors: string[];
   }> => {
-    const res = await fetch(`${API_BASE}/status`);
+    const res = await apiFetch(`${API_BASE}/status`);
     if (!res.ok) throw new Error(`led/status failed ${res.status}`);
     return res.json();
   },

@@ -43,10 +43,11 @@ function useMinuteClock(): Date {
  * 底部那三格(围棋在 `SmartBoardConsole` 里已经有了),L3 走 `VisionSyncOverlay` +
  * `PhysicalPlayStatusChip`。设置的入口在 Dock 里,顶栏再放一个是两个入口。
  */
-export function KioskTopbar({ identity, onHome, onAccount, homeBusy = false }: {
+export function KioskTopbar({ identity, onHome, onAccount, onCompanionShare, homeBusy = false }: {
   identity: ShellIdentity;
   onHome?: () => void;
   onAccount?: () => void;
+  onCompanionShare?: () => void;
   homeBusy?: boolean;
 }) {
   const { t, lang } = useMembershipI18n();
@@ -67,6 +68,16 @@ export function KioskTopbar({ identity, onHome, onAccount, homeBusy = false }: {
       <span className="kiosk-topbar__game">{kioskText(lang, 'go')}</span>
       <div className="kiosk-topbar__right">
         <div id="kiosk-topbar-actions" />
+        {onCompanionShare && (
+          <button
+            type="button"
+            className="kiosk-topbar__companion"
+            data-testid="kiosk-companion-share"
+            onClick={onCompanionShare}
+          >
+            大屏观看
+          </button>
+        )}
         {onHome && (
           <button
             type="button"

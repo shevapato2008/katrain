@@ -13,6 +13,7 @@ import { GoBoardSvg } from '../shell/GoBoardSvg';
 import { PlayerCardSurface } from '../shell/PlayerCardSurface';
 import { KioskPagebar } from '../shell/KioskPagebar';
 import '../../kiosk-shell/golaxy-spectator.css';
+import { apiFetch } from '../../utils/apiBase';
 
 type Snapshot = {
   session_id: string;
@@ -101,7 +102,7 @@ export default function PvpSpectatorPage() {
       setView({ scope, phase: 'syncing', snapshot: previous });
       const isCurrent = () => active && request === sequence;
       try {
-        const response = await fetch(`/api/pvp/spectate/${encodeURIComponent(sessionId)}`, {
+        const response = await apiFetch(`/api/pvp/spectate/${encodeURIComponent(sessionId)}`, {
           method: 'GET', credentials: 'same-origin', signal: controller.signal,
           headers: token ? { Authorization: `Bearer ${token}` } : undefined,
         });

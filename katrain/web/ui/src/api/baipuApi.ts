@@ -20,6 +20,7 @@
 // not itself race-proof for a synchronous first-paint read).
 
 import { getCurrentKioskActivityStorage, type KioskActivityStorage } from '../kiosk/storage/kioskActivityStorage';
+import { apiFetch } from '../utils/apiBase';
 
 const API_BASE = '/api/v1/baipu';
 
@@ -111,7 +112,7 @@ export const BAIPU_MODE_TIMEOUT_MS = 3000;
 
 export const BaipuAPI = {
   load: async (req: { sgf?: string; kifu_id?: number }): Promise<BaipuLoadResponse> => {
-    const response = await fetch(`${API_BASE}/load`, {
+    const response = await apiFetch(`${API_BASE}/load`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(req),
@@ -132,7 +133,7 @@ export const BaipuAPI = {
   }): Promise<BaipuCaptureOutcome> => {
     let response: Response;
     try {
-      response = await fetch(`${API_BASE}/capture`, {
+      response = await apiFetch(`${API_BASE}/capture`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(req),
@@ -181,7 +182,7 @@ export const BaipuAPI = {
     });
     const asked = (async (): Promise<BaipuMode> => {
       try {
-        const response = await fetch(`${API_BASE}/mode`, { signal: controller.signal });
+        const response = await apiFetch(`${API_BASE}/mode`, { signal: controller.signal });
         if (!response.ok) return { collect: false };
         const body = await response.json().catch(() => null);
         return { collect: body?.collect === true };

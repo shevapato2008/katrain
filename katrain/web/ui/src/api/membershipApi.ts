@@ -1,5 +1,6 @@
 import { ApiError, authHeaders } from '../api';
 import type { BillingOrder, BillingQuote, BillingQuoteRequest, CreateBillingOrder, CreatePositionAnalysis, MembershipCatalog, MembershipUsage, PositionAnalysis } from '../features/membership/types';
+import { apiFetch } from '../utils/apiBase';
 
 async function request<T>(
   path: string,
@@ -9,7 +10,7 @@ async function request<T>(
   timeoutMs = 15_000,
 ): Promise<T> {
   const run = async (effectiveSignal?: AbortSignal): Promise<T> => {
-    const response = await fetch(path, {
+    const response = await apiFetch(path, {
       method: payload === undefined ? 'GET' : 'POST',
       headers: { ...authHeaders(token), ...(payload === undefined ? {} : { 'Content-Type': 'application/json' }) },
       credentials: 'same-origin', cache: 'no-store', signal: effectiveSignal,

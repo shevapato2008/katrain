@@ -1,6 +1,7 @@
 import { createContext, useContext, useState, useEffect, useCallback, useRef, type ReactNode } from 'react';
 import { API, ApiError, type AuthToken, type PhoneLoginRequest, type PhoneRegisterRequest, type PhoneContinueRequest, type PhoneRegisterToken } from '../api';
 import { setKioskIdentity } from '../kiosk/storage/kioskActivityStorage';
+import { apiFetch } from '../utils/apiBase';
 
 // Define User type matching backend response
 interface User {
@@ -93,7 +94,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
             }, 8000);
         });
         const probe = async () => {
-            let response = await fetch('/api/v1/auth/me', {
+            let response = await apiFetch('/api/v1/auth/me', {
                 headers: stored ? { Authorization: `Bearer ${stored}` } : undefined,
                 signal: controller.signal,
             });
@@ -104,7 +105,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
                 localStorage.removeItem('token');
                 setToken(null);
                 usedToken = null;
-                response = await fetch('/api/v1/auth/me', { signal: controller.signal });
+                response = await apiFetch('/api/v1/auth/me', { signal: controller.signal });
                 if (!current()) return;
             }
             if (response.ok) {
@@ -152,7 +153,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
         };
         try {
             assertCurrent();
-            const response = await fetch('/api/v1/auth/login', {
+            const response = await apiFetch('/api/v1/auth/login', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ username, password }),
@@ -162,7 +163,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
             const data = await response.json();
             assertCurrent();
             const newToken = data.access_token;
-            const meRes = await fetch('/api/v1/auth/me', {
+            const meRes = await apiFetch('/api/v1/auth/me', {
                 headers: { Authorization: `Bearer ${newToken}` },
                 signal,
             });
@@ -204,7 +205,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
             assertCurrent();
             const candidate = await candidateRequest(controller.signal);
             assertCurrent();
-            const response = await fetch('/api/v1/auth/me', {
+            const response = await apiFetch('/api/v1/auth/me', {
                 headers: { Authorization: `Bearer ${candidate.access_token}` }, signal: controller.signal,
             });
             if (!response.ok) throw new ApiError(response.status, 'Cannot confirm account', { code: 'identity_changed' });

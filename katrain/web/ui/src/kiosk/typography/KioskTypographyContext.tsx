@@ -1,4 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { apiFetch } from '../../utils/apiBase';
+import { isCompanionRuntime } from '../../companion/companionSync';
 
 export type KioskChineseFont = 'wenkai' | 'kaiti' | 'lishu' | 'heiti';
 export type KioskFontSize = 'large' | 'medium' | 'small';
@@ -23,7 +25,7 @@ function isPreference(value: unknown): value is TypographyPreference {
 }
 
 async function readPreference(): Promise<TypographyPreference> {
-  const response = await fetch(ENDPOINT);
+  const response = await apiFetch(ENDPOINT);
   if (!response.ok) throw new Error(`GET typography: ${response.status}`);
   const value: unknown = await response.json();
   if (!isPreference(value)) throw new Error('Invalid typography preference');
@@ -31,7 +33,8 @@ async function readPreference(): Promise<TypographyPreference> {
 }
 
 async function writePreference(value: TypographyPreference): Promise<void> {
-  const response = await fetch(ENDPOINT, {
+  if (isCompanionRuntime()) return;
+  const response = await apiFetch(ENDPOINT, {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value),
   });
   if (!response.ok) throw new Error(`PUT typography: ${response.status}`);
@@ -74,7 +77,7 @@ export function KioskTypographyProvider({ children, language, deviceFont }: { ch
         setReadFailed(false);
       }
     }).catch(() => {
-      if (active) {
+      if (active && !isCompanionRuntime()) {
         setReadFailed(true);
         setError('字体设置暂时无法读取；当前使用默认值。');
       }
@@ -83,6 +86,7 @@ export function KioskTypographyProvider({ children, language, deviceFont }: { ch
   }, []);
 
   const enqueueSave = useCallback((value: TypographyPreference) => {
+    if (isCompanionRuntime()) return;
     setSaving(true);
     saveQueue.current = saveQueue.current.catch(() => undefined).then(async () => {
       try {

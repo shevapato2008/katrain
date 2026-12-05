@@ -42,7 +42,13 @@ export const LAUNCHER_REGISTER_URL = `${LAUNCHER_URL}?logout=1&authmode=register
 export const isStrictBoxKiosk =
   __KIOSK_2D_ONLY__ && import.meta.env.VITE_BOX_SSO_STRICT === 'true';
 
+import { isCompanionRuntime } from '../../companion/companionSync';
+
 /** 整页导航。目标是另一个源上的应用,`navigate()` 到不了。 */
 export function leaveToLauncher(url: string = LAUNCHER_URL): void {
+  if (isCompanionRuntime()) {
+    window.location.assign('/kiosk/play?companion=1');
+    return;
+  }
   window.location.assign(url);
 }

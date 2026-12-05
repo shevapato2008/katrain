@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { i18n } from '../i18n';
 import { isStrictBoxKiosk } from '../kiosk/shell/boxUrls';
+import { isCompanionRuntime } from '../companion/companionSync';
 import {
   type BoardStyleId,
   type ChineseFontId,
@@ -16,6 +17,7 @@ import {
   subscribeAudioPref,
   writeStoneSoundPref,
 } from '../utils/audioPrefs';
+import { apiFetch } from '../utils/apiBase';
 
 export type DeviceAppearance = {
   language: 'zh' | 'zh-TW' | 'en' | 'ja' | 'ko';
@@ -165,9 +167,10 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     } catch {
       // Ignore storage errors
     }
+    if (isCompanionRuntime()) return;
     try {
       if (typeof fetch === 'function') {
-        void fetch('/api/v1/kiosk-preferences/typography', {
+        void apiFetch('/api/v1/kiosk-preferences/typography', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(nextTypography),
@@ -199,7 +202,7 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setAppearanceLoading(true);
     void (async () => {
       try {
-        const response = await fetch('/api/v1/kiosk-preferences/device', { cache: 'no-store', signal: abort.signal });
+        const response = await apiFetch('/api/v1/kiosk-preferences/device', { cache: 'no-store', signal: abort.signal });
         if (!response.ok) throw new Error('Device appearance unavailable');
         const value: unknown = await response.json();
         if (!isAppearance(value)) throw new Error('Invalid device appearance');

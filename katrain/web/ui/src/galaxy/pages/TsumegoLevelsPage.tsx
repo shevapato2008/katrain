@@ -28,6 +28,7 @@ import { useSettings } from '../../context/SettingsContext';
 import { useAuth } from '../../context/AuthContext';
 import { useTranslation } from '../../hooks/useTranslation';
 import ContentPageHeader from '../components/layout/ContentPageHeader';
+import { apiFetch } from '../../utils/apiBase';
 
 interface LevelInfo {
   level: string;
@@ -65,7 +66,7 @@ const TsumegoLevelsPage = () => {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    fetch('/api/v1/tsumego/levels')
+    apiFetch('/api/v1/tsumego/levels')
       .then(res => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.json();

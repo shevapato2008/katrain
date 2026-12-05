@@ -1,3 +1,5 @@
+import { isPrimaryBoxPort8081, sanitizeApiBasePrefix } from '../companion/companionSync';
+
 /**
  * 构造带凭据的 WebSocket URL。
  *
@@ -23,9 +25,18 @@
  * 反而会让服务端拿它去验签然后失败。
  */
 export function websocketUrl(path: string, token?: string | null): string {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const base = `${protocol}//${window.location.host}${path}`;
-    return token ? `${base}?token=${encodeURIComponent(token)}` : base;
+    const normalized = path.startsWith('/') ? path : `/${path}`;
+    let base: string;
+    if (isPrimaryBoxPort8081() && normalized.startsWith('/ws/companion/')) {
+        base = `ws://127.0.0.1:8095${normalized}`;
+    } else {
+        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const prefix = sanitizeApiBasePrefix((window as { __SMARTBOX_API_BASE__?: unknown }).__SMARTBOX_API_BASE__);
+        base = `${protocol}//${window.location.host}${prefix}${normalized}`;
+    }
+    if (!token) return base;
+    const sep = base.includes('?') ? '&' : '?';
+    return `${base}${sep}token=${encodeURIComponent(token)}`;
 }
 
 /** 服务端在拒绝凭据时用的 close code（RFC 6455 的 policy violation）。 */

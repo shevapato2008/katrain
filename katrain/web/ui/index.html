@@ -3,6 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/png" href="/favicon-badge.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>智星盒 · 围棋</title>
     <script>
@@ -25,32 +26,42 @@
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
-    <!-- SBC kiosk 触屏键盘:仅在 /kiosk 路由加载,桌面/服务器版(galaxy)不受影响 -->
+    <!-- SBC kiosk 触屏键盘:仅在 /kiosk 路由加载,桌面/服务器版(galaxy)与伴侣大屏模式不受影响 -->
     <script>
-      if (location.pathname.indexOf('/kiosk') === 0) {
-        if (!window.__smartboxStrictKiosk) document.documentElement.lang = 'zh-CN';
-        var kbCss = document.createElement('link');
-        kbCss.rel = 'stylesheet'; kbCss.href = '/smartkeyboard.css?v=kbd9';
-        document.head.appendChild(kbCss);
-        function loadScript(src, next) {
-          var s = document.createElement('script');
-          s.src = src;
-          if (next) s.onload = next;
-          document.body.appendChild(s);
+      (function () {
+        var hasQueryCompanion = /[?&]companion=(?:1|true)\b/.test(location.search);
+        if (hasQueryCompanion) {
+          try { sessionStorage.setItem('smartbox_companion', '1'); } catch (_) {}
         }
-        function loadKioskKeyboard() {
-          loadScript('/pinyin-ime.js?v=kbd9', function () {
-            loadScript('/pinyin-compose.js?v=kbd9', function () {
-              loadScript('/smartkeyboard.js?v=kbd9');
+        var isCompanion = !!window.__SMARTBOX_COMPANION__ || hasQueryCompanion;
+        if (!isCompanion) {
+          try { isCompanion = sessionStorage.getItem('smartbox_companion') === '1'; } catch (_) {}
+        }
+        if (location.pathname.indexOf('/kiosk') === 0 && !isCompanion) {
+          if (!window.__smartboxStrictKiosk) document.documentElement.lang = 'zh-CN';
+          var kbCss = document.createElement('link');
+          kbCss.rel = 'stylesheet'; kbCss.href = '/smartkeyboard.css?v=kbd9';
+          document.head.appendChild(kbCss);
+          function loadScript(src, next) {
+            var s = document.createElement('script');
+            s.src = src;
+            if (next) s.onload = next;
+            document.body.appendChild(s);
+          }
+          function loadKioskKeyboard() {
+            loadScript('/pinyin-ime.js?v=kbd9', function () {
+              loadScript('/pinyin-compose.js?v=kbd9', function () {
+                loadScript('/smartkeyboard.js?v=kbd9');
+              });
             });
-          });
+          }
+          if (document.readyState === 'complete') {
+            setTimeout(loadKioskKeyboard, 0);
+          } else {
+            window.addEventListener('load', loadKioskKeyboard, { once: true });
+          }
         }
-        if (document.readyState === 'complete') {
-          setTimeout(loadKioskKeyboard, 0);
-        } else {
-          window.addEventListener('load', loadKioskKeyboard, { once: true });
-        }
-      }
+      })();
     </script>
   </body>
 </html>

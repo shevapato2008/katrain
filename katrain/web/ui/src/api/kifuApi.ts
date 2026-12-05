@@ -2,6 +2,7 @@
 
 import type { KifuAlbumListResponse, KifuAlbumDetail, KifuAnalysisDetail } from '../types/kifu';
 import { ApiError } from '../api';
+import { apiFetch } from '../utils/apiBase';
 
 const API_BASE = '/api/v1/kifu';
 const previews = new Map<string, { detail: KifuAlbumDetail; expires: number }>();
@@ -15,7 +16,7 @@ async function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> {
   const url = `${API_BASE}${path}`;
   const initial = typeof window !== 'undefined' ? window.__kifuListRequest : undefined;
   if (initial?.path === url) delete window.__kifuListRequest;
-  const response = initial?.path === url ? (await initial.response).clone() : await fetch(url, { signal });
+  const response = initial?.path === url ? (await initial.response).clone() : await apiFetch(url, { signal });
   signal?.throwIfAborted();
   if (!response.ok) {
     const body = await response.text();

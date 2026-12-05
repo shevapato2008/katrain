@@ -2,6 +2,7 @@ import { uiMessage, renderUiMessage, type UiMessage } from '../kiosk/utils/uiMes
 import { useTranslation } from './useTranslation';
 import { useState, useEffect, useLayoutEffect, useCallback, useRef, type SetStateAction } from 'react';
 import { API, isSessionGoneResponse, verifiedSpectatorCount, type EndGameResponse, type GameState, type PhysicalEngineErrorState, type PlatformClockState, type VisionRecoveryIdentity, type RecoveryRefreshResult } from '../api';
+import { clearActiveGameSync, getCompanionClientId, setActiveGameSync } from '../companion/companionSync';
 import { websocketUrl, WS_POLICY_VIOLATION, WS_SESSION_GONE_REASON, SESSION_GONE_MESSAGE } from '../utils/websocketUrl';
 import { readAudioPref } from '../utils/audioPrefs';
 import { requestFailureKind } from '../utils/requestFailure';
@@ -24,6 +25,7 @@ interface CountRequestData {
 
 interface UseGameSessionOptions {
     token?: string;  // Auth token for multiplayer games
+    localClientId?: string;  // Companion/kiosk origin client id for echo suppression & seq headers
     centralRoom?: boolean;  // Kiosk box room: a 503 or WS 1013 means the central mirror is unavailable
     deferMoveSoundUntilPaint?: boolean;  // Kiosk: wait for the visible canvas to acknowledge the node
     onGameEnd?: (data: GameEndData) => void;  // Callback when game ends
@@ -35,13 +37,15 @@ interface UseGameSessionOptions {
 type QueuedSound = { sound: string; afterNodeId: number };
 
 export const useGameSession = (options: UseGameSessionOptions = {}) => {
-    const { token, centralRoom = false, deferMoveSoundUntilPaint = false, onGameEnd, onCountRequest, onCountRejected, onCountTimeout } = options;
+    const { token, localClientId, centralRoom = false, deferMoveSoundUntilPaint = false, onGameEnd, onCountRequest, onCountRejected, onCountTimeout } = options;
+    const effectiveClientId = localClientId || getCompanionClientId();
     const [sessionId, commitSessionId] = useState<string | null>(null);
     const [gameState, commitGameState] = useState<GameState | null>(null);
     const sessionIdRef = useRef<string | null>(null);
     const gameStateRef = useRef<GameState | null>(null);
     const receiveGenerationRef = useRef(0);
     const bindingGenerationRef = useRef(0);
+    const suppressedOriginNodesRef = useRef<Set<string>>(new Set());
     // These refs advance at acceptance, before React can batch a render/effect.
     // Recovery GETs must not overwrite a newer move, undo, or direct state update.
     const setSessionId = useCallback((action: SetStateAction<string | null>) => {
@@ -57,9 +61,21 @@ export const useGameSession = (options: UseGameSessionOptions = {}) => {
         const next = typeof action === 'function' ? action(gameStateRef.current) : action;
         receiveGenerationRef.current += 1;
         if (next?.game_id !== gameStateRef.current?.game_id) bindingGenerationRef.current += 1;
+        if (next?.game_id && typeof next.current_node_id === 'number') {
+            const nodeKey = `${next.game_id}:${next.current_node_id}`;
+            if (next.origin_client_id && next.origin_client_id === effectiveClientId) {
+                suppressedOriginNodesRef.current.add(nodeKey);
+                if (suppressedOriginNodesRef.current.size > 32) {
+                    const first = suppressedOriginNodesRef.current.values().next().value;
+                    if (first !== undefined) suppressedOriginNodesRef.current.delete(first);
+                }
+            } else {
+                suppressedOriginNodesRef.current.delete(nodeKey);
+            }
+        }
         gameStateRef.current = next;
         commitGameState(next);
-    }, []);
+    }, [effectiveClientId]);
     const { t } = useTranslation();
     const [error, setError] = useState<UiMessage | string | null>(null);
     // 断线是持续状态，与一次性操作失败分开；保留 error 的既有文案供其它调用方使用。
@@ -148,11 +164,19 @@ export const useGameSession = (options: UseGameSessionOptions = {}) => {
         }
         const next = soundQueueRef.current[0];
         if (!next) return;
+        const currentKey = gameStateRef.current?.game_id ? `${gameStateRef.current.game_id}:${next.afterNodeId}` : null;
+        if (currentKey && suppressedOriginNodesRef.current.has(currentKey)) {
+            soundQueueRef.current.shift();
+            flushQueuedSounds();
+            return;
+        }
 
         const finishPlayback = () => {
             if (soundQueueRef.current[0] === next) {
                 soundQueueRef.current.shift();
-                if (next.afterNodeId === committedNodeRef.current
+                const finishKey = gameStateRef.current?.game_id ? `${gameStateRef.current.game_id}:${next.afterNodeId}` : null;
+                const suppressed = !!(finishKey && suppressedOriginNodesRef.current.has(finishKey));
+                if (!suppressed && next.afterNodeId === committedNodeRef.current
                     && (!deferMoveSoundUntilPaint || next.afterNodeId === paintedNodeRef.current)) {
                     playSound(next.sound);
                 }
@@ -201,6 +225,25 @@ export const useGameSession = (options: UseGameSessionOptions = {}) => {
     }, [gameState]);
 
     useEffect(() => {
+        if (!sessionId) return;
+        setActiveGameSync({
+            sessionId,
+            clientId: effectiveClientId,
+            gameId: gameState?.game_id,
+            seq: gameState?.seq,
+            onConflictState: (state) => {
+                if (state && typeof state === 'object') {
+                    setGameState(state as GameState);
+                    setError(null);
+                }
+            },
+        });
+        return () => {
+            clearActiveGameSync(sessionId);
+        };
+    }, [sessionId, effectiveClientId, gameState?.game_id, gameState?.seq, setGameState]);
+
+    useEffect(() => {
         if (sessionId) {
             let disposed = false;
             let ownedWs: WebSocket | null = null;
@@ -246,7 +289,13 @@ export const useGameSession = (options: UseGameSessionOptions = {}) => {
                             // Lightweight update for spectator count only (doesn't reset timers)
                             setGameState(prev => prev ? { ...prev, sockets_count: msg.count, spectator_count: verifiedSpectatorCount(msg.spectator_count) } : prev);
                         } else if (msg.type === 'sound') {
+                            const msgOrigin = msg.origin_client_id ?? msg.data?.origin_client_id;
+                            if (msgOrigin && msgOrigin === effectiveClientId) return;
                             if (typeof msg.data.after_node_id === 'number') {
+                                const nodeKey = gameStateRef.current?.game_id
+                                    ? `${gameStateRef.current.game_id}:${msg.data.after_node_id}`
+                                    : null;
+                                if (nodeKey && suppressedOriginNodesRef.current.has(nodeKey)) return;
                                 soundQueueRef.current.push({
                                     sound: msg.data.sound,
                                     afterNodeId: msg.data.after_node_id,
@@ -383,7 +432,7 @@ export const useGameSession = (options: UseGameSessionOptions = {}) => {
                 ownedWs?.close();
             };
         }
-    }, [sessionId, token, centralRoom, retryEpoch, playSound, clearQueuedSounds, flushQueuedSounds]);
+    }, [sessionId, token, centralRoom, retryEpoch, effectiveClientId, playSound, clearQueuedSounds, flushQueuedSounds]);
 
     const refreshStateForRecovery = useCallback(async (verified: VisionRecoveryIdentity): Promise<RecoveryRefreshResult> => {
         const expectedSession = sessionIdRef.current;
@@ -420,15 +469,47 @@ export const useGameSession = (options: UseGameSessionOptions = {}) => {
         setRetryEpoch((current) => current + 1);
     }, [sessionId]);
 
+    const recoverSeqConflict = useCallback(async (err: unknown): Promise<boolean> => {
+        if (typeof err !== 'object' || err === null || (err as { status?: unknown }).status !== 409 || (err as { detail?: unknown }).detail !== 'seq_conflict') {
+            return false;
+        }
+        const conflictState = (err as { conflictState?: GameState }).conflictState;
+        if (conflictState) {
+            setGameState(conflictState);
+            setError(null);
+            return true;
+        }
+        if (sessionId) {
+            try {
+                const fresh = await API.getState(sessionId, token);
+                setGameState(fresh.state);
+                setError(null);
+            } catch {
+                // Keep existing state if fallback refresh fails
+            }
+        }
+        return true;
+    }, [sessionId, token, setGameState]);
+
     const onMove = useCallback(async (x: number, y: number) => {
         if (!sessionId) return;
-        await API.playMove(sessionId, { x, y }, token);
-    }, [sessionId, token]);
+        try {
+            await API.playMove(sessionId, { x, y }, token);
+        } catch (err) {
+            if (await recoverSeqConflict(err)) return;
+            throw err;
+        }
+    }, [sessionId, token, recoverSeqConflict]);
 
     const onNavigate = useCallback(async (nodeId: number) => {
         if (!sessionId) return;
-        await API.navigate(sessionId, nodeId, token);
-    }, [sessionId, token]);
+        try {
+            await API.navigate(sessionId, nodeId, token);
+        } catch (err) {
+            if (await recoverSeqConflict(err)) return;
+            throw err;
+        }
+    }, [sessionId, token, recoverSeqConflict]);
 
     const handleAction = useCallback(async (action: string, opts?: { color?: 'B' | 'W' }) => {
         if (!sessionId) return;
@@ -472,6 +553,9 @@ export const useGameSession = (options: UseGameSessionOptions = {}) => {
                 setGameState(result.state);
             }
         } catch (e) {
+            if (await recoverSeqConflict(e)) {
+                return;
+            }
             console.error(e);
             if (isSessionGone(e)) {
                 // 同一个信号的第三条来路。**不能**把 e.message 放进 error:那正是
@@ -484,7 +568,7 @@ export const useGameSession = (options: UseGameSessionOptions = {}) => {
             setError(message);
             throw e;
         }
-    }, [sessionId, token]);
+    }, [sessionId, token, recoverSeqConflict]);
 
     const clearError = useCallback(() => setError(null), []);
 

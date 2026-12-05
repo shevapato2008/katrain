@@ -1,4 +1,5 @@
 import type { TopMove } from '../types/live';
+import { apiFetch } from '../utils/apiBase';
 
 export type ReportType = 'normal' | 'deep';
 export type KnownReportStatus = 'authorizing' | 'pending' | 'running' | 'completed' | 'failed';
@@ -84,7 +85,7 @@ export interface ReportTaskMove {
  * (实测：复盘列表因此恒显示「本机 0 局」，而接口本身 200、云端有 21 局)。
  */
 async function authFetch<T>(path: string, token: string | null | undefined, options?: RequestInit): Promise<T> {
-  const response = await fetch(path, {
+  const response = await apiFetch(path, {
     ...options,
     headers: {
       'Content-Type': 'application/json',

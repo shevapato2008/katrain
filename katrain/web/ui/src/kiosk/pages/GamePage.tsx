@@ -19,6 +19,7 @@ import { useLobbyTerritory } from '../hooks/useLobbyTerritory';
 import LocalConfirmGame from '../components/game/LocalConfirmGame';
 import { useLocalMoveConfirmation } from '../hooks/useLocalMoveConfirmation';
 import { KioskPagebar } from '../shell/KioskPagebar';
+import { useCompanion } from '../../companion/CompanionContext';
 import { colsFor, rowsFor } from '../shell/goBoard';
 import KioskResultBadge from '../components/game/KioskResultBadge';
 import RecalibrationModal from '../components/game/RecalibrationModal';
@@ -51,6 +52,7 @@ import { isStrictBoxKiosk } from '../shell/boxUrls';
 import { usePaidPlayPosition } from '../../features/analysis/usePaidPlayPosition';
 import { KIOSK_HINT_LIMIT, legacyKioskCandidates, platformKioskCandidates } from '../../features/analysis/kioskCandidates';
 import { ConsumptionQuoteDialog } from '../../features/membership/ConsumptionQuoteDialog';
+import { apiFetch } from '../../utils/apiBase';
 
 type EngineAnalysisKind = 'area' | 'options' | 'judge' | 'variation';
 type EngineTerritoryResult = { ownership: OwnershipPoint[]; winrate: number; delta: number };
@@ -217,7 +219,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
     let cancelled = false;
     setCentralUserId(null);
     setCountIdentityError(false);
-    fetch('/api/pvp/identity', { headers: token ? { Authorization: `Bearer ${token}` } : undefined, credentials: 'same-origin' })
+    apiFetch('/api/pvp/identity', { headers: token ? { Authorization: `Bearer ${token}` } : undefined, credentials: 'same-origin' })
       .then((response) => { if (!response.ok) throw new Error('identity unavailable'); return response.json(); })
       .then((data: unknown) => {
         const id = data && typeof data === 'object' ? (data as Record<string, unknown>).user_id : null;
@@ -464,11 +466,14 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
   if (physicalSession.sessionId === sessionId && physicalPlay && visionStatus.poseLocked && !poseEverLocked) {
     setPhysicalSession({ ...physicalSession, poseEverLocked: true });
   }
+  const { isCompanion } = useCompanion();
   const geometry = useOptionalGeometry();
   const visionSync = useVisionSync(
     physicalPlay && visionLoaded !== false ? sessionId ?? null : null,
     geometry?.completeRecalibration,
     session.gameState?.game_id,
+    true,
+    { manageBinding: !isCompanion },
   );
   const hintConfirming = physicalPlay && visionSync.latestEvent?.type === 'move_pending';
   const confirmationRef = useRef({ active: false, epoch: 0 });
@@ -592,7 +597,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
         else await API.readyLocalGame(sessionId, confirmationGame.game_id, 'screen', token ?? undefined);
       }
       try {
-        if (physicalPlay && request.action === 'move') {
+        if (physicalPlay && request.action === 'move' && !isCompanion) {
           // A ready same-game bind preserves its reference and clock, and clears
           // the interrupted window's unavailable result before a new confirmation.
           await API.visionBind(sessionId);
@@ -1200,6 +1205,9 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
       await session.onMove(x, y);
       setAiPlacementStatus(null);
     } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && e.detail === 'seq_conflict') {
+        return;
+      }
       if (onlineGame) {
         setOnlineMoveError(lobbyGame ? 'lobby' : e instanceof ApiError && e.status === 409
           ? 'conflict'

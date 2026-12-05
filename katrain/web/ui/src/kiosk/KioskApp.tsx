@@ -31,12 +31,13 @@ import '../kiosk-shell/game-redesign.css';
 import '../kiosk-shell/dialog-typography.css';
 import '../companion/companion.css';
 
-import { lazy, Suspense, useEffect, useState } from 'react';
-import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { ThemeProvider, CssBaseline } from '@mui/material';
 import { kioskTheme } from './theme';
 import { KioskTypographyProvider, useKioskTypography } from './typography/KioskTypographyContext';
 import { CompanionProvider, useCompanion, type CompanionFontScale, type CompanionModeId } from '../companion/CompanionContext';
+import { isPrimaryBoxPort8081 } from '../companion/companionSync';
 import { installKioskTextSizing } from './typography/applyTextSizing';
 import { accessAllowed, kioskAccessPolicy } from '../components/auth/accessPolicy';
 import { useAuth } from '../context/AuthContext';
@@ -296,7 +297,7 @@ function CompanionChrome({
             {wsConnected ? ' · 已同步' : ''}
           </span>
         </div>
-        <div className="companion-toolbar__group" role="group" aria-label="适老字号">
+        <div className="companion-toolbar__group companion-toolbar__fonts" role="group" aria-label="适老字号">
           {FONT_SCALES.map(({ scale, label }) => (
             <button
               key={scale}
@@ -332,6 +333,70 @@ function CompanionChrome({
       )}
     </>
   );
+}
+
+const LANDING_ROUTES = new Set(['/', '/kiosk', '/kiosk/', '/kiosk/play', '/kiosk/play/']);
+
+export function CompanionSurfaceSync() {
+  const { isCompanion, clientId, activeSurface } = useCompanion();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const baselineSeqRef = useRef<number | null>(null);
+  const lastAppliedSeqRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const seq = activeSurface.surface_seq;
+    const targetRoute = activeSurface.route;
+    if (!seq || seq <= 0 || !targetRoute || !targetRoute.startsWith('/kiosk/')) {
+      return;
+    }
+    const buildTargetUrl = (route: string) => {
+      if (!isCompanion) return route;
+      const params = new URLSearchParams(location.search);
+      params.set('companion', '1');
+      return `${route}?${params.toString()}`;
+    };
+
+    if (baselineSeqRef.current === null) {
+      baselineSeqRef.current = seq;
+      lastAppliedSeqRef.current = seq;
+      if (isCompanion && LANDING_ROUTES.has(location.pathname) && targetRoute !== location.pathname) {
+        navigate(buildTargetUrl(targetRoute), { replace: true });
+      }
+      return;
+    }
+
+    if (lastAppliedSeqRef.current === seq) return;
+    lastAppliedSeqRef.current = seq;
+
+    if (activeSurface.origin_client_id && activeSurface.origin_client_id === clientId) {
+      return;
+    }
+    if (targetRoute === location.pathname) {
+      return;
+    }
+
+    if (isCompanion) {
+      navigate(buildTargetUrl(targetRoute));
+    } else if (
+      isPrimaryBoxPort8081() &&
+      (activeSurface.intent === 'game_start' || activeSurface.intent === 'mode_switch')
+    ) {
+      navigate(buildTargetUrl(targetRoute));
+    }
+  }, [
+    activeSurface.surface_seq,
+    activeSurface.route,
+    activeSurface.origin_client_id,
+    activeSurface.intent,
+    clientId,
+    isCompanion,
+    location.pathname,
+    location.search,
+    navigate,
+  ]);
+
+  return null;
 }
 
 function KioskAppContent() {
@@ -416,6 +481,7 @@ function KioskAppContent() {
     <KioskTypographyProvider language={language} deviceFont={isStrictBoxKiosk && deviceAppearance ? DEVICE_UI_FONT[deviceAppearance.font] : undefined}>
       <ThemeProvider theme={kioskTheme}>
         <CssBaseline />
+        <CompanionSurfaceSync />
         <CompanionChrome onGoReady={refreshAppearance} goAvailable />
         {isStrictBoxKiosk && appearanceError && <aside className="kiosk-appearance-refresh" role="alert">
           {kioskText(language, 'settingsError')} <button disabled={appearanceLoading} onClick={refreshAppearance}>{kioskText(language, 'retry')}</button>

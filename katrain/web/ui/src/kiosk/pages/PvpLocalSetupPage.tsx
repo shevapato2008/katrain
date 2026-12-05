@@ -26,6 +26,7 @@ import { useAuth } from '../../context/AuthContext';
 import { writeActiveSession } from '../utils/activeSession';
 import { Icon } from '../shell/icons';
 import { emphasized } from '../components/setup/emphasized';
+import { useCompanion } from '../../companion/CompanionContext';
 
 /**
  * 屏 04 本地对局 · 开局设置(`sample-go/shots/04-setup-local.png`,L2 布局 A)。
@@ -67,6 +68,7 @@ const PvpLocalSetupPage = () => {
   const location = useLocation();
   const { t } = useTranslation();
   const { token } = useAuth();
+  const { updateSurface } = useCompanion();
   const { isVisionEnabled, loaded: visionLoaded } = useVision();
   const geometry = useGeometry();
   const { preflight } = geometry;
@@ -240,6 +242,12 @@ const PvpLocalSetupPage = () => {
         onBoard: intent.onBoard,
       });
       published = true;
+      void updateSurface({
+        mode: 'go',
+        route: `/kiosk/play/pvp/local/game/${session_id}`,
+        session_id,
+        intent: 'game_start',
+      });
       navigate(`/kiosk/play/pvp/local/game/${session_id}`, { state: intent.backState });
     } catch (e) {
       if (current()) setError(checkingBoard

@@ -5,7 +5,7 @@ import { resolveApiUrl, apiFetch } from '../utils/apiBase';
 import { websocketUrl } from '../utils/websocketUrl';
 import { CompanionProvider, useCompanion } from './CompanionContext';
 import { SettingsProvider } from '../context/SettingsContext';
-import KioskApp from '../kiosk/KioskApp';
+import KioskApp, { CompanionSurfaceSync } from '../kiosk/KioskApp';
 import { KioskTypographyProvider, useKioskTypography } from '../kiosk/typography/KioskTypographyContext';
 import { TutorialReadAPI } from '../api/tutorialApi';
 import OgsCourseVideoPage from '../kiosk/pages/OgsCourseVideoPage';
@@ -379,7 +379,11 @@ describe('Single-source companion frontend', () => {
       return new Response('{}', { status: 200 });
     });
 
-    render(<CompanionShareModal open onClose={() => {}} />);
+    render(
+      <MemoryRouter>
+        <CompanionShareModal open onClose={() => {}} />
+      </MemoryRouter>,
+    );
     expect(await screen.findByText(/192\.168\.1\.10:8095\/companion\/pair\?t=code123/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '开启临时热点' }));
     await waitFor(() => {
@@ -483,6 +487,131 @@ describe('Single-source companion frontend', () => {
     expect(fetchMock).toHaveBeenCalledWith(
       'http://127.0.0.1:8095/api/companion/qr',
       expect.objectContaining({ credentials: 'include' }),
+    );
+  });
+
+  it('auto-joins active game surface on companion landing and follows peer game_start events', async () => {
+    (window as { __SMARTBOX_COMPANION__?: unknown }).__SMARTBOX_COMPANION__ = true;
+    overrideSettingsReturn = {
+      language: 'cn',
+      setLanguage: vi.fn(),
+      deviceAppearance: { language: 'zh', font: 'wenkai' },
+      appearanceLoading: false,
+      appearanceError: false,
+      refreshAppearance: vi.fn(),
+    };
+    const sockets: Array<{ onopen?: () => void; onmessage?: (e: { data: string }) => void; close: () => void; send: () => void }> = [];
+    vi.stubGlobal('WebSocket', class {
+      onopen?: () => void;
+      onmessage?: (e: { data: string }) => void;
+      close() {}
+      send() {}
+      constructor() {
+        sockets.push(this);
+      }
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/companion/surface')) {
+        return new Response(JSON.stringify({
+          mode: 'go',
+          route: '/kiosk/play/ai/game/box-active-99',
+          session_id: 'box-active-99',
+          surface_seq: 4,
+          intent: 'sync_focus',
+          origin_client_id: 'box-primary',
+        }), { status: 200 });
+      }
+      if (url.includes('/api/companion/launcher/status')) {
+        return new Response(JSON.stringify({ active_mode: 'go', generation: 1 }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    function RouteSpy() {
+      const { pathname, search } = window.location;
+      return <div data-testid="route-spy">{pathname}{search}</div>;
+    }
+
+    const { useLocation } = await import('react-router-dom');
+    function RouterPathSpy() {
+      const loc = useLocation();
+      return <div data-testid="router-loc">{loc.pathname}{loc.search}</div>;
+    }
+
+    const SurfaceProbe = () => (
+      <MemoryRouter initialEntries={['/kiosk/play?companion=1']}>
+        <CompanionProvider>
+          <CompanionSurfaceSync />
+          <RouterPathSpy />
+        </CompanionProvider>
+      </MemoryRouter>
+    );
+
+    render(<SurfaceProbe />);
+    await waitFor(() => {
+      expect(screen.getByTestId('router-loc').textContent).toBe('/kiosk/play/ai/game/box-active-99?companion=1');
+    });
+
+    expect(sockets.length).toBeGreaterThan(0);
+    act(() => {
+      sockets[0].onmessage?.({
+        data: JSON.stringify({
+          type: 'surface_state',
+          payload: {
+            mode: 'go',
+            route: '/kiosk/play/ai/game/peer-next-100',
+            session_id: 'peer-next-100',
+            surface_seq: 5,
+            intent: 'game_start',
+            origin_client_id: 'another-tablet',
+          },
+        }),
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('router-loc').textContent).toBe('/kiosk/play/ai/game/peer-next-100?companion=1');
+    });
+    expect(RouteSpy).toBeTypeOf('function');
+  });
+
+  it('CompanionShareModal syncs current game focus on open and renders 2-column Demo AP controls', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/companion/qr')) {
+        return new Response(JSON.stringify({
+          pair_code: 'p-123',
+          pair_url: 'http://192.168.1.10:8095/companion/pair?t=p-123',
+          expires_in: 300,
+          demo_ap: { active: false },
+        }), { status: 200 });
+      }
+      if (url.includes('/api/companion/surface') && init?.method === 'POST') {
+        return new Response(JSON.stringify({
+          mode: 'go',
+          route: '/kiosk/play/ai/game/live-42',
+          session_id: 'live-42',
+          surface_seq: 2,
+          intent: 'sync_focus',
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/kiosk/play/ai/game/live-42']}>
+        <CompanionProvider forceCompanion={false}>
+          <CompanionShareModal open onClose={vi.fn()} />
+        </CompanionProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('开启临时热点')).toBeInTheDocument();
+    expect(screen.getByText(/一次性配对码有效期 5 分钟/)).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/companion/surface',
+      expect.objectContaining({ method: 'POST' }),
     );
   });
 });

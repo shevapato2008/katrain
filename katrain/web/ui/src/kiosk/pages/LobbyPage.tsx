@@ -13,6 +13,7 @@ import { isStrictBoxKiosk } from '../shell/boxUrls';
 import './LobbyPage.css';
 import './platformReviewed.css';
 import { apiFetch } from '../../utils/apiBase';
+import { useCompanion } from '../../companion/CompanionContext';
 
 type Person = { id: number; username: string; public_username?: string | null; ladder_rung: number | null; rank_label: string | null; presence: 'idle' | 'playing' };
 type Game = { player_b_public_username?: string | null; player_w_public_username?: string | null; session_id: string; player_b: string; player_w: string; player_b_id?: number; player_w_id?: number; player_b_rank_label?: string | null; player_w_rank_label?: string | null; move_count: number; spectator_count?: number };
@@ -43,6 +44,9 @@ export default function LobbyPage() {
   const accountName = (username: string, public_username?: string | null) => displayAccountName({ username, public_username }, t('auth:account_label', '账号'));
   const navigate = useNavigate();
   const { user, token, isAuthenticated } = useAuth();
+  const { updateSurface } = useCompanion();
+  const updateSurfaceRef = useRef(updateSurface);
+  updateSurfaceRef.current = updateSurface;
   const scope = JSON.stringify([isAuthenticated, user?.id, token]);
   const scopeRef = useRef(scope); scopeRef.current = scope;
   const [identityScope, setIdentityScope] = useState(scope);
@@ -164,7 +168,14 @@ export default function LobbyPage() {
         let data: Record<string, unknown>;
         try { data = JSON.parse(event.data); } catch { return; }
         if (data.type === 'match_found' && typeof data.session_id === 'string') {
-          clearTimer(); setDialog(null); navigate(`/kiosk/play/pvp/room/${data.session_id}`, { state: BACK });
+          clearTimer(); setDialog(null);
+          void updateSurfaceRef.current({
+            mode: 'go',
+            route: `/kiosk/play/pvp/room/${data.session_id}`,
+            session_id: data.session_id,
+            intent: 'game_start',
+          });
+          navigate(`/kiosk/play/pvp/room/${data.session_id}`, { state: BACK });
         } else if (data.type === 'lobby_update') {
           retryDelay = 1000;
           void fetchLists();
@@ -288,7 +299,19 @@ export default function LobbyPage() {
                 const viewers = count === undefined ? t("观战人数未返回", "观战人数未返回") : interpolate(t("{count} 人观战", "{count} 人观战"), { count: count });
                 return <button key={game.session_id} data-testid="lobby-game" className="pvp-kiosk__game" type="button"
                   aria-label={interpolate(t("{value1} {player_b} 对 {player_w}，{viewers}", "{value1} {player_b} 对 {player_w}，{viewers}"), { value1: mine ? t('返回对局', '返回对局') : t('观战', '观战'), player_b: black, player_w: white, viewers: viewers })}
-                  onClick={() => mine ? navigate(`/kiosk/play/pvp/room/${game.session_id}`, { state: BACK }) : navigate(`/kiosk/play/pvp/watch/${game.session_id}`)}>
+                  onClick={() => {
+                    const targetRoute = mine
+                      ? `/kiosk/play/pvp/room/${game.session_id}`
+                      : `/kiosk/play/pvp/watch/${game.session_id}`;
+                    void updateSurface({
+                      mode: 'go',
+                      route: targetRoute,
+                      session_id: game.session_id,
+                      intent: 'sync_focus',
+                    });
+                    if (mine) navigate(targetRoute, { state: BACK });
+                    else navigate(targetRoute);
+                  }}>
                   <span className="pvp-kiosk__room-top"><b><span className="pvp-kiosk__room-number">{game.session_id.slice(0, 4)}</span> {t("房", "房")}</b>
                     <span className="pvp-kiosk__tag">{t("分先", "分先")}</span><span className="pvp-kiosk__tag">{t("19 路", "19 路")}</span>
                     <span className="pvp-kiosk__viewers"><Eye /><span>{viewers}</span></span>

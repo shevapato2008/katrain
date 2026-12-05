@@ -33,6 +33,7 @@ import {
   startAiLadderGame,
 } from '../../features/aiLadder/api';
 import { useAiLadderStatus } from '../../features/aiLadder/useAiLadderStatus';
+import { useCompanion } from '../../companion/CompanionContext';
 import { aiLadderStartUnavailableMessage } from '../../features/aiLadder/startErrors';
 import { aiLadderBlockingGame, canStartAiLadderGame } from '../../features/aiLadder/startGate';
 import { saveAiLadderBefore } from '../../features/aiLadder/settlement';
@@ -62,6 +63,7 @@ const AiSetupContent = () => {
   const location = useLocation();
   const { t } = useTranslation();
   const { token, user, isAuthenticated, isLoading: authLoading, status: authStatus } = useAuth();
+  const { updateSurface } = useCompanion();
   // 「落子」那一格读的是它 —— 设备能力,不是设置项。
   const { isVisionEnabled } = useVision();
   const isRanked = mode === 'ranked';
@@ -189,6 +191,13 @@ const AiSetupContent = () => {
           kind: 'game', label: t('Ranked Game', '升降级对弈'),
           route: `/kiosk/play/ai/game/${session_id}`, ts: Date.now(),
         });
+        void updateSurface({
+          mode: 'go',
+          route: `/kiosk/play/ai/game/${session_id}`,
+          session_id,
+          game_id: String(game_id),
+          intent: 'game_start',
+        });
         navigate(`/kiosk/play/ai/game/${session_id}`, { state: backToState(location) });
         return;
       }
@@ -218,6 +227,12 @@ const AiSetupContent = () => {
         ts: Date.now(),
         // 这一局下不下实体盘在开局这一刻定下(v2 §3.5),守卫与对局屏都读它。
         onBoard: playInput.onBoard,
+      });
+      void updateSurface({
+        mode: 'go',
+        route: `/kiosk/play/ai/game/${session_id}`,
+        session_id,
+        intent: 'game_start',
       });
       navigate(`/kiosk/play/ai/game/${session_id}`, { state: backToState(location) });
     } catch (e: any) {
@@ -255,6 +270,12 @@ const AiSetupContent = () => {
     writeActiveSession({
       kind: 'game', label: t('Ranked Game', '升降级对弈'),
       route: `/kiosk/play/ai/game/${sessionId}`, ts: Date.now(),
+    });
+    void updateSurface({
+      mode: 'go',
+      route: `/kiosk/play/ai/game/${sessionId}`,
+      session_id: sessionId,
+      intent: 'sync_focus',
     });
     navigate(`/kiosk/play/ai/game/${sessionId}`, { state: backToState(location) });
   };

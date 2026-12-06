@@ -523,7 +523,7 @@ def _pre_search_pg_guards(session_factory, player_id, state):
         if isinstance(expected_dup_sha, str):
             dup_ids = sorted(db.scalars(select(KifuAlbum.id).where(KifuAlbum.duplicate_of_id.is_not(None))))
             if canonical_sha256(dup_ids) != expected_dup_sha:
-                return True, set(dup_ids[-_MAX_PRE_EXCLUDED_DUPLICATES:])
+                return True, set(dup_ids)
     return True, set()
 
 

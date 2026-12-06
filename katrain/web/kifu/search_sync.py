@@ -492,6 +492,7 @@ def _ready_blue(token, verification):
     if token.client.resolve_index() != green:
         raise SearchIndexPending(token.state["operation_ref"], "search alias changed during publication")
     diag = deepcopy(token.state.get("diagnostics")) if isinstance(token.state.get("diagnostics"), dict) else {}
+    diag.pop("activated_at", None)
     diag.update(
         {
             "retired_from": green,
@@ -833,12 +834,28 @@ def _reconcile_unaliased_candidates(conn, client, green, green_state):
         client.delete_index(idx)
 
     remaining.sort()
+    by_idx = {idx: st for _, _, idx, st in remaining}
+    retired_chain = set()
+    initial_green_diag = green_state.get("diagnostics") if isinstance(green_state.get("diagnostics"), dict) else {}
+    cursor = initial_green_diag.get("retired_from")
+    while isinstance(cursor, str) and cursor and cursor not in retired_chain:
+        retired_chain.add(cursor)
+        prev_state = by_idx.get(cursor)
+        prev_diag = (
+            prev_state.get("diagnostics")
+            if isinstance(prev_state, dict) and isinstance(prev_state.get("diagnostics"), dict)
+            else {}
+        )
+        cursor = prev_diag.get("retired_from")
     last_swap = None
     manual_jobs = []
     for creation_ms, _epoch, idx, state in remaining:
         diag = state.get("diagnostics") if isinstance(state.get("diagnostics"), dict) else {}
         if diag.get("build_kind") == "cli_build":
             continue
+
+        green_diag = green_state.get("diagnostics") if isinstance(green_state.get("diagnostics"), dict) else {}
+        is_cli_replacement = green_diag.get("build_kind") == "cli_build" and "retired_from" in green_diag
 
         status = state.get("status")
         if status == "pending":
@@ -856,6 +873,9 @@ def _reconcile_unaliased_candidates(conn, client, green, green_state):
                 or diag.get("source_epoch") != green_state["epoch"]
                 or state["epoch"] <= green_state["epoch"]
             ):
+                if is_cli_replacement and diag.get("source_index") != green and creation_ms <= green_creation_ms:
+                    client.delete_index(idx)
+                    continue
                 raise SearchIndexPending(
                     state.get("operation_ref"), "pending candidate lineage diverges from active index"
                 )
@@ -881,13 +901,29 @@ def _reconcile_unaliased_candidates(conn, client, green, green_state):
                 and state["epoch"] > green_state["epoch"]
             )
             if not is_preswap_successor:
-                green_diag = green_state.get("diagnostics") if isinstance(green_state.get("diagnostics"), dict) else {}
-                if idx == green_diag.get("retired_from") or creation_ms < green_creation_ms:
+                if idx == green_diag.get("retired_from") or idx in retired_chain:
                     continue
                 if (
-                    creation_ms == green_creation_ms
-                    and type(state.get("epoch")) is int
-                    and state["epoch"] < green_state["epoch"]
+                    is_cli_replacement
+                    and diag.get("build_kind") != "cli_build"
+                    and "activated_at" not in diag
+                    and diag.get("source_index") != green
+                    and creation_ms <= green_creation_ms
+                ):
+                    client.delete_index(idx)
+                    continue
+                if (
+                    creation_ms < green_creation_ms
+                    or (
+                        "activated_at" in diag
+                        and type(state.get("epoch")) is int
+                        and state["epoch"] < green_state["epoch"]
+                    )
+                    or (
+                        creation_ms == green_creation_ms
+                        and type(state.get("epoch")) is int
+                        and state["epoch"] < green_state["epoch"]
+                    )
                 ):
                     continue
                 raise SearchIndexPending(
@@ -1181,7 +1217,9 @@ def prune_after_sync(prune_context, *, client=None, engine=None) -> list[str]:
                     now_locked = time()
                     same_generation = (
                         current_active == active_index
+                        and current_active_state.get("epoch") == active_state.get("epoch")
                         and current_active_diag.get("activated_at") == active_activated_at
+                        and current_idx_state.get("epoch") == planned_state.get("epoch")
                         and current_idx_diag.get("activated_at") == planned_cand_activated_at
                         and _creation_date_ms(current_indices.get(idx)) == planned_cand_creation_ms
                     )

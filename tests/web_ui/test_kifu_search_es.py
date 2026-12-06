@@ -766,12 +766,22 @@ def test_writer_lifecycle_and_data_methods_reject_foreign_or_invalid_targets():
         lambda: es.bulk([], index="smartbox-chess-1"),
         lambda: es.bulk([{"_id": "album:1", "_index": "smartbox-chess-1", "_source": {"id": 1}}]),
         lambda: es.bulk([{"_id": "album:1", "_index": None, "_source": {"id": 1}}]),
+        lambda: es.bulk(
+            [
+                __import__("types").MappingProxyType(
+                    {"_id": "album:1", "_index": "smartbox-chess-1", "_source": {"id": 1}}
+                )
+            ]
+        ),
         lambda: es.refresh(index="smartbox-chess-1"),
         lambda: es.count_documents({"match_all": {}}, index="smartbox-chess-1"),
         lambda: es.resolve_aliases("smartbox-chess"),
     ):
         with pytest.raises(ValueError):
             bad_call()
+
+    with pytest.raises(TypeError, match="mapping"):
+        encode_bulk(["not-a-mapping"])
 
     assert seen == [("GET", "/_alias/kifu-search", {})]
     assert es.list_indices() == {}
@@ -1187,16 +1197,22 @@ def test_writer_timeout_settings_validation_and_propagation(monkeypatch):
     client(custom_clone_handler, "writer", writer_timeout_seconds=1.0).clone_index(
         "kifu-search-green", "kifu-search-blue"
     )
+    client(custom_clone_handler, "writer", writer_timeout_seconds=0.1).clone_index(
+        "kifu-search-green", "kifu-search-blue"
+    )
     client(custom_clone_handler, "writer", writer_timeout_seconds=10.0).activate("kifu-search-blue")
     client(custom_clone_handler, "writer", writer_timeout_seconds=120.0).activate("kifu-search-blue")
+    client(custom_clone_handler, "writer", writer_timeout_seconds=0.1).activate("kifu-search-blue")
     assert clone_params == [
         ({"wait_for_active_shards": "1", "timeout": "3500ms", "master_timeout": "3500ms"}, 10.0),
-        ({"wait_for_active_shards": "1", "timeout": "42000ms", "master_timeout": "42000ms"}, 120.0),
+        ({"wait_for_active_shards": "1", "timeout": "20000ms", "master_timeout": "20000ms"}, 120.0),
         ({"wait_for_active_shards": "1", "timeout": "350ms", "master_timeout": "350ms"}, 1.0),
+        ({"wait_for_active_shards": "1", "timeout": "35ms", "master_timeout": "35ms"}, 0.1),
     ]
     assert activate_params == [
         ({"timeout": "3500ms", "master_timeout": "3500ms"}, 10.0),
-        ({"timeout": "42000ms", "master_timeout": "42000ms"}, 120.0),
+        ({"timeout": "20000ms", "master_timeout": "20000ms"}, 120.0),
+        ({"timeout": "35ms", "master_timeout": "35ms"}, 0.1),
     ]
 
 
@@ -2029,4 +2045,431 @@ def test_cli_main_recover_pending_uses_writer_branch_without_admin_creds(tmp_pat
     assert rc_fail == 1
     assert err["status"] == "failed"
     assert err["error_type"] == "SearchIndexPending"
+    engine.dispose()
+
+
+def test_cli_do_activate_replace_interrupted_superseded_delete_reconciles_on_next_sync(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from sqlalchemy.orm import Session
+    from katrain.web.kifu import name_batch, search_sync
+    from tests.web_ui.test_kifu_search_publication import _seed_pending_candidate
+
+    cli = index_cli()
+    engine = _seed_cli_catalog(tmp_path)
+    es = _cli_es_class()()
+    monkeypatch.setenv("KIFU_SEARCH_BACKEND", "legacy")
+    monkeypatch.setenv("KIFU_SEARCH_SYNC_MODE", "bootstrap")
+    monkeypatch.setenv("KIFU_SEARCH_BOOTSTRAP_QUIESCENT", "1")
+    monkeypatch.setenv("KIFU_ES_INDEX_DRAIN_SECONDS", "0")
+    monkeypatch.setenv("KIFU_ES_RETAIN_PREVIOUS_INDICES", "1")
+    monkeypatch.delenv("KIFU_STRICT_NAMES", raising=False)
+    monkeypatch.setattr(cli, "verify_language_probe", lambda c, idx: {"cn": {"must_hit": True}})
+
+    @contextmanager
+    def sqlite_snapshot(eng, *, deadline=None, max_seconds=cli.MAX_BUILD_SECONDS):
+        with name_batch._locked_write(engine, lock_timeout_ms=10000, _search_maintenance=True):
+            with Session(engine, autoflush=False) as db:
+                yield db
+
+    orig_locked_write = name_batch._locked_write
+    monkeypatch.setattr(name_batch, "_locked_write", lambda _eng, **kwargs: orig_locked_write(engine, **kwargs))
+    monkeypatch.setattr(cli, "locked_snapshot", sqlite_snapshot)
+    monkeypatch.setattr(cli, "disk_free", lambda path: 30 * cli.GIB)
+
+    _seed_pending_candidate(
+        es,
+        "kifu-search-b-committed",
+        epoch=5,
+        operation_type="sync_ids",
+        operation_ref={"album_ids": [10]},
+        source_index="kifu-search-test-1",
+        source_epoch=4,
+    )
+    _seed_pending_candidate(
+        es,
+        "kifu-search-b-preswap",
+        epoch=5,
+        status="ready",
+        source_index="kifu-search-test-1",
+        source_epoch=4,
+        extra_diagnostics={"verification": {"album_count": 0, "visible_count": 0, "verified_action_ids": 0}},
+    )
+
+    pg_proxy = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+    cli.do_build(
+        pg_proxy,
+        es,
+        SimpleNamespace(
+            index="kifu-search-c-built",
+            disk_path="/",
+            max_seconds=60,
+            lock_deadline_epoch=cli.time() + 3600,
+            replace=True,
+        ),
+    )
+
+    orig_delete = es.delete_index
+
+    def fail_on_superseded_delete(idx):
+        if idx == "kifu-search-b-committed":
+            raise SearchUnavailable("delete failed post-swap", status_code=503)
+        return orig_delete(idx)
+
+    es.delete_index = fail_on_superseded_delete
+    with pytest.raises(SearchUnavailable):
+        cli.do_activate(
+            es,
+            SimpleNamespace(index="kifu-search-c-built", lock_deadline_epoch=cli.time() + 60, replace=True),
+            engine=engine,
+        )
+    assert es.resolve_index() == "kifu-search-c-built"
+    assert "kifu-search-b-committed" in es.indices
+    assert "kifu-search-b-preswap" in es.indices
+
+    es.delete_index = orig_delete
+    monkeypatch.setenv("KIFU_SEARCH_SYNC_MODE", "enabled")
+    monkeypatch.setenv("KIFU_SEARCH_BACKEND", "elasticsearch")
+    monkeypatch.setattr(search_sync, "_writer_client", lambda: es)
+    monkeypatch.setattr(search_sync, "_project_actions", lambda conn, scope: [])
+
+    rec = search_sync.recover_pending(engine)
+    assert rec["status"] == "ready"
+    assert "kifu-search-b-committed" not in es.indices
+    assert "kifu-search-b-preswap" not in es.indices
+
+    assert search_sync.sync_ids(engine, [10]) == {"status": "synced", "album_ids": [10]}
+    engine.dispose()
+
+
+def test_cli_do_activate_replace_preserves_retired_index_missing_activated_at_under_drain_and_retain(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    from sqlalchemy.orm import Session
+    from katrain.web.kifu import search_sync
+
+    cli = index_cli()
+    engine = _seed_cli_catalog(tmp_path)
+    es = _cli_es_class()()
+    monkeypatch.setenv("KIFU_SEARCH_BACKEND", "legacy")
+    monkeypatch.setenv("KIFU_SEARCH_SYNC_MODE", "bootstrap")
+    monkeypatch.setenv("KIFU_SEARCH_BOOTSTRAP_QUIESCENT", "1")
+    monkeypatch.setenv("KIFU_ES_INDEX_DRAIN_SECONDS", "10.0")
+    monkeypatch.setenv("KIFU_ES_RETAIN_PREVIOUS_INDICES", "2")
+    monkeypatch.delenv("KIFU_STRICT_NAMES", raising=False)
+    monkeypatch.setattr(search_sync, "sleep", lambda secs: None)
+
+    with Session(engine) as db:
+        watermark = cli._catalog_watermark(db)
+
+    es.indices.clear()
+    # g0 was previously active (retired_from of g1), its _stamp_activated_at failed (no activated_at),
+    # epoch <= g1.epoch, and its source_index even points to g1 (e.g. after earlier rollback).
+    es.create_index("kifu-search-g0")
+    es.put_document(
+        "sync-state",
+        {
+            "doc_kind": "sync_state",
+            "schema_version": "kifu-search-v1",
+            "strict_mode": False,
+            "status": "ready",
+            "epoch": 3,
+            "operation_type": None,
+            "operation_ref": None,
+            "target_index": "kifu-search-g0",
+            "diagnostics": {"source_index": "kifu-search-g1"},
+        },
+        index="kifu-search-g0",
+    )
+    es.create_index("kifu-search-g1")
+    es.indices["kifu-search-g1"]["aliases"][es.alias] = {}
+    es.put_document(
+        "sync-state",
+        {
+            "doc_kind": "sync_state",
+            "schema_version": "kifu-search-v1",
+            "strict_mode": False,
+            "status": "ready",
+            "epoch": 4,
+            "operation_type": None,
+            "operation_ref": None,
+            "target_index": "kifu-search-g1",
+            "diagnostics": {"activated_at": 1000.0, "retired_from": "kifu-search-g0"},
+        },
+        index="kifu-search-g1",
+    )
+    es.create_index("kifu-search-g2")
+    es.put_document(
+        "sync-state",
+        {
+            "doc_kind": "sync_state",
+            "schema_version": "kifu-search-v1",
+            "strict_mode": False,
+            "status": "ready",
+            "epoch": 5,
+            "operation_type": None,
+            "operation_ref": None,
+            "target_index": "kifu-search-g2",
+            "diagnostics": {
+                "verification": {"schema_version": "kifu-search-v1", "album_count": 2, "visible_count": 1},
+                "language_probe": {"cn": {"must_hit": True}},
+                "build_kind": "cli_build",
+                "build_catalog_watermark": watermark,
+            },
+        },
+        index="kifu-search-g2",
+    )
+
+    result = cli.do_activate(
+        es,
+        SimpleNamespace(index="kifu-search-g2", lock_deadline_epoch=cli.time() + 60, replace=True),
+        engine=engine,
+    )
+    assert result["superseded_indices"] == []
+    assert result["pruned_indices"] == []
+    assert "kifu-search-g0" in es.indices
+    assert "kifu-search-g1" in es.indices
+    assert es.resolve_index() == "kifu-search-g2"
+    engine.dispose()
+
+
+def test_cli_do_activate_rollback_strips_stale_activated_at_and_drains_on_reretirement(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from sqlalchemy.orm import Session
+    from katrain.web.kifu import search_sync
+
+    cli = index_cli()
+    engine = _seed_cli_catalog(tmp_path)
+    es = _cli_es_class()()
+    monkeypatch.setenv("KIFU_SEARCH_BACKEND", "legacy")
+    monkeypatch.setenv("KIFU_SEARCH_SYNC_MODE", "bootstrap")
+    monkeypatch.setenv("KIFU_SEARCH_BOOTSTRAP_QUIESCENT", "1")
+    monkeypatch.setenv("KIFU_ES_INDEX_DRAIN_SECONDS", "10.0")
+    monkeypatch.setenv("KIFU_ES_RETAIN_PREVIOUS_INDICES", "1")
+    monkeypatch.delenv("KIFU_STRICT_NAMES", raising=False)
+
+    now = 1_750_000_000.0
+    clock = [now]
+    sleeps = []
+    monkeypatch.setattr(cli, "time", lambda: clock[0])
+    monkeypatch.setattr(search_sync, "time", lambda: clock[0])
+
+    def tracked_sleep(secs):
+        sleeps.append(secs)
+        clock[0] += secs
+
+    monkeypatch.setattr(search_sync, "sleep", tracked_sleep)
+
+    with Session(engine) as db:
+        watermark = cli._catalog_watermark(db)
+
+    es.indices.clear()
+    es.create_index("kifu-search-g1", creation_date_ms=1_749_999_000_000)
+    es.put_document(
+        "sync-state",
+        {
+            "doc_kind": "sync_state",
+            "schema_version": "kifu-search-v1",
+            "strict_mode": False,
+            "status": "ready",
+            "epoch": 2,
+            "operation_type": None,
+            "operation_ref": None,
+            "target_index": "kifu-search-g1",
+            "diagnostics": {
+                "activated_at": 500.0,
+                "verification": {"schema_version": "kifu-search-v1", "album_count": 2, "visible_count": 1},
+                "language_probe": {"cn": {"must_hit": True}},
+                "build_kind": "cli_build",
+                "build_catalog_watermark": watermark,
+            },
+        },
+        index="kifu-search-g1",
+    )
+    es.create_index("kifu-search-g2", creation_date_ms=1_749_999_500_000)
+    es.indices["kifu-search-g2"]["aliases"][es.alias] = {}
+    es.put_document(
+        "sync-state",
+        {
+            "doc_kind": "sync_state",
+            "schema_version": "kifu-search-v1",
+            "strict_mode": False,
+            "status": "ready",
+            "epoch": 5,
+            "operation_type": None,
+            "operation_ref": None,
+            "target_index": "kifu-search-g2",
+            "diagnostics": {"activated_at": now - 30.0},
+        },
+        index="kifu-search-g2",
+    )
+    es.create_index("kifu-search-g3", creation_date_ms=1_749_999_900_000)
+    es.put_document(
+        "sync-state",
+        {
+            "doc_kind": "sync_state",
+            "schema_version": "kifu-search-v1",
+            "strict_mode": False,
+            "status": "ready",
+            "epoch": 7,
+            "operation_type": None,
+            "operation_ref": None,
+            "target_index": "kifu-search-g3",
+            "diagnostics": {
+                "verification": {"schema_version": "kifu-search-v1", "album_count": 2, "visible_count": 1},
+                "language_probe": {"cn": {"must_hit": True}},
+                "build_kind": "cli_build",
+                "build_catalog_watermark": watermark,
+            },
+        },
+        index="kifu-search-g3",
+    )
+
+    # Simulate _stamp_activated_at failing when rolling back to g1
+    orig_put = es.put_document
+    stamp_attempts = [0]
+
+    def fail_stamp_once(doc_id, body, *, index=None, refresh=False):
+        if (
+            index == "kifu-search-g1"
+            and doc_id == "sync-state"
+            and isinstance(body, dict)
+            and "activated_at" in (body.get("diagnostics") or {})
+        ):
+            stamp_attempts[0] += 1
+            raise SearchUnavailable("stamp failed", status_code=503)
+        return orig_put(doc_id, body, index=index, refresh=refresh)
+
+    es.put_document = fail_stamp_once
+    cli.do_activate(
+        es,
+        SimpleNamespace(index="kifu-search-g1", lock_deadline_epoch=clock[0] + 60, replace=True),
+        engine=engine,
+    )
+    assert stamp_attempts[0] == 1
+    assert es.resolve_index() == "kifu-search-g1"
+    # Stale activated_at=500.0 MUST have been stripped before swap!
+    assert "activated_at" not in es.state["diagnostics"]
+
+    # Subsequent prune_after_sync without just_retired_at (e.g. recover_pending) drains full 10s for g2
+    # rather than computing age from stale activated_at=500.0
+    monkeypatch.setenv("KIFU_ES_RETAIN_PREVIOUS_INDICES", "0")
+    sleeps.clear()
+    res_prune_g2 = search_sync.prune_after_sync({"active_index": "kifu-search-g1"}, client=es, engine=engine)
+    assert res_prune_g2 == ["kifu-search-g2"]
+    assert sleeps == [10.0]
+
+    # Re-retire g1 by activating g3 (also simulating _stamp_activated_at failing on g3) -> g1 MUST drain 10s!
+    es.put_document = lambda doc_id, body, *, index=None, refresh=False: (
+        (_ for _ in ()).throw(SearchUnavailable("stamp failed", status_code=503))
+        if index == "kifu-search-g3"
+        and doc_id == "sync-state"
+        and isinstance(body, dict)
+        and "activated_at" in (body.get("diagnostics") or {})
+        else orig_put(doc_id, body, index=index, refresh=refresh)
+    )
+    sleeps.clear()
+    res3 = cli.do_activate(
+        es,
+        SimpleNamespace(index="kifu-search-g3", lock_deadline_epoch=clock[0] + 60, replace=True),
+        engine=engine,
+    )
+    assert res3["pruned_indices"] == ["kifu-search-g1"]
+    assert sleeps == [10.0]
+    engine.dispose()
+
+
+def test_cli_watermark_collision_free_no_int4_overflow_and_mandatory_without_replace(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from sqlalchemy import create_engine, update
+    from sqlalchemy.orm import Session
+    from katrain.web.core.models_db import Base, KifuAlbum, KifuAlbumRankSnapshot
+
+    cli = index_cli()
+    engine = create_engine(f"sqlite:///{tmp_path / 'wm_exact.db'}")
+    Base.metadata.create_all(engine)
+    monkeypatch.setenv("KIFU_SEARCH_BACKEND", "legacy")
+    monkeypatch.setenv("KIFU_SEARCH_SYNC_MODE", "bootstrap")
+    monkeypatch.setenv("KIFU_SEARCH_BOOTSTRAP_QUIESCENT", "1")
+    monkeypatch.delenv("KIFU_STRICT_NAMES", raising=False)
+
+    # Seed albums including IDs {1, 2, 3, 5, 6, 7} and high ID 250000 (> 219405 int4 threshold)
+    with engine.begin() as conn:
+        for aid in (1, 2, 3, 5, 6, 7, 250000, 250001):
+            conn.execute(
+                KifuAlbum.__table__.insert().values(
+                    id=aid,
+                    player_black="B",
+                    player_white="W",
+                    date_sort="2026-01-01",
+                    sgf_content="(;SZ[19];B[qd])",
+                    source_path=f"{aid}.sgf",
+                    duplicate_of_id=250000 if aid in (1, 5, 6) else None,
+                    list_hidden_reason="hide" if aid in (1, 5, 6) else None,
+                )
+            )
+        conn.execute(
+            KifuAlbumRankSnapshot.__table__.insert().values(
+                id=2_500_000_000,
+                album_id=250000,
+                side="black",
+                snapshot={"rank": "9d"},
+                snapshot_sha256="a" * 64,
+                publication_key="pub-1",
+                native_batch_id=1,
+            )
+        )
+
+    with Session(engine) as db:
+        wm_156 = cli._catalog_watermark(db)
+
+    # Swap duplicate_of_id from {1, 5, 6} to {2, 3, 7} (count-neutral AND old polynomial-collision!)
+    with engine.begin() as conn:
+        conn.execute(update(KifuAlbum).where(KifuAlbum.id.in_([1, 5, 6])).values(duplicate_of_id=None))
+        conn.execute(update(KifuAlbum).where(KifuAlbum.id.in_([2, 3, 7])).values(duplicate_of_id=250000))
+    with Session(engine) as db:
+        wm_dup_237 = cli._catalog_watermark(db)
+    assert wm_dup_237 != wm_156
+
+    # Swap list_hidden_reason from {1, 5, 6} to {2, 3, 7}
+    with engine.begin() as conn:
+        conn.execute(update(KifuAlbum).where(KifuAlbum.id.in_([1, 5, 6])).values(list_hidden_reason=None))
+        conn.execute(update(KifuAlbum).where(KifuAlbum.id.in_([2, 3, 7])).values(list_hidden_reason="hide"))
+    with Session(engine) as db:
+        wm_hidden_237 = cli._catalog_watermark(db)
+    assert wm_hidden_237 != wm_dup_237
+
+    # Also verify stale cli_build FAILS do_activate even when replace=False and no active alias exists!
+    es = _cli_es_class()()
+    es.indices.clear()
+    es.create_index("kifu-search-init-1")
+    es.put_document(
+        "sync-state",
+        {
+            "doc_kind": "sync_state",
+            "schema_version": "kifu-search-v1",
+            "strict_mode": False,
+            "status": "ready",
+            "epoch": 0,
+            "operation_type": None,
+            "operation_ref": None,
+            "target_index": "kifu-search-init-1",
+            "diagnostics": {
+                "verification": {"schema_version": "kifu-search-v1", "album_count": 8, "visible_count": 5},
+                "language_probe": {"cn": {"must_hit": True}},
+                "build_kind": "cli_build",
+                "build_catalog_watermark": wm_156,
+            },
+        },
+        index="kifu-search-init-1",
+    )
+    with pytest.raises(RuntimeError, match="watermark"):
+        cli.do_activate(
+            es,
+            SimpleNamespace(index="kifu-search-init-1", lock_deadline_epoch=cli.time() + 60, replace=False),
+            engine=engine,
+        )
+    assert not es.alias_exists()
     engine.dispose()

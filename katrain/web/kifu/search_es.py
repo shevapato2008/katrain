@@ -7,6 +7,7 @@ configured kifu-search index namespace and zero cluster privileges.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import ipaddress
 import json
@@ -262,7 +263,8 @@ def _ensure_shards_acknowledged(value, index, action):
 
 
 def _server_timeout_arg(client_timeout: float) -> str:
-    return f"{max(100, int(client_timeout * 350))}ms"
+    wait_ms = max(1, min(20000, int(client_timeout * 350)))
+    return f"{wait_ms}ms"
 
 
 @dataclass(frozen=True)
@@ -388,6 +390,8 @@ def _search(value):
 def encode_bulk(actions):
     lines = []
     for action in actions:
+        if not isinstance(action, Mapping):
+            raise TypeError("bulk action must be a mapping")
         operation = action.get("_op_type", "index")
         if operation not in {"index", "delete"}:
             raise ValueError("only index/delete bulk operations are supported")
@@ -521,7 +525,7 @@ class ElasticsearchClient:
         target = self._validate_managed_target(index)
         pending = list(actions)
         for action in pending:
-            if isinstance(action, dict) and "_index" in action:
+            if isinstance(action, Mapping) and "_index" in action:
                 self._validate_managed_target(action["_index"], allow_none=False)
         body = encode_bulk(pending)
         if len(pending) > MAX_BULK_ACTIONS or len(body) > MAX_BULK_BYTES:

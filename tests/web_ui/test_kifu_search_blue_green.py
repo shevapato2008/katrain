@@ -1334,3 +1334,40 @@ async def test_pruned_index_404_restarts_onto_active_alias_and_returns_200(env, 
             if not req3.done():
                 req3.cancel()
                 await asyncio.gather(req3, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_pre_excluded_duplicates_exceeding_chunk_size_excludes_all_ids_across_pages(env, monkeypatch):
+    engine, _session_factory, backend, _read_client, app = env
+    _seed_catalog(engine, backend, count=7, index_name="kifu-search-g1")
+    await asyncio.to_thread(search_sync.sync_ids, engine, [])
+    monkeypatch.setattr(kifu, "_MAX_PRE_EXCLUDED_DUPLICATES", 2)
+
+    with Session(engine) as db:
+        for album_id in (1, 2, 3, 4, 5):
+            db.get(KifuAlbum, album_id).duplicate_of_id = 7
+        db.commit()
+
+    backend.requests.clear()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        resp_p1 = await http.get("/api/v1/kifu/albums", params={"page": 1, "page_size": 1, "lang": "cn"})
+        assert resp_p1.status_code == 200
+        assert resp_p1.json()["total"] == 2
+        assert [item["id"] for item in resp_p1.json()["items"]] == [7]
+
+        resp = await http.get("/api/v1/kifu/albums", params={"page": 1, "page_size": 5, "lang": "cn"})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total"] == 2
+        assert [item["id"] for item in data["items"]] == [7, 6]
+
+    search_bodies = [
+        body for method, path, _params, body in backend.requests if method == "POST" and path.endswith("/_search")
+    ]
+    assert len(search_bodies) == 2
+    for body in search_bodies:
+        assert body["query"]["bool"]["must_not"] == [
+            {"terms": {"album_id": [1, 2]}},
+            {"terms": {"album_id": [3, 4]}},
+            {"terms": {"album_id": [5]}},
+        ]

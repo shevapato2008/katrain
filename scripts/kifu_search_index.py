@@ -20,7 +20,7 @@ from time import monotonic, time
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sqlalchemy import create_engine, func, select, text
+from sqlalchemy import BigInteger, cast, create_engine, func, select, text
 from sqlalchemy.orm import Session, load_only
 from katrain.web.core.config import settings
 from katrain.web.core.models_db import (
@@ -252,7 +252,7 @@ def do_plan(engine, args):
 
 
 def _catalog_watermark(db, *, album_count=None, visible_count=None):
-    """Capture catalog counts, hidden checksums, and batch digests so stale replacements fail."""
+    """Capture catalog counts, exact hidden/duplicate digests, and batch digests so stale replacements fail."""
     if album_count is None:
         album_count = db.scalar(select(func.count()).select_from(KifuAlbum))
     if visible_count is None:
@@ -261,27 +261,22 @@ def _catalog_watermark(db, *, album_count=None, visible_count=None):
             .select_from(KifuAlbum)
             .where(KifuAlbum.duplicate_of_id.is_(None), KifuAlbum.list_hidden_reason.is_(None))
         )
-    id_weight = (KifuAlbum.id % 999983) * ((KifuAlbum.id % 9973) + 1)
-    dup_id_checksum = int(
-        db.scalar(select(func.coalesce(func.sum(id_weight), 0)).where(KifuAlbum.duplicate_of_id.is_not(None))) or 0
-    )
-    dup_target_checksum = int(
-        db.scalar(
-            select(func.coalesce(func.sum(KifuAlbum.duplicate_of_id), 0)).where(KifuAlbum.duplicate_of_id.is_not(None))
+    dup_rows = [
+        [int(row_id), int(target_id)]
+        for row_id, target_id in db.execute(
+            select(KifuAlbum.id, KifuAlbum.duplicate_of_id)
+            .where(KifuAlbum.duplicate_of_id.is_not(None))
+            .order_by(KifuAlbum.id)
         )
-        or 0
-    )
-    dup_pair_checksum = int(
-        db.scalar(
-            select(func.coalesce(func.sum(KifuAlbum.duplicate_of_id * ((KifuAlbum.id % 9973) + 1)), 0)).where(
-                KifuAlbum.duplicate_of_id.is_not(None)
-            )
+    ]
+    hidden_rows = [
+        [int(row_id), reason]
+        for row_id, reason in db.execute(
+            select(KifuAlbum.id, KifuAlbum.list_hidden_reason)
+            .where(KifuAlbum.list_hidden_reason.is_not(None))
+            .order_by(KifuAlbum.id)
         )
-        or 0
-    )
-    hidden_id_checksum = int(
-        db.scalar(select(func.coalesce(func.sum(id_weight), 0)).where(KifuAlbum.list_hidden_reason.is_not(None))) or 0
-    )
+    ]
     name_batch_rows = [
         [int(row_id), status, bundle_sha256]
         for row_id, status, bundle_sha256 in db.execute(
@@ -304,15 +299,15 @@ def _catalog_watermark(db, *, album_count=None, visible_count=None):
         "max_album_id": int(db.scalar(select(func.max(KifuAlbum.id))) or 0),
         "max_name_batch_id": int(db.scalar(select(func.max(KifuNameBatch.id))) or 0),
         "max_event_batch_id": int(db.scalar(select(func.max(KifuEventSelectionBatch.id))) or 0),
-        "duplicate_id_checksum": dup_id_checksum,
-        "duplicate_target_checksum": dup_target_checksum,
-        "duplicate_pair_checksum": dup_pair_checksum,
-        "list_hidden_checksum": hidden_id_checksum,
+        "duplicate_rows_sha256": canonical_sha256(dup_rows),
+        "list_hidden_rows_sha256": canonical_sha256(hidden_rows),
         "name_batches_sha256": canonical_sha256(name_batch_rows),
         "event_batches_sha256": canonical_sha256(event_batch_rows),
         "album_source_count": int(db.scalar(select(func.count()).select_from(KifuAlbumSource)) or 0),
         "rank_snapshot_count": int(db.scalar(select(func.count()).select_from(KifuAlbumRankSnapshot)) or 0),
-        "rank_snapshot_id_sum": int(db.scalar(select(func.coalesce(func.sum(KifuAlbumRankSnapshot.id), 0))) or 0),
+        "rank_snapshot_id_sum": int(
+            db.scalar(select(func.coalesce(func.sum(cast(KifuAlbumRankSnapshot.id, BigInteger)), 0))) or 0
+        ),
     }
 
 
@@ -592,11 +587,7 @@ def do_activate(client, args, *, engine=None):
             or not diag.get("language_probe")
         ):
             raise RuntimeError("candidate lacks complete readiness verification")
-        if (
-            replace
-            and conn is not None
-            and (diag.get("build_kind") == "cli_build" or "build_catalog_watermark" in diag)
-        ):
+        if conn is not None and (diag.get("build_kind") == "cli_build" or "build_catalog_watermark" in diag):
             if "build_catalog_watermark" not in diag:
                 raise RuntimeError("candidate catalog watermark is missing; rebuild candidate before activation")
             with Session(bind=conn) as db:
@@ -666,12 +657,15 @@ def do_activate(client, args, *, engine=None):
                         raise RuntimeError("unresolved pending publication exists; resolve before replacing")
                     superseded_candidates.append(idx)
                 elif cand_status == "ready":
-                    if cand_diag.get("build_kind") == "cli_build" or "activated_at" in cand_diag:
+                    if (
+                        cand_diag.get("build_kind") == "cli_build"
+                        or "activated_at" in cand_diag
+                        or cand_epoch <= old_epoch
+                        or idx == old_diag.get("retired_from")
+                    ):
                         continue
-                    if old_index is not None and cand_diag.get("source_index") == old_index:
+                    if old_index is not None and cand_diag.get("source_index") == old_index and cand_epoch > old_epoch:
                         superseded_candidates.append(idx)
-                        continue
-                    if cand_epoch <= old_epoch or idx == old_diag.get("retired_from"):
                         continue
                     raise RuntimeError("unresolved pending publication exists; resolve before replacing")
                 else:
@@ -690,14 +684,20 @@ def do_activate(client, args, *, engine=None):
                     raise RuntimeError("unresolved pending publication exists; resolve before replacing")
 
         if previous is not None:
+            next_diag = {k: v for k, v in diag.items() if k != "activated_at"}
+            next_diag["retired_from"] = previous
             state = {
                 **state,
                 "status": "ready",
                 "epoch": max(state["epoch"], old_epoch + 1),
                 "operation_type": None,
                 "operation_ref": None,
-                "diagnostics": {**diag, "retired_from": previous},
+                "diagnostics": next_diag,
             }
+            client.put_document(STATE_DOCUMENT_ID, state, index=args.index, refresh=True)
+        elif "activated_at" in diag:
+            next_diag = {k: v for k, v in diag.items() if k != "activated_at"}
+            state = {**state, "diagnostics": next_diag}
             client.put_document(STATE_DOCUMENT_ID, state, index=args.index, refresh=True)
         _activate_and_confirm(client, args.index, previous=previous)
         if client.resolve_index() != args.index:

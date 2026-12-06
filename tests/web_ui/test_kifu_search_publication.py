@@ -1887,3 +1887,207 @@ def test_prepare_manual_import_consecutive_identical_inputs_produce_distinct_run
     summary_2 = json.loads(manual_path.read_text())
     assert summary_2["status"] == "repaired"
     assert summary_2["record_sha256"] == ref_2["record_sha256"]
+
+
+def test_reconcile_cleans_unaliased_superseded_candidates_after_cli_replace_and_ignores_retired_multigen(
+    setup, monkeypatch
+):
+    sync, engine, es = setup
+    monkeypatch.setenv("KIFU_ES_INDEX_DRAIN_SECONDS", "10.0")
+    monkeypatch.setenv("KIFU_ES_RETAIN_PREVIOUS_INDICES", "2")
+    monkeypatch.setattr(sync, "sleep", lambda secs: None)
+    monkeypatch.setattr(sync, "_project_actions", lambda conn, scope: [])
+
+    # Active green is a verified cli_build replacement with retired_from="kifu-search-old-a"
+    es.indices.clear()
+    es.create_index("kifu-search-old-a", creation_date_ms=1_750_000_001_000)
+    es.put_document(
+        "sync-state",
+        {
+            "doc_kind": "sync_state",
+            "status": "ready",
+            "schema_version": "kifu-search-v1",
+            "strict_mode": False,
+            "epoch": 4,
+            "target_index": "kifu-search-old-a",
+            "operation_type": None,
+            "operation_ref": None,
+            "diagnostics": {},
+        },
+        index="kifu-search-old-a",
+    )
+    _seed_pending_candidate(
+        es,
+        "kifu-search-b-pend",
+        epoch=5,
+        operation_type="sync_ids",
+        operation_ref={"album_ids": []},
+        source_index="kifu-search-old-a",
+        source_epoch=4,
+    )
+    es.indices["kifu-search-b-pend"]["settings"]["index"]["creation_date"] = "1750000002000"
+    _seed_pending_candidate(
+        es,
+        "kifu-search-b-ready",
+        epoch=5,
+        status="ready",
+        source_index="kifu-search-old-a",
+        source_epoch=4,
+    )
+    es.indices["kifu-search-b-ready"]["settings"]["index"]["creation_date"] = "1750000003000"
+
+    green_idx = "kifu-search-c-cli"
+    es.create_index(green_idx, creation_date_ms=1_750_000_010_000)
+    es.indices[green_idx]["aliases"][es.alias] = {}
+    es.put_document(
+        "sync-state",
+        {
+            "doc_kind": "sync_state",
+            "status": "ready",
+            "schema_version": "kifu-search-v1",
+            "strict_mode": False,
+            "epoch": 6,
+            "target_index": green_idx,
+            "operation_type": None,
+            "operation_ref": None,
+            "diagnostics": {
+                "build_kind": "cli_build",
+                "retired_from": "kifu-search-old-a",
+                "activated_at": 1_750_000_010.0,
+            },
+        },
+        index=green_idx,
+    )
+
+    # Multi-generation already-retired index created AFTER green_creation_ms (e.g. rollback onto earlier cli_build)
+    es.create_index("kifu-search-multigen-retired", creation_date_ms=1_750_000_020_000)
+    es.put_document(
+        "sync-state",
+        {
+            "doc_kind": "sync_state",
+            "status": "ready",
+            "schema_version": "kifu-search-v1",
+            "strict_mode": False,
+            "epoch": 5,
+            "target_index": "kifu-search-multigen-retired",
+            "operation_type": None,
+            "operation_ref": None,
+            "diagnostics": {"activated_at": 1_750_000_020.0},
+        },
+        index="kifu-search-multigen-retired",
+    )
+
+    assert sync.recover_pending(engine) == {"status": "ready", "epoch": 6}
+    assert "kifu-search-b-pend" not in es.indices
+    assert "kifu-search-b-ready" not in es.indices
+    assert "kifu-search-old-a" in es.indices
+    assert "kifu-search-multigen-retired" in es.indices
+
+    # Fail-closed bounds must remain intact:
+    # 1. outcome == "unknown" still raises SearchIndexPending
+    _seed_pending_candidate(
+        es,
+        "kifu-search-unknown-older",
+        epoch=5,
+        operation_type="unknown_op",
+        operation_ref={"x": 1},
+        source_index="kifu-search-old-a",
+        source_epoch=4,
+    )
+    es.indices["kifu-search-unknown-older"]["settings"]["index"]["creation_date"] = "1750000004000"
+    with pytest.raises(sync.SearchIndexPending, match="unresolved"):
+        sync.recover_pending(engine)
+    es.delete_index("kifu-search-unknown-older")
+
+    # 2. committed pending created AFTER green still raises SearchIndexPending
+    _seed_pending_candidate(
+        es,
+        "kifu-search-future-pend",
+        epoch=5,
+        operation_type="sync_ids",
+        operation_ref={"album_ids": []},
+        source_index="kifu-search-old-a",
+        source_epoch=4,
+    )
+    es.indices["kifu-search-future-pend"]["settings"]["index"]["creation_date"] = "1750000030000"
+    with pytest.raises(sync.SearchIndexPending, match="diverges"):
+        sync.recover_pending(engine)
+    es.delete_index("kifu-search-future-pend")
+
+    # 3. unactivated ready created AFTER green still raises SearchIndexPending
+    _seed_pending_candidate(
+        es,
+        "kifu-search-future-ready",
+        epoch=5,
+        status="ready",
+        source_index="kifu-search-old-a",
+        source_epoch=4,
+    )
+    es.indices["kifu-search-future-ready"]["settings"]["index"]["creation_date"] = "1750000030000"
+    with pytest.raises(sync.SearchIndexPending, match="unrecognized"):
+        sync.recover_pending(engine)
+    es.delete_index("kifu-search-future-ready")
+
+    # 4. non-cli_build active index still raises on divergent older pending candidate
+    es.state["diagnostics"].pop("build_kind")
+    _seed_pending_candidate(
+        es,
+        "kifu-search-noncli-div",
+        epoch=5,
+        operation_type="sync_ids",
+        operation_ref={"album_ids": []},
+        source_index="kifu-search-old-a",
+        source_epoch=4,
+    )
+    es.indices["kifu-search-noncli-div"]["settings"]["index"]["creation_date"] = "1750000004000"
+    with pytest.raises(sync.SearchIndexPending, match="diverges"):
+        sync.recover_pending(engine)
+    es.delete_index("kifu-search-noncli-div")
+
+
+def test_prune_aborts_if_reactivated_and_reretired_without_activated_at_via_epoch_check(setup, monkeypatch):
+    sync, engine, es = setup
+    now = 1_750_000_500.0
+    clock = [now]
+    monkeypatch.setattr(sync, "time", lambda: clock[0])
+    monkeypatch.setenv("KIFU_ES_RETAIN_PREVIOUS_INDICES", "0")
+    monkeypatch.setenv("KIFU_ES_INDEX_DRAIN_SECONDS", "10.0")
+
+    g0_idx = "kifu-search-g0-no-stamp"
+    active_idx = "kifu-search-test-1"
+
+    es.create_index(g0_idx, creation_date_ms=1_750_000_001_000)
+    es.put_document(
+        "sync-state",
+        {
+            "doc_kind": "sync_state",
+            "status": "ready",
+            "schema_version": "kifu-search-v1",
+            "strict_mode": False,
+            "epoch": 3,
+            "target_index": g0_idx,
+            "operation_type": None,
+            "operation_ref": None,
+            "diagnostics": {},
+        },
+        index=g0_idx,
+    )
+    # Active index also has NO activated_at (e.g. previous _stamp_activated_at failed), so prune uses plan_now
+    es.state["diagnostics"] = {"retired_from": g0_idx}
+
+    def reactivate_and_reretire_without_activated_at(secs):
+        clock[0] += secs
+        # During the 10s sleep, g0 was rolled back to (epoch=5) and active_idx was re-activated (epoch=6),
+        # both with failed _stamp_activated_at (activated_at remains absent on both!).
+        es.indices[g0_idx]["docs"]["sync-state"]["epoch"] = 5
+        es.state["epoch"] = 6
+        es.state["diagnostics"] = {"retired_from": g0_idx}
+
+    monkeypatch.setattr(sync, "sleep", reactivate_and_reretire_without_activated_at)
+    deleted = sync.prune_after_sync(
+        {"active_index": active_idx},
+        client=es,
+        engine=engine,
+    )
+    assert g0_idx not in deleted
+    assert g0_idx in es.indices

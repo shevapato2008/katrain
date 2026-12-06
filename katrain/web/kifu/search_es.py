@@ -261,6 +261,10 @@ def _ensure_shards_acknowledged(value, index, action):
         raise error
 
 
+def _server_timeout_arg(client_timeout: float) -> str:
+    return f"{max(100, int(client_timeout * 350))}ms"
+
+
 @dataclass(frozen=True)
 class SearchSettings:
     url: str
@@ -517,7 +521,7 @@ class ElasticsearchClient:
         target = self._validate_managed_target(index)
         pending = list(actions)
         for action in pending:
-            if "_index" in action:
+            if isinstance(action, dict) and "_index" in action:
                 self._validate_managed_target(action["_index"], allow_none=False)
         body = encode_bulk(pending)
         if len(pending) > MAX_BULK_ACTIONS or len(body) > MAX_BULK_BYTES:
@@ -596,12 +600,15 @@ class ElasticsearchClient:
 
     def update_settings(self, settings, *, index=None):
         self._writer_or_admin()
-        return self.request(
+        value = self.request(
             "PUT",
             f"/{self._validate_managed_index(index)}/_settings",
             json={"index": settings},
             timeout=self._lifecycle_timeout(),
         )
+        if value.get("acknowledged") is not True:
+            raise SearchUnavailable("Elasticsearch settings update was not acknowledged")
+        return value
 
     def resolve_aliases(self, alias=None) -> list[str]:
         target = self._validate_managed_target(alias)
@@ -693,7 +700,7 @@ class ElasticsearchClient:
         else:
             raise SearchUnavailable(f"clone target {target} already exists")
 
-        wait_s = max(1, int(min(20, client_timeout * 0.4)))
+        wait_arg = _server_timeout_arg(client_timeout)
         clone_settings = {
             "index.number_of_replicas": 0,
             "index.blocks.write": None,
@@ -702,13 +709,13 @@ class ElasticsearchClient:
         }
         clone_succeeded = False
         clone_error = None
-        self.update_settings({"blocks.write": True}, index=source)
         try:
+            self.update_settings({"blocks.write": True}, index=source)
             value = self.request(
                 "POST",
                 f"/{src}/_clone/{dst}",
                 json={"settings": clone_settings},
-                params={"wait_for_active_shards": "1", "timeout": f"{wait_s}s", "master_timeout": f"{wait_s}s"},
+                params={"wait_for_active_shards": "1", "timeout": wait_arg, "master_timeout": wait_arg},
                 timeout=client_timeout,
             )
             _ensure_shards_acknowledged(value, target, "clone")
@@ -751,11 +758,14 @@ class ElasticsearchClient:
             {"remove": {"index": target, "alias": self.settings.index_alias, "must_exist": True}} for target in current
         ]
         actions.append({"add": {"index": index, "alias": self.settings.index_alias}})
+        timeout = self._lifecycle_timeout()
+        wait_arg = _server_timeout_arg(timeout)
         value = self.request(
             "POST",
             "/_aliases",
             json={"actions": actions},
-            timeout=self._lifecycle_timeout(),
+            params={"timeout": wait_arg, "master_timeout": wait_arg},
+            timeout=timeout,
         )
         if value.get("acknowledged") is not True or value.get("errors"):
             raise SearchUnavailable("Elasticsearch alias activation was not acknowledged")

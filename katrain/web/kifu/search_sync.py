@@ -632,11 +632,15 @@ def _verify_blue_index(conn, client, token, actions):
         if blue_albums != expected_albums or blue_visible != expected_visible:
             raise SearchIndexPending(ref, "blue album counts diverge from drift-adjusted baseline")
 
-    return {
+    verification = {
         "album_count": blue_albums,
         "visible_count": blue_visible,
         "verified_action_ids": len(final_ops),
     }
+    if conn is not None and hasattr(conn, "scalars"):
+        duplicate_ids = sorted(conn.scalars(select(KifuAlbum.id).where(KifuAlbum.duplicate_of_id.is_not(None))))
+        verification["duplicate_ids_sha256"] = canonical_sha256(duplicate_ids)
+    return verification
 
 
 @contextmanager
@@ -710,6 +714,7 @@ def _is_valid_superseded_manual_record(path, record):
             and bool(record["input_sha256"])
             and isinstance(record.get("record_sha256"), str)
             and bool(record["record_sha256"])
+            and ("run_id" not in record or (isinstance(record["run_id"], str) and bool(record["run_id"])))
             and type(record.get("source_count")) is int
             and record["source_count"] > 0
             and type(record.get("affected_album_count")) is int
@@ -771,18 +776,7 @@ def _inspect_candidate_state(client, idx):
         if exc.status_code == 404:
             return {"delete": True, "state": None}
         if exc.status_code == 503:
-            try:
-                recovery = client.request("GET", f"/{idx}/_recovery")
-            except SearchUnavailable:
-                raise exc
-            entry = recovery.get(idx) if isinstance(recovery, dict) else None
-            shards = entry.get("shards") if isinstance(entry, dict) else None
-            if not recovery or entry is None or shards == []:
-                return {"delete": True, "state": None}
-            if isinstance(shards, list) and any(
-                not isinstance(shard, dict) or shard.get("stage") != "DONE" for shard in shards
-            ):
-                raise SearchIndexPending(None, f"candidate {idx} has active recovery") from exc
+            raise SearchIndexPending(None, f"candidate {idx} is unreadable or recovering") from exc
         raise
     if doc.get("found") is False:
         return {"delete": True, "state": None}
@@ -996,7 +990,10 @@ def _parse_drain_seconds():
     return val
 
 
-def _collect_retired_indices(es, all_indices, active_index, active_aliases, active_creation_ms):
+def _collect_retired_indices(es, all_indices, active_index, active_aliases, active_creation_ms, active_state=None):
+    active_state_dict = active_state if isinstance(active_state, dict) else {}
+    active_epoch = active_state_dict.get("epoch") if type(active_state_dict.get("epoch")) is int else -1
+    active_diag = active_state_dict.get("diagnostics") if isinstance(active_state_dict.get("diagnostics"), dict) else {}
     retired = []
     for idx, entry in all_indices.items():
         if idx == active_index or idx in active_aliases or entry.get("aliases"):
@@ -1019,12 +1016,14 @@ def _collect_retired_indices(es, all_indices, active_index, active_aliases, acti
         if diag.get("build_kind") == "cli_build" and creation_ms > active_creation_ms and "activated_at" not in diag:
             continue
         activated_at = diag.get("activated_at")
+        epoch = state.get("epoch") if type(state.get("epoch")) is int else -1
+        if not ("activated_at" in diag or epoch <= active_epoch or idx == active_diag.get("retired_from")):
+            continue
         effective_activated_sec = (
             float(activated_at)
             if isinstance(activated_at, (int, float)) and not isinstance(activated_at, bool)
             else creation_ms / 1000.0
         )
-        epoch = state.get("epoch") if type(state.get("epoch")) is int else -1
         retired.append(
             {
                 "index": idx,
@@ -1039,6 +1038,58 @@ def _collect_retired_indices(es, all_indices, active_index, active_aliases, acti
         reverse=True,
     )
     return retired
+
+
+def _compute_delete_targets(
+    es,
+    all_indices,
+    active_index,
+    active_aliases,
+    active_state,
+    retain_previous,
+    just_retired,
+    just_retired_at,
+    *,
+    fallback_now=None,
+):
+    if not active_index or active_index not in active_aliases or len(active_aliases) != 1:
+        return []
+    active_entry = all_indices.get(active_index)
+    if not isinstance(active_entry, dict):
+        return []
+    active_creation_ms = _creation_date_ms(active_entry)
+    active_state_dict = active_state if isinstance(active_state, dict) else {}
+    active_diag = active_state_dict.get("diagnostics") if isinstance(active_state_dict.get("diagnostics"), dict) else {}
+    active_activated_at = active_diag.get("activated_at")
+
+    retired = _collect_retired_indices(
+        es,
+        all_indices,
+        active_index,
+        active_aliases,
+        active_creation_ms,
+        active_state=active_state_dict,
+    )
+    ordered = [{"index": active_index, "activated_at": active_activated_at}, *retired]
+    default_now = time() if fallback_now is None else fallback_now
+    delete_targets = []
+    for pos in range(1 + retain_previous, len(ordered)):
+        candidate = ordered[pos]
+        successor = ordered[pos - 1]
+        if (
+            candidate["index"] == just_retired
+            and isinstance(just_retired_at, (int, float))
+            and not isinstance(just_retired_at, bool)
+        ):
+            retired_at = float(just_retired_at)
+        else:
+            succ_act = successor.get("activated_at")
+            if isinstance(succ_act, (int, float)) and not isinstance(succ_act, bool):
+                retired_at = float(succ_act)
+            else:
+                retired_at = default_now
+        delete_targets.append((candidate["index"], retired_at))
+    return delete_targets
 
 
 def prune_after_sync(prune_context, *, client=None, engine=None) -> list[str]:
@@ -1065,53 +1116,92 @@ def prune_after_sync(prune_context, *, client=None, engine=None) -> list[str]:
             return deleted
 
         all_indices = es.list_indices()
-        active_entry = all_indices.get(active_index)
-        if not isinstance(active_entry, dict):
+        if not isinstance(all_indices.get(active_index), dict):
             return deleted
-        active_creation_ms = _creation_date_ms(active_entry)
         active_state = _read_sync_state(es, active_index) or {}
         active_diag = active_state.get("diagnostics") if isinstance(active_state.get("diagnostics"), dict) else {}
         active_activated_at = active_diag.get("activated_at")
-
-        retired = _collect_retired_indices(es, all_indices, active_index, active_aliases, active_creation_ms)
-
-        ordered = [{"index": active_index, "activated_at": active_activated_at}, *retired]
         just_retired = ctx.get("just_retired")
         just_retired_at = ctx.get("just_retired_at")
 
-        delete_targets = []
-        for pos in range(1 + retain_previous, len(ordered)):
-            candidate = ordered[pos]
-            successor = ordered[pos - 1]
-            if (
-                candidate["index"] == just_retired
-                and isinstance(just_retired_at, (int, float))
-                and not isinstance(just_retired_at, bool)
-            ):
-                retired_at = float(just_retired_at)
-            else:
-                succ_act = successor.get("activated_at")
-                if isinstance(succ_act, (int, float)) and not isinstance(succ_act, bool):
-                    retired_at = float(succ_act)
-                else:
-                    retired_at = time()
-            delete_targets.append((candidate["index"], retired_at))
+        plan_now = time()
+        delete_targets = _compute_delete_targets(
+            es,
+            all_indices,
+            active_index,
+            active_aliases,
+            active_state,
+            retain_previous,
+            just_retired,
+            just_retired_at,
+            fallback_now=plan_now,
+        )
 
         for idx, retired_at in reversed(delete_targets):
+            try:
+                planned_state = _read_sync_state(es, idx) or {}
+            except Exception:
+                continue
+            planned_diag = (
+                planned_state.get("diagnostics") if isinstance(planned_state.get("diagnostics"), dict) else {}
+            )
+            planned_cand_activated_at = planned_diag.get("activated_at")
+            planned_cand_creation_ms = _creation_date_ms(all_indices.get(idx))
+
             remaining = max(0.0, drain_seconds - (time() - retired_at))
             if remaining > 0.0:
                 sleep(remaining)
             try:
 
                 def _delete_if_unaliased():
-                    current_aliases = set(es.resolve_aliases())
+                    current_aliases = es.resolve_aliases()
+                    if len(current_aliases) != 1:
+                        return False
+                    current_active = current_aliases[0]
                     current_indices = es.list_indices()
                     if (
                         idx not in current_indices
-                        or idx == active_index
+                        or idx == current_active
                         or idx in current_aliases
                         or current_indices[idx].get("aliases")
                     ):
+                        return False
+                    current_active_state = _read_sync_state(es, current_active) or {}
+                    current_active_diag = (
+                        current_active_state.get("diagnostics")
+                        if isinstance(current_active_state.get("diagnostics"), dict)
+                        else {}
+                    )
+                    current_idx_state = _read_sync_state(es, idx) or {}
+                    current_idx_diag = (
+                        current_idx_state.get("diagnostics")
+                        if isinstance(current_idx_state.get("diagnostics"), dict)
+                        else {}
+                    )
+                    now_locked = time()
+                    same_generation = (
+                        current_active == active_index
+                        and current_active_diag.get("activated_at") == active_activated_at
+                        and current_idx_diag.get("activated_at") == planned_cand_activated_at
+                        and _creation_date_ms(current_indices.get(idx)) == planned_cand_creation_ms
+                    )
+                    fresh_targets = dict(
+                        _compute_delete_targets(
+                            es,
+                            current_indices,
+                            current_active,
+                            current_aliases,
+                            current_active_state,
+                            retain_previous,
+                            just_retired if same_generation else None,
+                            just_retired_at if same_generation else None,
+                            fallback_now=plan_now if same_generation else now_locked,
+                        )
+                    )
+                    if idx not in fresh_targets:
+                        return False
+                    fresh_retired_at = fresh_targets[idx]
+                    if (now_locked - fresh_retired_at) < drain_seconds:
                         return False
                     es.delete_index(idx)
                     return True
@@ -1430,6 +1520,7 @@ def _read_manual_record(ref):
         != record.get("record_sha256")
         or not isinstance(record.get("source_paths"), list)
         or not 0 < len(record["source_paths"]) <= 500
+        or ("run_id" in record and (not isinstance(record["run_id"], str) or not record["run_id"]))
     ):
         raise ValueError("manual import original recovery record changed")
     for row in record["source_paths"]:
@@ -1454,6 +1545,7 @@ def prepare_manual_import(path, input_sha256, source_paths):
     """
     import json
     from pathlib import Path
+    from uuid import uuid4
 
     path = Path(path).absolute()
     if path.exists():
@@ -1464,7 +1556,13 @@ def prepare_manual_import(path, input_sha256, source_paths):
             raise ValueError("unresolved manual import recovery record; repair it before importing")
     if not isinstance(source_paths, list) or not 0 < len(source_paths) <= 500:
         raise ValueError("manual import requires 1 to 500 finite source keys")
-    record = {"version": 1, "status": "pending", "input_sha256": input_sha256, "source_paths": source_paths}
+    record = {
+        "version": 1,
+        "status": "pending",
+        "run_id": uuid4().hex,
+        "input_sha256": input_sha256,
+        "source_paths": source_paths,
+    }
     record["record_sha256"] = canonical_sha256(record)
     _atomic_private_json(path, record)
     ref = {"record_path": str(path), "input_sha256": input_sha256, "record_sha256": record["record_sha256"]}
@@ -1485,17 +1583,17 @@ def _manual_scope(conn, ref):
 
 def _summarize_manual(ref, scope):
     record = _read_manual_record(ref)
-    _atomic_private_json(
-        ref["record_path"],
-        {
-            "version": 1,
-            "status": "repaired",
-            "input_sha256": record["input_sha256"],
-            "record_sha256": record["record_sha256"],
-            "source_count": len(record["source_paths"]),
-            "affected_album_count": len(scope.album_ids),
-        },
-    )
+    summary = {
+        "version": 1,
+        "status": "repaired",
+        "input_sha256": record["input_sha256"],
+        "record_sha256": record["record_sha256"],
+        "source_count": len(record["source_paths"]),
+        "affected_album_count": len(scope.album_ids),
+    }
+    if "run_id" in record:
+        summary["run_id"] = record["run_id"]
+    _atomic_private_json(ref["record_path"], summary)
 
 
 def repair_manual_import(engine, path):

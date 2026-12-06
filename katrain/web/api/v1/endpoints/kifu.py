@@ -10,7 +10,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import case, false, func, or_
+from sqlalchemy import case, false, func, or_, select
 from sqlalchemy.orm import Session, defer, load_only
 from starlette.concurrency import run_in_threadpool
 from katrain.core.sgf_parser import SGF
@@ -54,6 +54,7 @@ from katrain.web.kifu.round_names import display_round_name
 from katrain.web.kifu.library import report_availability
 from katrain.web.kifu.library_search import HISTORICAL_PLAYER_ALIASES, public_player_id, unique_exact_player_id
 from katrain.web.kifu.library import begin_read_snapshot
+from katrain.web.kifu.name_candidates import canonical_sha256
 from katrain.web.core.config import settings
 from katrain.web.kifu.search_documents import (
     SCHEMA_VERSION,
@@ -68,6 +69,7 @@ from katrain.web.kifu.search_terms import compile_query, merge_classifications
 router = APIRouter()
 
 _HISTORICAL_PLAYER_ALIASES = HISTORICAL_PLAYER_ALIASES
+_MAX_PRE_EXCLUDED_DUPLICATES = 10000
 
 
 def _obscured_program_event_ids_loaded(db: Session, albums: list, selected_events: dict) -> set[int]:
@@ -505,7 +507,33 @@ async def _load_search_context(client, ids, q, player_id, lang):
         "include_provisional": not strict_names_enabled() and name_display_language(lang) == "cn",
     }
     compiled = compile_query(classification, q, player_id)
-    return index, epoch, compiled
+    return index, epoch, compiled, state
+
+
+def _pre_search_pg_guards(session_factory, player_id, state):
+    diag = state.get("diagnostics") if isinstance(state, dict) else None
+    verification = diag.get("verification") if isinstance(diag, dict) else None
+    expected_dup_sha = verification.get("duplicate_ids_sha256") if isinstance(verification, dict) else None
+    if session_factory is None or (player_id is None and not isinstance(expected_dup_sha, str)):
+        return True, set()
+    with session_factory() as db:
+        begin_read_snapshot(db)
+        if player_id is not None and not public_player_id(db, player_id):
+            return False, set()
+        if isinstance(expected_dup_sha, str):
+            dup_ids = sorted(db.scalars(select(KifuAlbum.id).where(KifuAlbum.duplicate_of_id.is_not(None))))
+            if canonical_sha256(dup_ids) != expected_dup_sha:
+                return True, set(dup_ids[-_MAX_PRE_EXCLUDED_DUPLICATES:])
+    return True, set()
+
+
+async def _run_pre_search_pg_guards(session_factory, player_id, state):
+    diag = state.get("diagnostics") if isinstance(state, dict) else None
+    verification = diag.get("verification") if isinstance(diag, dict) else None
+    expected_dup_sha = verification.get("duplicate_ids_sha256") if isinstance(verification, dict) else None
+    if session_factory is None or (player_id is None and not isinstance(expected_dup_sha, str)):
+        return True, set()
+    return await run_in_threadpool(_pre_search_pg_guards, session_factory, player_id, state)
 
 
 async def read_album_page_elasticsearch(
@@ -515,19 +543,58 @@ async def read_album_page_elasticsearch(
     _validate_list_params(q, player_id, lang)
     timings = {} if timings is None else timings
     max_visibility_retries = 2
+    max_pruned_restarts = 1
     try:
         started = perf_counter()
         ids = _metadata_document_ids(q, player_id)
-        index, epoch, compiled = await _load_search_context(client, ids, q, player_id, lang)
+        index, epoch, compiled, state = await _load_search_context(client, ids, q, player_id, lang)
         timings["kifu_term"] = (perf_counter() - started) * 1000
+        player_public, pre_excluded_ids = await _run_pre_search_pg_guards(session_factory, player_id, state)
         offset = (page - 1) * page_size
         excluded_ids: set[int] = set()
+        visibility_retries = 0
+        pruned_restarts = 0
 
-        for attempt in range(max_visibility_retries + 1):
+        async def _reload_if_pruned(exc):
+            nonlocal index, epoch, compiled, state, player_public, pre_excluded_ids
+            nonlocal visibility_retries, pruned_restarts
+            if exc.status_code != 404 or pruned_restarts >= max_pruned_restarts:
+                raise exc
+            term_started = perf_counter()
+            new_index, new_epoch, new_compiled, new_state = await _load_search_context(client, ids, q, player_id, lang)
+            timings["kifu_term"] = (perf_counter() - term_started) * 1000
+            if new_index == index:
+                raise exc
+            pruned_restarts += 1
+            visibility_retries = 0
+            excluded_ids.clear()
+            index, epoch, compiled, state = new_index, new_epoch, new_compiled, new_state
+            player_public, pre_excluded_ids = await _run_pre_search_pg_guards(session_factory, player_id, state)
+
+        while True:
+            if not player_public:
+                started = perf_counter()
+                try:
+                    final = await client.get_document(SYNC_STATE_DOCUMENT_ID, index=index)
+                except SearchUnavailable as exc:
+                    await _reload_if_pruned(exc)
+                    continue
+                final_state = _checked_search_state(final)
+                if final["_index"] != index or final_state["epoch"] != epoch:
+                    raise SearchUnavailable("Search changed during the request")
+                timings["kifu_state_final"] = (perf_counter() - started) * 1000
+                return KifuAlbumListResponse(items=[], total=0, page=page, page_size=page_size, preview=None)
+
+            all_excluded = pre_excluded_ids | excluded_ids
             effective_compiled = compiled
-            if excluded_ids:
+            if all_excluded:
+                sorted_excluded = sorted(all_excluded)
                 query = deepcopy(compiled["query"])
-                query["bool"].setdefault("must_not", []).append({"terms": {"album_id": sorted(excluded_ids)}})
+                must_not = query["bool"].setdefault("must_not", [])
+                for start in range(0, len(sorted_excluded), _MAX_PRE_EXCLUDED_DUPLICATES):
+                    must_not.append(
+                        {"terms": {"album_id": sorted_excluded[start : start + _MAX_PRE_EXCLUDED_DUPLICATES]}}
+                    )
                 effective_compiled = {**compiled, "query": query}
             body = {**effective_compiled, "track_total_hits": True, "size": page_size}
             if offset + page_size > MAX_RESULT_WINDOW:
@@ -535,7 +602,11 @@ async def read_album_page_elasticsearch(
             else:
                 body["from"] = offset
             started = perf_counter()
-            found = await client.search(body, index=index)
+            try:
+                found = await client.search(body, index=index)
+            except SearchUnavailable as exc:
+                await _reload_if_pruned(exc)
+                continue
             timings["kifu_es"] = (perf_counter() - started) * 1000
             total = found.get("hits", {}).get("total", {})
             hits = found.get("hits", {}).get("hits")
@@ -562,24 +633,32 @@ async def read_album_page_elasticsearch(
                 else:
                     page_result = KifuAlbumListResponse(items=[], total=total["value"], page=page, page_size=page_size)
             except SearchStalePage as stale:
-                if not stale.stale_ids or attempt >= max_visibility_retries:
+                if not stale.stale_ids or visibility_retries >= max_visibility_retries:
                     raise
                 term_started = perf_counter()
-                new_index, new_epoch, new_compiled = await _load_search_context(client, ids, q, player_id, lang)
+                new_index, new_epoch, new_compiled, new_state = await _load_search_context(
+                    client, ids, q, player_id, lang
+                )
                 timings["kifu_term"] = (perf_counter() - term_started) * 1000
+                visibility_retries += 1
                 if new_index != index:
                     excluded_ids.clear()
-                    index, epoch, compiled = new_index, new_epoch, new_compiled
+                    index, epoch, compiled, state = new_index, new_epoch, new_compiled, new_state
                 else:
                     previous_count = len(excluded_ids)
                     excluded_ids.update(stale.stale_ids)
                     if len(excluded_ids) == previous_count:
                         raise
-                    epoch, compiled = new_epoch, new_compiled
+                    epoch, compiled, state = new_epoch, new_compiled, new_state
+                player_public, pre_excluded_ids = await _run_pre_search_pg_guards(session_factory, player_id, state)
                 continue
             timings["kifu_enrich"] = (perf_counter() - started) * 1000
             started = perf_counter()
-            final = await client.get_document(SYNC_STATE_DOCUMENT_ID, index=index)
+            try:
+                final = await client.get_document(SYNC_STATE_DOCUMENT_ID, index=index)
+            except SearchUnavailable as exc:
+                await _reload_if_pruned(exc)
+                continue
             final_state = _checked_search_state(final)
             if final["_index"] != index or final_state["epoch"] != epoch:
                 raise SearchUnavailable("Search changed during the request")

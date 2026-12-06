@@ -1037,7 +1037,12 @@ def test_blue_green_keeps_green_ready_throughout_pg_and_projection_then_swaps_at
     diag = es.state["diagnostics"]
     assert diag["language_probe"] == {"cn": {"must_hit": True}}
     assert diag["retired_from"] == "kifu-search-test-1"
-    assert diag["verification"] == {"album_count": 1, "visible_count": 1, "verified_action_ids": 506}
+    assert diag["verification"] == {
+        "album_count": 1,
+        "visible_count": 1,
+        "verified_action_ids": 506,
+        "duplicate_ids_sha256": canonical_sha256([]),
+    }
     assert isinstance(diag["activated_at"], float)
     assert diag["completed_operation_type"] == "sync_ids"
     assert diag["completed_operation_ref"] == {"album_ids": [1]}
@@ -1131,7 +1136,12 @@ def test_verification_failure_on_source_mismatch_missing_delete_or_visible_drift
     new_active = es.resolve_index()
     assert new_active != "kifu-search-test-1"
     assert es.state["diagnostics"]["pg_synced_before"] is False
-    assert es.state["diagnostics"]["verification"] == {"album_count": 4, "visible_count": 3, "verified_action_ids": 2}
+    assert es.state["diagnostics"]["verification"] == {
+        "album_count": 4,
+        "visible_count": 3,
+        "verified_action_ids": 2,
+        "duplicate_ids_sha256": canonical_sha256([]),
+    }
 
 
 def test_activate_transient_timeout_checks_alias_before_failing_and_post_lock_prune_runs_after_unlock(
@@ -1166,7 +1176,15 @@ def test_activate_transient_timeout_checks_alias_before_failing_and_post_lock_pr
     es.fail_activate = False
     monkeypatch.setenv("KIFU_ES_RETAIN_PREVIOUS_INDICES", "0")
     monkeypatch.setenv("KIFU_ES_INDEX_DRAIN_SECONDS", "0.5")
-    monkeypatch.setattr(sync, "sleep", lambda secs: (sleeps.append(secs), events.append(("sleep", secs))))
+    clock = [time.time() + 1.0]
+    monkeypatch.setattr(sync, "time", lambda: clock[0])
+
+    def controlled_sleep(secs):
+        sleeps.append(secs)
+        events.append(("sleep", secs))
+        clock[0] += secs
+
+    monkeypatch.setattr(sync, "sleep", controlled_sleep)
 
     class FakeResult:
         def scalar_one(self):
@@ -1258,9 +1276,15 @@ def test_activate_transient_timeout_checks_alias_before_failing_and_post_lock_pr
 def test_prune_sorts_by_creation_date_handles_epoch_zero_rebuild_and_drain_zero_retain(setup, monkeypatch):
     sync, engine, es = setup
     now = 1_750_000_100.0
-    monkeypatch.setattr(sync, "time", lambda: now)
+    clock = [now]
+    monkeypatch.setattr(sync, "time", lambda: clock[0])
     sleeps = []
-    monkeypatch.setattr(sync, "sleep", lambda secs: sleeps.append(secs))
+
+    def controlled_sleep(secs):
+        sleeps.append(secs)
+        clock[0] += secs
+
+    monkeypatch.setattr(sync, "sleep", controlled_sleep)
 
     # Build history:
     # 1. old_pre_rebuild: epoch=42, creation=1750000001000, activated_at=now-90
@@ -1376,7 +1400,7 @@ def test_prune_sorts_by_creation_date_handles_epoch_zero_rebuild_and_drain_zero_
             "status": "ready",
             "schema_version": "kifu-search-v1",
             "strict_mode": False,
-            "epoch": 2,
+            "epoch": 0,
             "target_index": orphan_idx,
             "operation_type": None,
             "operation_ref": None,
@@ -1399,11 +1423,9 @@ def test_crash_recovery_covers_aborted_clone_pre_swap_ready_manual_import_multip
     monkeypatch.setenv("KIFU_ES_RETAIN_PREVIOUS_INDICES", "1")
     monkeypatch.setattr(sync, "_project_actions", lambda conn, scope: [])
 
-    # (a) Crashed clone (target_index == green != idx), missing sync-state, 503 with empty recovery, & building
+    # (a) Crashed clone (target_index == green != idx), missing sync-state, & building
     es.clone_index("kifu-search-test-1", "kifu-search-aborted-clone")  # target_index still kifu-search-test-1!
     es.create_index("kifu-search-missing-state")
-    es.create_index("kifu-search-broken-503", recovery={"kifu-search-broken-503": {"shards": []}})
-    es.indices["kifu-search-broken-503"]["fail_get_status"] = 503
     es.create_index("kifu-search-building")
     es.put_document(
         "sync-state",
@@ -1717,3 +1739,151 @@ def test_consecutive_shared_record_manual_imports_cancel_and_recovery_never_wedg
     manual_path.write_text(json.dumps({"version": 1, "status": "bogus"}))
     with pytest.raises(ValueError, match="changed"):
         sync.recover_pending(engine)
+
+
+def test_inspect_candidate_503_with_empty_recovery_fails_closed_and_preserves_pending_candidate(setup):
+    sync, engine, es = setup
+    for idx_name, rec in (
+        ("kifu-search-503-empty-rec", {}),
+        ("kifu-search-503-empty-shards", {"kifu-search-503-empty-shards": {"shards": []}}),
+    ):
+        _seed_pending_candidate(
+            es,
+            idx_name,
+            epoch=5,
+            operation_type="sync_ids",
+            operation_ref={"album_ids": []},
+            source_index="kifu-search-test-1",
+            source_epoch=4,
+        )
+        es.indices[idx_name]["recovery"] = rec
+        es.indices[idx_name]["fail_get_status"] = 503
+        with pytest.raises(sync.SearchIndexPending):
+            sync.recover_pending(engine)
+        assert idx_name in es.indices
+        assert es.indices[idx_name]["docs"]["sync-state"]["status"] == "pending"
+        es.delete_index(idx_name)
+
+
+def test_prune_never_deletes_unactivated_ready_successor_and_aborts_if_reactivated_during_sleep(setup, monkeypatch):
+    sync, engine, es = setup
+    now = 1_750_000_500.0
+    clock = [now]
+    monkeypatch.setattr(sync, "time", lambda: clock[0])
+    monkeypatch.setenv("KIFU_ES_RETAIN_PREVIOUS_INDICES", "0")
+    monkeypatch.setenv("KIFU_ES_INDEX_DRAIN_SECONDS", "10.0")
+
+    # (a) Crashed pre-swap "ready" candidate (epoch > active.epoch, no activated_at, build_kind != cli_build)
+    # MUST NEVER be collected or deleted even with retain_previous=0
+    active_idx = "kifu-search-test-1"
+    es.state["diagnostics"] = {"activated_at": now - 30.0}
+    preswap_idx = "kifu-search-preswap-ready"
+    _seed_pending_candidate(
+        es,
+        preswap_idx,
+        epoch=5,
+        status="ready",
+        source_index=active_idx,
+        source_epoch=4,
+        extra_diagnostics={"verification": {"album_count": 0, "visible_count": 0, "verified_action_ids": 0}},
+    )
+    deleted_a = sync.prune_after_sync({"active_index": active_idx}, client=es, engine=engine)
+    assert deleted_a == []
+    assert preswap_idx in es.indices
+    es.delete_index(preswap_idx)
+
+    # (b) Older retired g0 starts with retired_at = now - 5.0 -> sleeps 5.0s;
+    # during sleep, g0 is re-activated and re-retired by g2 at now + 3.0 (fresh age = 2.0s < 10.0s) -> ABORT delete!
+    g0_idx = "kifu-search-g0-retired"
+    g2_idx = "kifu-search-g2-newer"
+    es.create_index(g0_idx, creation_date_ms=1_750_000_001_000)
+    es.put_document(
+        "sync-state",
+        {
+            "doc_kind": "sync_state",
+            "status": "ready",
+            "schema_version": "kifu-search-v1",
+            "strict_mode": False,
+            "epoch": 3,
+            "target_index": g0_idx,
+            "operation_type": None,
+            "operation_ref": None,
+            "diagnostics": {"activated_at": now - 30.0},
+        },
+        index=g0_idx,
+    )
+    es.state["diagnostics"] = {"activated_at": now - 5.0, "retired_from": g0_idx}
+
+    def reactivate_and_reretire_during_sleep(secs):
+        clock[0] += secs
+        # g0 was reactivated at now+2.0 and re-retired by g2 at now+3.0 (clock[0] is now+5.0 -> age 2.0 < 10.0)
+        es.indices[g0_idx]["docs"]["sync-state"]["epoch"] = 5
+        es.indices[g0_idx]["docs"]["sync-state"]["diagnostics"]["activated_at"] = now + 2.0
+        es.create_index(g2_idx, creation_date_ms=1_750_000_600_000)
+        es.put_document(
+            "sync-state",
+            {
+                "doc_kind": "sync_state",
+                "status": "ready",
+                "schema_version": "kifu-search-v1",
+                "strict_mode": False,
+                "epoch": 6,
+                "target_index": g2_idx,
+                "operation_type": None,
+                "operation_ref": None,
+                "diagnostics": {"activated_at": now + 3.0, "retired_from": g0_idx},
+            },
+            index=g2_idx,
+        )
+        es.indices[active_idx]["aliases"].pop(es.alias, None)
+        es.indices[g2_idx]["aliases"][es.alias] = {}
+
+    monkeypatch.setattr(sync, "sleep", reactivate_and_reretire_during_sleep)
+    deleted_b = sync.prune_after_sync(
+        {"active_index": active_idx, "just_retired": g0_idx, "just_retired_at": now - 5.0},
+        client=es,
+        engine=engine,
+    )
+    assert g0_idx not in deleted_b
+    assert g0_idx in es.indices
+
+
+def test_prepare_manual_import_consecutive_identical_inputs_produce_distinct_runs(setup, tmp_path, monkeypatch):
+    sync, engine, es = setup
+    monkeypatch.setenv("KIFU_ES_INDEX_DRAIN_SECONDS", "0")
+    manual_path = tmp_path / "manual-identical.json"
+    source_keys = [{"source_path": "identical.sgf", "old_album_id": None}]
+
+    # Run 1 succeeds
+    ref_1 = sync.prepare_manual_import(manual_path, "a" * 64, source_keys)
+    with name_batch._locked_write(engine, search_operation=("manual_import", ref_1)) as conn:
+        conn.execute(
+            KifuAlbum.__table__.insert().values(
+                id=201, player_black="B", player_white="W", sgf_content="(;)", source_path="identical.sgf"
+            )
+        )
+    assert json.loads(manual_path.read_text())["status"] == "repaired"
+
+    # Run 2 with IDENTICAL path, input_sha256, source_paths MUST get a distinct record_sha256
+    ref_2 = sync.prepare_manual_import(manual_path, "a" * 64, source_keys)
+    assert ref_2["record_sha256"] != ref_1["record_sha256"]
+
+    # Simulate Run 2 interrupted before completion (pending candidate + pending file on disk)
+    es.fail_bulk = True
+    with pytest.raises(sync.SearchIndexPending):
+        with name_batch._locked_write(engine, search_operation=("manual_import", ref_2)):
+            pass
+    es.fail_bulk = False
+    assert json.loads(manual_path.read_text())["status"] == "pending"
+
+    # Even if we check green's superseded ref_1 directly, it MUST NOT falsely mark Run 2's pending file as repaired!
+    with engine.connect() as conn:
+        assert sync._finalize_manual_if_pending(conn, ref_1, allow_superseded=True) is False
+    assert json.loads(manual_path.read_text())["status"] == "pending"
+    assert json.loads(manual_path.read_text())["record_sha256"] == ref_2["record_sha256"]
+
+    # recover_pending repairs Run 2 cleanly
+    assert sync.recover_pending(engine)["status"] == "ready"
+    summary_2 = json.loads(manual_path.read_text())
+    assert summary_2["status"] == "repaired"
+    assert summary_2["record_sha256"] == ref_2["record_sha256"]

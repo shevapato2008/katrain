@@ -748,6 +748,7 @@ async def test_concurrent_readers_zero_503_during_slow_projection_and_swap(env, 
         async def blast_wave():
             requests_to_send = [
                 ("all", http.get("/api/v1/kifu/albums", params={"page": 1, "page_size": 3, "lang": "cn"})),
+                ("empty_q", http.get("/api/v1/kifu/albums", params={"q": "", "page": 1, "page_size": 3, "lang": "cn"})),
                 (
                     "name",
                     http.get("/api/v1/kifu/albums", params={"q": "王星昊", "page": 1, "page_size": 3, "lang": "cn"}),
@@ -799,7 +800,7 @@ async def test_concurrent_readers_zero_503_during_slow_projection_and_swap(env, 
     statuses = [status for _, status, _ in observations]
     assert all(status == 200 for status in statuses), f"unexpected non-200 statuses: {statuses}"
 
-    list_obs = [(kind, body) for kind, _, body in observations if kind in {"all", "name", "player"}]
+    list_obs = [(kind, body) for kind, _, body in observations if kind in {"all", "empty_q", "name", "player"}]
     ready_obs = [body for kind, _, body in observations if kind == "ready"]
 
     seen_pre_swap = False
@@ -1031,7 +1032,7 @@ async def test_inflight_reader_spanning_multiple_swaps_completes_200_via_drain_g
     engine, _session_factory, backend, _read_client, app = env
     _seed_catalog(engine, backend, count=4, index_name="kifu-search-g1")
     monkeypatch.setenv("KIFU_ES_RETAIN_PREVIOUS_INDICES", "1")
-    monkeypatch.setenv("KIFU_ES_INDEX_DRAIN_SECONDS", "0.25")
+    monkeypatch.setenv("KIFU_ES_INDEX_DRAIN_SECONDS", "5.0")
 
     search_paused = asyncio.Event()
     release_search = asyncio.Event()
@@ -1051,11 +1052,14 @@ async def test_inflight_reader_spanning_multiple_swaps_completes_200_via_drain_g
     drain_sleep_entered = threading.Event()
     release_drain_sleep = threading.Event()
     observed_sleeps = []
+    clock = [time.time()]
+    monkeypatch.setattr(search_sync, "time", lambda: clock[0])
 
     def gated_drain_sleep(seconds):
         observed_sleeps.append(seconds)
         drain_sleep_entered.set()
         assert release_drain_sleep.wait(timeout=5.0), "drain sleep release timed out"
+        clock[0] += seconds
 
     monkeypatch.setattr(search_sync, "sleep", gated_drain_sleep)
 
@@ -1099,7 +1103,7 @@ async def test_inflight_reader_spanning_multiple_swaps_completes_200_via_drain_g
             release_drain_sleep.set()
             backend.async_hook = None
 
-    assert observed_sleeps and all(0.0 < secs <= 0.25 for secs in observed_sleeps)
+    assert observed_sleeps and all(0.0 < secs <= 5.0 for secs in observed_sleeps)
     assert "kifu-search-g1" not in backend.indices
     assert g2_index in backend.indices
     assert g3_index in backend.indices
@@ -1160,3 +1164,173 @@ async def test_repeated_swaps_prune_obsolete_indices_and_never_touch_foreign_ind
         listing = await http.get("/api/v1/kifu/albums", params={"page": 1, "page_size": 3, "lang": "cn"})
         assert listing.status_code == 200
         assert listing.json()["items"][0]["display_player_black"] == "王星昊-v3"
+
+
+@pytest.mark.asyncio
+async def test_pre_offset_duplicate_of_id_shared_view_across_pages(env):
+    engine, _session_factory, backend, _read_client, app = env
+    _seed_catalog(engine, backend, count=7, index_name="kifu-search-g1")
+    # Run one real sync_ids so active green has diagnostics.verification.duplicate_ids_sha256
+    await asyncio.to_thread(search_sync.sync_ids, engine, [])
+    green_idx = backend.resolve_aliases()[0]
+    assert "duplicate_ids_sha256" in backend.indices[green_idx]["docs"]["sync-state"]["diagnostics"]["verification"]
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        # 1. Off-page duplicate (album 1 on Page 4) in PG while green is stale -> Page 1 total matches PG (total=6)
+        with Session(engine) as db:
+            db.get(KifuAlbum, 1).duplicate_of_id = 7
+            db.commit()
+
+        p1 = await http.get("/api/v1/kifu/albums", params={"page": 1, "page_size": 2, "lang": "cn"})
+        p3 = await http.get("/api/v1/kifu/albums", params={"page": 3, "page_size": 2, "lang": "cn"})
+        p4 = await http.get("/api/v1/kifu/albums", params={"page": 4, "page_size": 2, "lang": "cn"})
+        assert p1.status_code == 200 and p3.status_code == 200 and p4.status_code == 200
+        assert p1.json()["total"] == 6
+        assert [i["id"] for i in p1.json()["items"]] == [7, 6]
+        assert p3.json()["total"] == 6
+        assert [i["id"] for i in p3.json()["items"]] == [3, 2]
+        assert p4.json()["total"] == 6
+        assert p4.json()["items"] == []
+
+        # 2. Top-hit duplicate (album 7 on Page 1) -> Page 1 [6, 5] & Page 2 [4, 3] share total=5, zero overlap
+        with Session(engine) as db:
+            db.get(KifuAlbum, 7).duplicate_of_id = 6
+            db.commit()
+
+        page1 = await http.get("/api/v1/kifu/albums", params={"page": 1, "page_size": 2, "lang": "cn"})
+        page2 = await http.get("/api/v1/kifu/albums", params={"page": 2, "page_size": 2, "lang": "cn"})
+        page3 = await http.get("/api/v1/kifu/albums", params={"page": 3, "page_size": 2, "lang": "cn"})
+        assert page1.status_code == 200 and page2.status_code == 200 and page3.status_code == 200
+        ids1 = [i["id"] for i in page1.json()["items"]]
+        ids2 = [i["id"] for i in page2.json()["items"]]
+        ids3 = [i["id"] for i in page3.json()["items"]]
+        assert ids1 == [6, 5] and page1.json()["total"] == 5
+        assert ids2 == [4, 3] and page2.json()["total"] == 5
+        assert ids3 == [2] and page3.json()["total"] == 5
+        assert set(ids1).isdisjoint(ids2)
+
+
+@pytest.mark.asyncio
+async def test_revoked_public_player_id_returns_empty_200_before_swap(env):
+    engine, _session_factory, backend, _read_client, app = env
+    _seed_catalog(engine, backend, count=4, index_name="kifu-search-g1")
+    await asyncio.to_thread(search_sync.sync_ids, engine, [])
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        before = await http.get("/api/v1/kifu/albums", params={"player_id": 1, "page": 1, "page_size": 5, "lang": "cn"})
+        assert before.status_code == 200
+        assert before.json()["total"] == 4
+
+        # Revoke player 1 qualification in PG while ES still holds public_player:1
+        with Session(engine) as db:
+            for row in db.query(KifuPlayerName).filter(KifuPlayerName.player_id == 1).all():
+                row.decision_kind = "hidden"
+            db.commit()
+
+        after = await http.get("/api/v1/kifu/albums", params={"player_id": 1, "page": 1, "page_size": 5, "lang": "cn"})
+        assert after.status_code == 200
+        assert after.json() == {"items": [], "total": 0, "page": 1, "page_size": 5, "preview": None}
+
+
+@pytest.mark.asyncio
+async def test_pruned_index_404_restarts_onto_active_alias_and_returns_200(env, monkeypatch):
+    engine, _session_factory, backend, _read_client, app = env
+    _seed_catalog(engine, backend, count=4, index_name="kifu-search-g1")
+    monkeypatch.setenv("KIFU_ES_RETAIN_PREVIOUS_INDICES", "0")
+    monkeypatch.setenv("KIFU_ES_INDEX_DRAIN_SECONDS", "0")
+
+    # 1. Index pruned (404) right before final GET /{index}/_doc/sync-state -> restarts onto g2 and returns 200
+    final_get_paused = asyncio.Event()
+    release_final_get = asyncio.Event()
+
+    async def pause_before_final_get(method, path, _params, _body):
+        if method == "GET" and path == "/kifu-search-g1/_doc/sync-state":
+            final_get_paused.set()
+            await asyncio.wait_for(release_final_get.wait(), timeout=5.0)
+
+    backend.async_hook = pause_before_final_get
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        req1 = asyncio.create_task(http.get("/api/v1/kifu/albums", params={"page": 1, "page_size": 3, "lang": "cn"}))
+        try:
+            await asyncio.wait_for(final_get_paused.wait(), timeout=5.0)
+            await asyncio.to_thread(search_sync.sync_ids, engine, [])
+            g2_index = backend.resolve_aliases()[0]
+            assert "kifu-search-g1" not in backend.indices
+            assert g2_index != "kifu-search-g1"
+            release_final_get.set()
+            resp1 = await req1
+            assert resp1.status_code == 200
+            assert [item["id"] for item in resp1.json()["items"]] == [4, 3, 2]
+        finally:
+            release_final_get.set()
+            backend.async_hook = None
+            if not req1.done():
+                req1.cancel()
+                await asyncio.gather(req1, return_exceptions=True)
+
+    # 2. Index pruned (404) right before POST /{g2}/_search -> restarts onto g3 and returns 200
+    search_paused = asyncio.Event()
+    release_search = asyncio.Event()
+
+    async def pause_before_search(method, path, _params, _body):
+        if method == "POST" and path == f"/{g2_index}/_search":
+            search_paused.set()
+            await asyncio.wait_for(release_search.wait(), timeout=5.0)
+
+    backend.async_hook = pause_before_search
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        req2 = asyncio.create_task(http.get("/api/v1/kifu/albums", params={"page": 1, "page_size": 3, "lang": "cn"}))
+        try:
+            await asyncio.wait_for(search_paused.wait(), timeout=5.0)
+            await asyncio.to_thread(search_sync.sync_ids, engine, [])
+            g3_index = backend.resolve_aliases()[0]
+            assert g2_index not in backend.indices
+            assert g3_index != g2_index
+            release_search.set()
+            resp2 = await req2
+            assert resp2.status_code == 200
+            assert [item["id"] for item in resp2.json()["items"]] == [4, 3, 2]
+        finally:
+            release_search.set()
+            backend.async_hook = None
+            if not req2.done():
+                req2.cancel()
+                await asyncio.gather(req2, return_exceptions=True)
+
+    # 3. Repeated 404 after already restarting once MUST fail closed with 503
+    pause_g3_search = asyncio.Event()
+    release_g3_search = asyncio.Event()
+    pause_g4_search = asyncio.Event()
+    release_g4_search = asyncio.Event()
+
+    async def double_prune_hook(method, path, _params, _body):
+        if method == "POST" and path == f"/{g3_index}/_search":
+            pause_g3_search.set()
+            await asyncio.wait_for(release_g3_search.wait(), timeout=5.0)
+        elif method == "POST" and path.endswith("/_search") and path != f"/{g3_index}/_search":
+            pause_g4_search.set()
+            await asyncio.wait_for(release_g4_search.wait(), timeout=5.0)
+
+    backend.async_hook = double_prune_hook
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        req3 = asyncio.create_task(http.get("/api/v1/kifu/albums", params={"page": 1, "page_size": 3, "lang": "cn"}))
+        try:
+            await asyncio.wait_for(pause_g3_search.wait(), timeout=5.0)
+            await asyncio.to_thread(search_sync.sync_ids, engine, [])
+            g4_index = backend.resolve_aliases()[0]
+            release_g3_search.set()
+
+            await asyncio.wait_for(pause_g4_search.wait(), timeout=5.0)
+            await asyncio.to_thread(search_sync.sync_ids, engine, [])
+            assert g4_index not in backend.indices
+            release_g4_search.set()
+
+            resp3 = await req3
+            assert resp3.status_code == 503
+        finally:
+            release_g3_search.set()
+            release_g4_search.set()
+            backend.async_hook = None
+            if not req3.done():
+                req3.cancel()
+                await asyncio.gather(req3, return_exceptions=True)

@@ -817,7 +817,7 @@ def test_writer_clone_index_sets_preserves_replicas_and_always_clears_write_bloc
         ("PUT", "/kifu-search-green/_settings"),
     ]
     assert json.loads(requests[1][3]) == {"index": {"blocks.write": True}}
-    assert requests[2][2] == {"wait_for_active_shards": "1", "timeout": "18s", "master_timeout": "18s"}
+    assert requests[2][2] == {"wait_for_active_shards": "1", "timeout": "15750ms", "master_timeout": "15750ms"}
     assert json.loads(requests[2][3]) == {
         "settings": {
             "index.number_of_replicas": 0,
@@ -879,6 +879,30 @@ def test_writer_clone_index_sets_preserves_replicas_and_always_clears_write_bloc
         client(restore_fail_handler, "writer").clone_index("kifu-search-green", "kifu-search-blue")
     assert getattr(restore_err.value, "created_index", None) == "kifu-search-blue"
 
+    # Transport timeout on blocks.write=True still triggers finally blocks.write=None cleanup
+    timeout_lock_calls = []
+
+    def timeout_on_lock_handler(req):
+        timeout_lock_calls.append((req.method, req.url.path, json.loads(req.content) if req.content else None))
+        if req.method == "GET":
+            return httpx.Response(404, json={"error": "missing"})
+        payload = json.loads(req.content)
+        if payload == {"index": {"blocks.write": True}}:
+            raise httpx.ReadTimeout("ambiguous write block timeout")
+        if payload == {"index": {"blocks.write": None}}:
+            return httpx.Response(200, json={"acknowledged": True})
+        pytest.fail("must not POST _clone after write-block failure")
+
+    with pytest.raises(SearchUnavailable):
+        client(timeout_on_lock_handler, "writer").clone_index("kifu-search-green", "kifu-search-blue")
+    assert timeout_lock_calls[-1] == ("PUT", "/kifu-search-green/_settings", {"index": {"blocks.write": None}})
+
+    # update_settings requires acknowledged=True
+    with pytest.raises(SearchUnavailable, match="not acknowledged"):
+        client(lambda req: httpx.Response(200, json={"acknowledged": False}), "writer").update_settings(
+            {"refresh_interval": "1s"}, index="kifu-search-green"
+        )
+
 
 def test_writer_ensure_writable_handles_string_and_bool_blocks_and_flood_readonly():
     # Already writable -> False, no PUT
@@ -932,18 +956,21 @@ def test_writer_atomic_activate_and_previous_guard():
     def swap_handler(req):
         if req.method == "GET":
             return httpx.Response(200, json={"kifu-search-green": {"aliases": {"kifu-search": {}}}})
-        sent.append(json.loads(req.content))
+        sent.append((dict(req.url.params), json.loads(req.content)))
         return httpx.Response(200, json={"acknowledged": True, "errors": False})
 
     es = client(swap_handler, "writer")
     es.activate("kifu-search-blue", previous="kifu-search-green")
     assert sent == [
-        {
-            "actions": [
-                {"remove": {"index": "kifu-search-green", "alias": "kifu-search", "must_exist": True}},
-                {"add": {"index": "kifu-search-blue", "alias": "kifu-search"}},
-            ]
-        }
+        (
+            {"timeout": "15750ms", "master_timeout": "15750ms"},
+            {
+                "actions": [
+                    {"remove": {"index": "kifu-search-green", "alias": "kifu-search", "must_exist": True}},
+                    {"add": {"index": "kifu-search-blue", "alias": "kifu-search"}},
+                ]
+            },
+        )
     ]
 
     # Bootstrap when alias is missing succeeds without remove
@@ -1063,7 +1090,7 @@ def test_writer_delete_index_checks_alias_and_recovery_without_cluster_tasks():
 
 
 def test_writer_timeout_settings_validation_and_propagation(monkeypatch):
-    for bad_timeout in (0, -1, 120.1, float("nan")):
+    for bad_timeout in (0, -1, 120.1, float("nan"), True):
         with pytest.raises(ValueError):
             settings(role="writer", writer_timeout_seconds=bad_timeout)
 
@@ -1136,13 +1163,17 @@ def test_writer_timeout_settings_validation_and_propagation(monkeypatch):
     r.resolve_aliases()
     assert read_timeouts == [3.0, 3.0]
 
-    # Dynamic clone server timeouts scale safely with custom writer_timeout_seconds
+    # Dynamic clone & activate server timeouts scale safely with custom writer_timeout_seconds
     clone_params = []
+    activate_params = []
 
     def custom_clone_handler(req):
-        if req.method == "POST":
+        if req.method == "POST" and "/_clone/" in req.url.path:
             clone_params.append((dict(req.url.params), req.extensions.get("timeout", {}).get("read")))
             return httpx.Response(200, json={"acknowledged": True, "shards_acknowledged": True})
+        if req.method == "POST" and req.url.path == "/_aliases":
+            activate_params.append((dict(req.url.params), req.extensions.get("timeout", {}).get("read")))
+            return httpx.Response(200, json={"acknowledged": True, "errors": False})
         if req.method == "GET":
             return httpx.Response(404, json={"error": "missing"})
         return httpx.Response(200, json={"acknowledged": True})
@@ -1153,9 +1184,19 @@ def test_writer_timeout_settings_validation_and_propagation(monkeypatch):
     client(custom_clone_handler, "writer", writer_timeout_seconds=120.0).clone_index(
         "kifu-search-green", "kifu-search-blue"
     )
+    client(custom_clone_handler, "writer", writer_timeout_seconds=1.0).clone_index(
+        "kifu-search-green", "kifu-search-blue"
+    )
+    client(custom_clone_handler, "writer", writer_timeout_seconds=10.0).activate("kifu-search-blue")
+    client(custom_clone_handler, "writer", writer_timeout_seconds=120.0).activate("kifu-search-blue")
     assert clone_params == [
-        ({"wait_for_active_shards": "1", "timeout": "4s", "master_timeout": "4s"}, 10.0),
-        ({"wait_for_active_shards": "1", "timeout": "20s", "master_timeout": "20s"}, 120.0),
+        ({"wait_for_active_shards": "1", "timeout": "3500ms", "master_timeout": "3500ms"}, 10.0),
+        ({"wait_for_active_shards": "1", "timeout": "42000ms", "master_timeout": "42000ms"}, 120.0),
+        ({"wait_for_active_shards": "1", "timeout": "350ms", "master_timeout": "350ms"}, 1.0),
+    ]
+    assert activate_params == [
+        ({"timeout": "3500ms", "master_timeout": "3500ms"}, 10.0),
+        ({"timeout": "42000ms", "master_timeout": "42000ms"}, 120.0),
     ]
 
 
@@ -1190,6 +1231,10 @@ def _cli_es_class():
             return super().request(
                 method, path, json=json, content=content, params=params, missing=missing, timeout=timeout
             )
+
+        def delete_index(self, index):
+            self.request("GET", f"/{index}/_recovery")
+            return super().delete_index(index)
 
         def search(self, body, *, index=None):
             target = self.active_index if index is None else index
@@ -1294,14 +1339,6 @@ def test_cli_cleanup_aborted_candidates_deletes_orphans_and_preserves_sync_candi
     es = _cli_es_class()()
 
     es.create_index("kifu-search-missing")
-    es.create_index("kifu-search-503-empty", recovery={})
-    es.indices["kifu-search-503-empty"]["fail_get_status"] = 503
-    es.create_index("kifu-search-503-unassigned", recovery={"kifu-search-503-unassigned": {"shards": []}})
-    es.indices["kifu-search-503-unassigned"]["fail_get_status"] = 503
-    es.create_index("kifu-search-503-rec404", recovery={})
-    es.indices["kifu-search-503-rec404"]["fail_get_status"] = 503
-    es.rec_404_indices.add("kifu-search-503-rec404")
-
     es.create_index("kifu-search-bad-kind")
     es.put_document(
         "sync-state",
@@ -1353,9 +1390,6 @@ def test_cli_cleanup_aborted_candidates_deletes_orphans_and_preserves_sync_candi
     deleted = cli._cleanup_aborted_candidates(es)
     assert set(deleted) == {
         "kifu-search-missing",
-        "kifu-search-503-empty",
-        "kifu-search-503-unassigned",
-        "kifu-search-503-rec404",
         "kifu-search-bad-kind",
         "kifu-search-aborted-clone",
         "kifu-search-building",
@@ -1367,12 +1401,25 @@ def test_cli_cleanup_aborted_candidates_deletes_orphans_and_preserves_sync_candi
         "smartbox-chess-1",
     }
 
-    # Active shard recovery must fail closed and never delete the candidate
-    es.create_index("kifu-search-active-rec", recovery={"kifu-search-active-rec": {"shards": [{"stage": "TRANSLOG"}]}})
-    es.indices["kifu-search-active-rec"]["fail_get_status"] = 503
-    with pytest.raises(RuntimeError):
-        cli._cleanup_aborted_candidates(es)
-    assert "kifu-search-active-rec" in es.indices
+    # Any 503 reading sync-state ({}, shards:[], recovery 404, or active recovery) MUST fail closed and never delete
+    for idx_name, rec, rec_404 in (
+        ("kifu-search-503-empty", {}, False),
+        ("kifu-search-503-unassigned", {"kifu-search-503-unassigned": {"shards": []}}, False),
+        ("kifu-search-503-rec404", {}, True),
+        ("kifu-search-active-rec", {"kifu-search-active-rec": {"shards": [{"stage": "TRANSLOG"}]}}, False),
+    ):
+        es.create_index(idx_name, recovery=rec)
+        es.indices[idx_name]["fail_get_status"] = 503
+        if rec_404:
+            es.rec_404_indices.add(idx_name)
+            with pytest.raises(SearchUnavailable):
+                es.delete_index(idx_name)
+        with pytest.raises(RuntimeError):
+            cli._cleanup_aborted_candidates(es)
+        assert idx_name in es.indices
+        es.rec_404_indices.discard(idx_name)
+        es.indices[idx_name]["recovery"] = {idx_name: {"shards": [{"stage": "DONE"}]}}
+        es.delete_index(idx_name)
 
 
 def test_cli_do_build_cleans_aborted_before_disk_check_under_lock_and_sets_replace_epoch_and_watermark(
@@ -1472,13 +1519,10 @@ def test_cli_do_build_cleans_aborted_before_disk_check_under_lock_and_sets_repla
     assert built_state["status"] == "ready"
     assert built_state["epoch"] == 5  # max ready epoch (4 on kifu-search-test-1) + 1
     assert built_state["diagnostics"]["build_kind"] == "cli_build"
-    assert built_state["diagnostics"]["build_catalog_watermark"] == {
-        "album_count": 2,
-        "visible_count": 1,
-        "max_album_id": 11,
-        "max_name_batch_id": 7,
-        "max_event_batch_id": 3,
-    }
+    with Session(sql_engine) as db:
+        expected_watermark = cli._catalog_watermark(db)
+    assert built_state["diagnostics"]["build_catalog_watermark"] == expected_watermark
+    assert built_state["diagnostics"]["verification"]["duplicate_ids_sha256"]
     assert built_state["diagnostics"]["language_probe"] == {"cn": {"must_hit": True}}
 
     # Clean initial build without alias or existing ready indices keeps epoch=0 even when replace=True
@@ -1601,6 +1645,171 @@ def test_cli_do_activate_refuses_replace_false_and_stale_watermark_even_count_ne
             engine=engine,
         )
     assert es.resolve_index() == "kifu-search-test-1"
+
+    # (a) Count-neutral swap of WHICH album has duplicate_of_id -> refused
+    with Session(engine) as db:
+        _seed_candidate("kifu-search-cand-4", cli._catalog_watermark(db))
+    with engine.begin() as conn:
+        conn.execute(update(KifuAlbum).where(KifuAlbum.id == 11).values(duplicate_of_id=None))
+        conn.execute(update(KifuAlbum).where(KifuAlbum.id == 10).values(duplicate_of_id=11))
+    with pytest.raises(RuntimeError, match="watermark"):
+        cli.do_activate(
+            es,
+            SimpleNamespace(index="kifu-search-cand-4", lock_deadline_epoch=cli.time() + 60, replace=True),
+            engine=engine,
+        )
+    assert es.resolve_index() == "kifu-search-test-1"
+
+    # (b) Batch status flip applied -> undone for BOTH KifuNameBatch and KifuEventSelectionBatch -> refused
+    with Session(engine) as db:
+        _seed_candidate("kifu-search-cand-5", cli._catalog_watermark(db))
+    with engine.begin() as conn:
+        conn.execute(update(KifuNameBatch).where(KifuNameBatch.id == 7).values(status="undone"))
+    with pytest.raises(RuntimeError, match="watermark"):
+        cli.do_activate(
+            es,
+            SimpleNamespace(index="kifu-search-cand-5", lock_deadline_epoch=cli.time() + 60, replace=True),
+            engine=engine,
+        )
+
+    with Session(engine) as db:
+        _seed_candidate("kifu-search-cand-6", cli._catalog_watermark(db))
+    with engine.begin() as conn:
+        conn.execute(update(KifuEventSelectionBatch).where(KifuEventSelectionBatch.id == 3).values(status="undone"))
+    with pytest.raises(RuntimeError, match="watermark"):
+        cli.do_activate(
+            es,
+            SimpleNamespace(index="kifu-search-cand-6", lock_deadline_epoch=cli.time() + 60, replace=True),
+            engine=engine,
+        )
+
+    # (c) cli_build missing build_catalog_watermark -> refused
+    _seed_candidate("kifu-search-cand-nowm", watermark)
+    es.indices["kifu-search-cand-nowm"]["docs"]["sync-state"]["diagnostics"].pop("build_catalog_watermark")
+    with pytest.raises(RuntimeError, match="watermark"):
+        cli.do_activate(
+            es,
+            SimpleNamespace(index="kifu-search-cand-nowm", lock_deadline_epoch=cli.time() + 60, replace=True),
+            engine=engine,
+        )
+    assert es.resolve_index() == "kifu-search-test-1"
+    engine.dispose()
+
+
+def test_cli_do_activate_replace_supersedes_committed_and_preswap_candidates_and_refuses_unknown_pending(
+    tmp_path, monkeypatch
+):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from sqlalchemy.orm import Session
+    from katrain.web.kifu import name_batch, search_sync
+    from tests.web_ui.test_kifu_search_publication import _seed_pending_candidate
+
+    cli = index_cli()
+    engine = _seed_cli_catalog(tmp_path)
+    es = _cli_es_class()()
+    monkeypatch.setenv("KIFU_SEARCH_BACKEND", "legacy")
+    monkeypatch.setenv("KIFU_SEARCH_SYNC_MODE", "bootstrap")
+    monkeypatch.setenv("KIFU_SEARCH_BOOTSTRAP_QUIESCENT", "1")
+    monkeypatch.setenv("KIFU_ES_INDEX_DRAIN_SECONDS", "0")
+    monkeypatch.setenv("KIFU_ES_RETAIN_PREVIOUS_INDICES", "1")
+    monkeypatch.delenv("KIFU_STRICT_NAMES", raising=False)
+    monkeypatch.setattr(cli, "verify_language_probe", lambda c, idx: {"cn": {"must_hit": True}})
+
+    @contextmanager
+    def sqlite_snapshot(eng, *, deadline=None, max_seconds=cli.MAX_BUILD_SECONDS):
+        with name_batch._locked_write(engine, lock_timeout_ms=10000, _search_maintenance=True):
+            with Session(engine, autoflush=False) as db:
+                yield db
+
+    orig_locked_write = name_batch._locked_write
+    monkeypatch.setattr(name_batch, "_locked_write", lambda _eng, **kwargs: orig_locked_write(engine, **kwargs))
+    monkeypatch.setattr(cli, "locked_snapshot", sqlite_snapshot)
+    monkeypatch.setattr(cli, "disk_free", lambda path: 30 * cli.GIB)
+
+    # Active A = kifu-search-test-1 (epoch=4)
+    # Committed pending B (source_index=A, epoch=5) + unactivated pre-swap ready B2 (source_index=A, epoch=5)
+    _seed_pending_candidate(
+        es,
+        "kifu-search-b-committed",
+        epoch=5,
+        operation_type="sync_ids",
+        operation_ref={"album_ids": [10]},
+        source_index="kifu-search-test-1",
+        source_epoch=4,
+    )
+    _seed_pending_candidate(
+        es,
+        "kifu-search-b-preswap-ready",
+        epoch=5,
+        status="ready",
+        source_index="kifu-search-test-1",
+        source_epoch=4,
+        extra_diagnostics={"verification": {"album_count": 0, "visible_count": 0, "verified_action_ids": 0}},
+    )
+
+    pg_proxy = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+    cli.do_build(
+        pg_proxy,
+        es,
+        SimpleNamespace(
+            index="kifu-search-c-built",
+            disk_path="/",
+            max_seconds=60,
+            lock_deadline_epoch=cli.time() + 3600,
+            replace=True,
+        ),
+    )
+
+    # Refuses when an unknown pending or 503 unreadable candidate exists
+    _seed_pending_candidate(
+        es,
+        "kifu-search-unknown-pending",
+        epoch=6,
+        operation_type="unknown_op",
+        operation_ref={"opaque": 1},
+        source_index="kifu-search-test-1",
+        source_epoch=4,
+    )
+    with pytest.raises(RuntimeError, match="unresolved pending"):
+        cli.do_activate(
+            es,
+            SimpleNamespace(index="kifu-search-c-built", lock_deadline_epoch=cli.time() + 60, replace=True),
+            engine=engine,
+        )
+    assert es.resolve_index() == "kifu-search-test-1"
+    es.delete_index("kifu-search-unknown-pending")
+
+    es.create_index("kifu-search-unreadable-503", recovery={})
+    es.indices["kifu-search-unreadable-503"]["fail_get_status"] = 503
+    with pytest.raises(RuntimeError, match="unresolved pending"):
+        cli.do_activate(
+            es,
+            SimpleNamespace(index="kifu-search-c-built", lock_deadline_epoch=cli.time() + 60, replace=True),
+            engine=engine,
+        )
+    assert es.resolve_index() == "kifu-search-test-1"
+    es.delete_index("kifu-search-unreadable-503")
+
+    # Activate C with replace=True -> succeeds, supersedes & deletes B and B_preswap cleanly
+    result = cli.do_activate(
+        es,
+        SimpleNamespace(index="kifu-search-c-built", lock_deadline_epoch=cli.time() + 60, replace=True),
+        engine=engine,
+    )
+    assert result["status"] == "activated"
+    assert set(result["superseded_indices"]) == {"kifu-search-b-committed", "kifu-search-b-preswap-ready"}
+    assert "kifu-search-b-committed" not in es.indices
+    assert "kifu-search-b-preswap-ready" not in es.indices
+    assert es.resolve_index() == "kifu-search-c-built"
+
+    # Subsequent normal sync works seamlessly (never stranded by old source_index==A candidates!)
+    monkeypatch.setenv("KIFU_SEARCH_SYNC_MODE", "enabled")
+    monkeypatch.setenv("KIFU_SEARCH_BACKEND", "elasticsearch")
+    monkeypatch.setattr(search_sync, "_writer_client", lambda: es)
+    sync_res = search_sync.sync_ids(engine, [10])
+    assert sync_res == {"status": "synced", "album_ids": [10]}
+    assert es.resolve_index() not in {"kifu-search-test-1", "kifu-search-c-built"}
     engine.dispose()
 
 

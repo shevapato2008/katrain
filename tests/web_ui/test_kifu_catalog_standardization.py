@@ -713,9 +713,12 @@ def test_catalog_repair_es_gate_precedes_sql_and_refreshes_exact_changed_ids(eng
     original = cli.apply_rank_manifest
 
     def ranks(conn, *args, **kwargs):
-        assert es.state["status"] == "pending"
-        assert es.state["operation_type"] == "sync_ids"
-        assert es.state["operation_ref"] == {"album_ids": [25055, 140858, 160000]}
+        assert es.state["status"] == "ready"
+        blue = es.blue_state()
+        assert blue is not None
+        assert blue["status"] == "pending"
+        assert blue["operation_type"] == "sync_ids"
+        assert blue["operation_ref"] == {"album_ids": [25055, 140858, 160000]}
         return original(conn, *args, **kwargs)
 
     monkeypatch.setattr(cli, "apply_rank_manifest", ranks)
@@ -723,7 +726,10 @@ def test_catalog_repair_es_gate_precedes_sql_and_refreshes_exact_changed_ids(eng
 
     def committed_projection(conn, scope):
         assert scope.album_ids == {25055, 140858, 160000}
-        assert es.state["status"] == "pending"
+        assert es.state["status"] == "ready"
+        blue = es.blue_state()
+        assert blue is not None
+        assert blue["status"] == "pending"
         with engine.connect() as observer:
             assert observer.scalar(select(KifuAlbum.duplicate_of_id).where(KifuAlbum.id == 25055)) == 140858
             assert len(observer.scalars(select(KifuAlbumRankSnapshot.id)).all()) == 2
@@ -732,7 +738,9 @@ def test_catalog_repair_es_gate_precedes_sql_and_refreshes_exact_changed_ids(eng
     monkeypatch.setattr(sync, "_project_actions", committed_projection)
     result = cli.write_manifest(engine, manifest, mode="apply", expected_sha256=cli.manifest_sha256(manifest))
     assert result["search"] == {"status": "synced", "album_ids": [25055, 140858, 160000]}
-    assert es.events == ["pending", "refresh", "ready"]
+    assert es.state["status"] == "ready"
+    assert es.resolve_index() != "kifu-search-test-1"
+    assert es.events == ["pending", "refresh", "ready", "ready"]
     docs = {a["_id"]: a["_source"] for a in es.actions if a["_id"].startswith("album:")}
     assert docs["album:25055"]["list_visible"] is False
     assert docs["album:140858"]["list_visible"] is True
@@ -750,18 +758,28 @@ def test_catalog_repair_es_failure_blocks_stale_hits_and_original_retry_recovers
     with pytest.raises(sync.SearchIndexPending) as raised:
         cli.write_manifest(engine, manifest, mode="apply", expected_sha256=cli.manifest_sha256(manifest))
     assert raised.value.operation_ref == {"album_ids": [25055, 140858, 160000]}
-    assert es.state["status"] == "pending"
+    assert es.state["status"] == "ready"
+    assert es.resolve_index() == "kifu-search-test-1"
+    blue = es.blue_state()
+    assert blue is not None
+    assert blue["status"] == "pending"
+    assert blue["operation_ref"] == {"album_ids": [25055, 140858, 160000]}
     with engine.connect() as conn:
         assert conn.scalar(select(KifuAlbum.duplicate_of_id).where(KifuAlbum.id == 25055)) == 140858
+    assert (
+        _checked_search_state({"found": True, "_index": es.active_index, "_source": deepcopy(es.state)})["status"]
+        == "ready"
+    )
     with pytest.raises(SearchUnavailable):
-        _checked_search_state({"found": True, "_index": "kifu-test-1", "_source": deepcopy(es.state)})
+        _checked_search_state({"found": True, "_index": blue["target_index"], "_source": deepcopy(blue)})
     es.fail_bulk = False
     assert cli.write_manifest(engine, manifest, mode="apply", expected_sha256=cli.manifest_sha256(manifest))["dedup"][
         "idempotent"
     ]
     assert es.state["status"] == "ready"
+    assert es.resolve_index() != "kifu-search-test-1"
     assert (
-        _checked_search_state({"found": True, "_index": "kifu-test-1", "_source": deepcopy(es.state)})["status"]
+        _checked_search_state({"found": True, "_index": es.active_index, "_source": deepcopy(es.state)})["status"]
         == "ready"
     )
     docs = {a["_id"]: a["_source"] for a in es.actions if a["_id"].startswith("album:")}
@@ -783,7 +801,10 @@ def test_catalog_repair_preimage_refusal_restores_es_gate_and_rolls_back_sql(eng
     with pytest.raises(ValueError, match="preimage"):
         cli.write_manifest(engine, manifest, mode="apply", expected_sha256=cli.manifest_sha256(manifest))
     assert es.state["status"] == "ready"
-    assert es.events == ["pending", "ready"]
+    assert es.state["epoch"] == 4
+    assert es.blue_state() is None
+    assert list(es.indices) == ["kifu-search-test-1"]
+    assert es.events == ["pending"]
     assert es.actions == []
     with engine.connect() as conn:
         assert conn.scalar(select(KifuAlbum.duplicate_of_id).where(KifuAlbum.id == 25055)) is None
@@ -823,9 +844,11 @@ def test_production_cli_uses_es_coordinator_for_apply_and_undo(engine, monkeypat
         str(tmp_path / "audit"),
     ]
     assert cli.main(["apply", *common, "--writer-preflight", str(preflight)]) == 0
-    assert es.events == ["pending", "refresh", "ready"]
+    assert es.events == ["pending", "refresh", "ready", "ready"]
     assert cli.main(["apply", *common, "--writer-preflight", str(preflight)]) == 0
     assert cli.main(["undo", *common]) == 0
-    assert es.events == ["pending", "refresh", "ready"] * 3
+    assert es.events == ["pending", "refresh", "ready", "ready"] * 3
+    assert es.state["status"] == "ready"
+    assert es.resolve_index() != "kifu-search-test-1"
     with engine.connect() as conn:
         assert conn.scalar(select(KifuAlbum.duplicate_of_id).where(KifuAlbum.id == 25055)) is None

@@ -498,13 +498,15 @@ class _LiveCallbackCalibrator:
 
 def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
     """Run the real service/gate/calibrator; replace only hardware and final publication."""
+    from katrain.vision import calibration_stability
+
     folder = Path(__file__).parent / "data"
     board = cv2.imread(
         str(
             folder
             / (
                 "rk3562_grid_reflection_20261029.png"
-                if scenario.startswith("reflection")
+                if scenario == "reflection"
                 else "rk3562_shadow_before_20261013.jpg" if scenario == "shadow" else "rk3562_empty_board_20261013.jpg"
             )
         )
@@ -512,7 +514,7 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
     # Hardware LED positions are independent of the grid detector being tested.
     physical_quad = (
         np.float32([[94, 34], [553, 33], [470, 325], [179, 325]])
-        if scenario.startswith("reflection")
+        if scenario == "reflection"
         else find_visible_grid(board)
     )
     physical_h = cv2.getPerspectiveTransform(
@@ -536,7 +538,7 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
     remaining_hand = 0
     baseline_samples = 0
     lit_samples = 0
-    batch_scenario = scenario.startswith("batch_")
+    real_find_visible_grid = calibration_stability.find_visible_grid
 
     def record(kind, **details):
         events.append({"kind": kind, "status": service.status(), **details})
@@ -565,13 +567,16 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
             nonlocal injected, remaining_hand, baseline_samples, lit_samples
             assert self.seq < 150, "calibration failed to make progress"
             frame, seq, ts = super().grab_fresh(**kwargs)
-            if not checking_stability and service.status()["phase"] == "building_baseline":
+            phase_now = service.status()["phase"]
+            if not checking_stability and phase_now == "building_baseline":
                 baseline_samples += 1
             if not checking_stability and led.current is not None:
                 lit_samples += 1
             if not injected and (
                 scenario == "hand"
-                and led.current == FIVE_POINT_ANCHORS[2]
+                and not checking_stability
+                and phase_now == "flashing_corners"
+                and led.current is None
                 or scenario == "batch_hand"
                 and led.active == FIVE_POINT_ANCHORS
                 and lit_samples == 2
@@ -583,7 +588,7 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
             if remaining_hand:
                 frame, label = hand.copy(), "hand"
                 remaining_hand -= 1
-            elif scenario == "shadow" and led.current == FIVE_POINT_ANCHORS[2] and lit_samples == 2:
+            elif scenario == "shadow" and led.active == FIVE_POINT_ANCHORS and lit_samples == 2:
                 frame, label = shadow.copy(), "shadow"
             elif scenario == "batch_moved_before_confirmation" and lit_samples >= 5 and not led.active:
                 frame, label = moved.copy(), "moved"
@@ -627,15 +632,6 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
 
     def factory(**kwargs):
         calibrator = FivePointLedGeometryCalibrator(**kwargs)
-        if not batch_scenario:
-            configure_live = calibrator.configure_live
-
-            def configure_without_center_roi(**callbacks):
-                anchor_roi = callbacks["anchor_roi"]
-                callbacks["anchor_roi"] = lambda row, col: None if (row, col) == (9, 9) else anchor_roi(row, col)
-                configure_live(**callbacks)
-
-            calibrator.configure_live = configure_without_center_roi
 
         def build_lock(fit, frames, detected, attempts):
             # Existing successful calibrator tests cover the real _build_lock. Keep
@@ -694,8 +690,20 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
         record("anchor", coord=(row, col))
 
     service._wait_stable, service._anchor_observed = wait, anchor
+    original_find = calibration_stability.find_visible_grid
+    if scenario in ("reflection_moved", "reflection_slow_moved", "reflection_board_moved"):
+        calibration_stability.find_visible_grid = lambda frame, previous=None: (
+            None if service.status()["phase"] == "building_baseline" else real_find_visible_grid(frame, previous)
+        )
     try:
         service._run()
+        if scenario == "reflection":
+            assert service.status()["phase"] == "failed", service.status()
+            assert service.status()["error"] == "grid_rois_unavailable"
+            assert service.status()["grid_warning"] == "grid_not_visible"
+            assert [event["active"] for event in events if event["kind"] == "show"] == []
+            assert led.current is None
+            return events, waits, builds
         if scenario in (
             "moved",
             "batch_moved",
@@ -715,7 +723,7 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
                 with pytest.raises(ValueError, match="no longer matches the moved board"):
                     service.confirm_existing()
             shows = [event["active"] for event in events if event["kind"] == "show"]
-            assert shows == ([FIVE_POINT_ANCHORS] if batch_scenario else [(coord,) for coord in FIVE_POINT_ANCHORS])
+            assert shows == [FIVE_POINT_ANCHORS]
             assert led.current is None
             return events, waits, builds
         assert service.status()["phase"] == "ready", service.status()
@@ -725,16 +733,17 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
         assert len(builds) == 1 and len(builds[0]) == 8
         return events, waits, builds
     finally:
+        calibration_stability.find_visible_grid = original_find
         service.stop()
 
 
 @pytest.mark.parametrize("scenario", ["stable", "shadow"])
 def test_real_five_point_chain_keeps_stability_and_accepts_person_shadow(tmp_path, scenario):
     events, waits, _builds = _run_five_point_live_chain(tmp_path, scenario)
-    assert [count for _phase, _current, _reset, count, _gate in waits] == [5, 5] + [1] * 6
-    assert [reset for _phase, _current, reset, _count, _gate in waits] == [True, True] + [False] * 6
+    assert [count for _phase, _current, _reset, count, _gate in waits] == [5, 5, 1, 1]
+    assert [reset for _phase, _current, reset, _count, _gate in waits] == [True, True, False, False]
     assert len({id(gate) for _phase, _current, _reset, _count, gate in waits}) == 1
-    assert [event["coord"] for event in events if event["kind"] == "show"] == list(FIVE_POINT_ANCHORS)
+    assert [event["active"] for event in events if event["kind"] == "show"] == [FIVE_POINT_ANCHORS]
     samples = [event for event in events if event["kind"] == "capture"]
     assert all(event["status"]["pause_reason"] is None for event in samples[10:])
     assert all(
@@ -748,35 +757,29 @@ def test_real_five_point_chain_keeps_stability_and_accepts_person_shadow(tmp_pat
         assert all(not event["stability"] for event in samples[index - 1 : index + 2])
 
 
-def test_real_reflection_completes_five_point_chain_with_grid_warning(tmp_path):
-    events, _waits, _builds = _run_five_point_live_chain(tmp_path, "reflection")
-    shows = [event for event in events if event["kind"] == "show"]
-    assert [event["coord"] for event in shows] == list(FIVE_POINT_ANCHORS)
-    assert any(event["status"].get("grid_warning") == "grid_not_visible" for event in shows)
-    assert not any(event["status"]["phase"] == "obstructed" for event in events)
-    assert events[-1]["status"]["grid_warning"] is None
+def test_real_reflection_without_grid_fails_without_single_led_fallback(tmp_path):
+    events, _waits, builds = _run_five_point_live_chain(tmp_path, "reflection")
+    assert builds == []
+    assert not any(event["kind"] == "show" for event in events)
+    assert not any(event["kind"] == "anchor" for event in events)
+    assert not any(event["kind"] == "publish" for event in events)
+    assert any(event["status"].get("grid_warning") == "grid_not_visible" for event in events)
 
 
-def test_missing_grid_still_rejects_board_moved_before_baseline(tmp_path, monkeypatch):
-    from katrain.vision import calibration_stability
-
-    monkeypatch.setattr(calibration_stability, "find_visible_grid", lambda *_args: None)
+def test_missing_grid_still_rejects_board_moved_before_baseline(tmp_path):
     events, _waits, builds = _run_five_point_live_chain(tmp_path, "reflection_moved")
     assert builds == []
     assert not any(event["kind"] == "publish" for event in events)
 
 
 @pytest.mark.parametrize("scenario", ["reflection_slow_moved", "reflection_board_moved"])
-def test_missing_grid_rejects_baseline_displacement_with_stationary_background(tmp_path, monkeypatch, scenario):
-    from katrain.vision import calibration_stability
-
-    monkeypatch.setattr(calibration_stability, "find_visible_grid", lambda *_args: None)
+def test_missing_grid_rejects_baseline_displacement_with_stationary_background(tmp_path, scenario):
     events, _waits, builds = _run_five_point_live_chain(tmp_path, scenario)
     assert builds == []
     assert not any(event["kind"] == "publish" for event in events)
 
 
-def test_real_five_point_chain_motion_pauses_only_the_unconfirmed_point(tmp_path):
+def test_real_five_point_dark_motion_retries_batch_without_single_led_fallback(tmp_path):
     events, waits, _builds = _run_five_point_live_chain(tmp_path, "hand")
     first = next(i for i, event in enumerate(events) if event.get("label") == "hand")
     assert events[first + 1]["kind"] == "clear"
@@ -787,21 +790,19 @@ def test_real_five_point_chain_motion_pauses_only_the_unconfirmed_point(tmp_path
     assert all(np.array_equal(event["frame"], hands[0]["frame"]) for event in hands)
     next_show = next(i for i in range(first + 1, len(events)) if events[i]["kind"] == "show")
     recovery = [event for event in events[first + 1 : next_show] if event["kind"] == "capture"]
-    required = waits[5][4].required_frames
+    required = waits[3][4].required_frames
     assert [event["label"] for event in recovery] == ["hand"] * 3 + ["board"] * (required + 2)
     assert all(event["stability"] for event in recovery[:-1])
-    assert all(len(event["status"]["detected_anchors"]) == 2 for event in recovery)
+    assert all(event["status"]["detected_anchors"] == [] for event in recovery)
     assert recovery[3]["status"]["phase"] == "waiting_stable"  # first frame after the movement
-    assert waits[5][0:4] == ("flashing_corners", 2, False, 4 + required)
-    assert [event["coord"] for event in events if event["kind"] == "show"] == [
-        *FIVE_POINT_ANCHORS[:3],
-        *FIVE_POINT_ANCHORS[2:],
-    ]
+    assert waits[3][4] is not waits[2][4]
+    assert waits[3][0:4] == ("flashing_corners", 0, False, 4 + required)
+    assert [event["active"] for event in events if event["kind"] == "show"] == [FIVE_POINT_ANCHORS]
 
 
 def test_real_five_point_chain_discards_interrupted_baseline_without_reflashing(tmp_path):
     events, waits, builds = _run_five_point_live_chain(tmp_path, "baseline")
-    assert [event["coord"] for event in events if event["kind"] == "show"] == list(FIVE_POINT_ANCHORS)
+    assert [event["active"] for event in events if event["kind"] == "show"] == [FIVE_POINT_ANCHORS]
     baseline = [
         event
         for event in events
@@ -847,7 +848,7 @@ def test_live_five_point_batch_confirms_all_anchors_after_a_clean_post_clear_fra
     assert [event["kind"] for event in events[show + 6 : first_anchor]] == ["clear", "capture"]
 
 
-def test_live_five_point_batch_obstruction_recovers_with_fresh_serial_points(tmp_path, monkeypatch):
+def test_live_five_point_batch_obstruction_recovers_with_fresh_batch(tmp_path, monkeypatch):
     from katrain.vision.calibration_stability import CalibrationStabilityGate
 
     roi_gates = []
@@ -862,7 +863,7 @@ def test_live_five_point_batch_obstruction_recovers_with_fresh_serial_points(tmp
     show_indices = [index for index, event in enumerate(events) if event["kind"] == "show"]
     assert [events[index]["active"] for index in show_indices] == [
         FIVE_POINT_ANCHORS,
-        *((coord,) for coord in FIVE_POINT_ANCHORS),
+        FIVE_POINT_ANCHORS,
     ]
     recovery = events[show_indices[0] : show_indices[1]]
     first_hand = next(index for index, event in enumerate(recovery) if event.get("label") == "hand")
@@ -1110,7 +1111,7 @@ def test_lighting_recheck_missing_frame_fails_without_reporting_underexposure(tm
         service.stop()
 
 
-def test_static_missing_grid_attempts_led_and_fails_when_no_signal_exists(tmp_path):
+def test_static_missing_grid_fails_without_flashing_leds(tmp_path):
     board = cv2.imread(str(Path(__file__).parent / "data" / "rk3562_empty_board_20261013.jpg"))
     cv2.ellipse(board, (170, 305), (55, 42), 20, 0, 360, (160, 175, 190), -1)
 
@@ -1130,8 +1131,8 @@ def test_static_missing_grid_attempts_led_and_fails_when_no_signal_exists(tmp_pa
     while service.status()["phase"] != "failed" and time.monotonic() < deadline:
         time.sleep(0.01)
     assert service.status()["phase"] == "failed"
-    assert service.status()["error"] == "anchor_not_found:0,0"
-    assert led.flashes == 2
+    assert service.status()["error"] == "grid_rois_unavailable"
+    assert led.flashes == 0
     assert service.wait(timeout=2)
     service.stop()
 
@@ -3693,3 +3694,82 @@ def test_calibration_seeds_guidance_score_ignoring_failed_batch_entries(tmp_path
     assert service.wait(timeout=2) is True
     assert seeded and seeded[0][0] == pytest.approx(20000.0)
     service.stop()
+
+
+def test_live_five_point_batch_recovers_from_blob_too_large_and_lighting_interruption(tmp_path):
+    board = cv2.imread(str(Path(__file__).parent / "data" / "rk3562_empty_board_20261013.jpg"))
+    physical_quad = find_visible_grid(board)
+    physical_h = cv2.getPerspectiveTransform(
+        np.float32([[0, 0], [18, 0], [18, 18], [0, 18]]),
+        physical_quad[[3, 0, 1, 2]],
+    )
+    shows = []
+    overexpose_injected = False
+
+    class BatchLed(FakeLed):
+        current = None
+        active = ()
+        rgb = (0, 0, 0)
+
+        def clear(self, *, strict=False):
+            self.current = None
+            self.active = ()
+            return super().clear(strict=strict)
+
+        def set_rgb_points(self, points, *, strict=False):
+            self.active = tuple((p["row"], p["col"]) for p in points)
+            self.current = self.active[0]
+            self.rgb = tuple(points[0]["rgb"])
+            shows.append((self.active, self.rgb))
+            return {"ok": True, "shown_at": time.monotonic(), "errors": []}
+
+    class RecoveryCapture(_LogicalBoardCapture):
+        def grab_fresh(self, **kwargs):
+            nonlocal overexpose_injected
+            frame, seq, ts = super().grab_fresh(**kwargs)
+            if not overexpose_injected and service.status()["phase"] == "flashing_corners" and led.current is None:
+                overexpose_injected = True
+                return np.full_like(board, 255), seq, ts
+            if led.current is not None:
+                radius = 28 if led.rgb[1] >= 200 else 5
+                for row, col in led.active:
+                    x, y = cv2.perspectiveTransform(np.float32([[[col, row]]]), physical_h)[0, 0]
+                    cv2.circle(frame, (round(x), round(y)), radius, (40, 255, 40), -1)
+            return frame, seq, ts
+
+    led = BatchLed()
+    capture = RecoveryCapture(board)
+
+    def factory(**kwargs):
+        calibrator = FivePointLedGeometryCalibrator(**kwargs)
+        calibrator._build_lock = lambda fit, frames, detected, attempts: _synth()
+        return calibrator
+
+    service = GeometryCalibrationService(
+        led=led,
+        capture=capture,
+        save_path=tmp_path / "geometry.npz",
+        calibrator_factory=factory,
+    )
+    capture.status = service.status
+    service._converge_exposure = lambda **_kwargs: None
+    service._prepare_drift_monitor = lambda _lock: None
+    service._persist_legacy = lambda _lock: None
+
+    try:
+        service.start(trigger="manual", empty_confirmed=True)
+        deadline = time.monotonic() + 3
+        while service.status()["phase"] != "lighting_paused" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert service.status()["phase"] == "lighting_paused"
+        assert service.status()["pause_reason"] == "frame_overexposed"
+        assert shows == []
+
+        service.recheck_lighting()
+        assert service.wait(timeout=3) is True
+        status = service.status()
+        assert status["phase"] == "ready", status
+        assert shows == [(FIVE_POINT_ANCHORS, (0, 255, 0)), (FIVE_POINT_ANCHORS, (0, 128, 0))]
+        assert len(status["detected_anchors"]) == 5
+    finally:
+        service.stop()

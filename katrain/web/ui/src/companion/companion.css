@@ -39,13 +39,29 @@
   --companion-fs-title: 34px;
 }
 
+:root[data-companion-mode='1'] body {
+  display: block;
+  place-items: initial;
+  width: 100%;
+  height: auto;
+  min-height: 100dvh;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+:root[data-companion-mode='1'] #root {
+  width: 100%;
+  height: auto;
+  min-height: 100dvh;
+  overflow: visible;
+}
+
 .kiosk-viewport--companion {
   position: relative !important;
   width: 100% !important;
   min-height: 100dvh !important;
   height: auto !important;
-  overflow-x: hidden !important;
-  overflow-y: auto !important;
+  overflow: visible !important;
   background: #0c1416;
   color: var(--companion-text, #f8fafc);
 }
@@ -204,6 +220,8 @@
 
 /* Kept for routes that portal controls into .kiosk-topbar (e.g. LocalConfirmGame .lc-arena). */
 :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen:has(.lc-arena) .kiosk-topbar {
+  position: static;
+  inset: auto;
   height: auto;
   min-height: 54px;
   padding: 6px 12px;
@@ -961,8 +979,23 @@
     --phone-fs-title: 21px;
   }
 
-  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen:has(.lc-arena) .kiosk-topbar__left {
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen:has(.lc-arena) .kiosk-topbar > :not(.kiosk-topbar__right) {
     display: none;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen:has(.lc-arena) .kiosk-topbar__right {
+    margin-left: 0;
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen:has(.lc-arena) .lc-header {
+    font-size: 15px;
+    gap: 6px 8px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen:has(.lc-arena) .lc-header button {
+    padding: 0 10px;
   }
 
   :root[data-companion-mode='1'] .companion-toolbar {

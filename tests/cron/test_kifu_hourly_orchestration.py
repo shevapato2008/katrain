@@ -1095,8 +1095,53 @@ async def test_golaxy_live_room_without_dt_or_pblevel_resolves_both_ranks_and_ad
                 )
         return httpx.Response(200, json=json.loads(value.model_dump_json()))
 
+    rank_context_calls = []
+
+    def forbid_rank_context(*args, **kwargs):
+        rank_context_calls.append((args, kwargs))
+        return catalog.resolve_rank_publication_context(test_db, *args)
+
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle_test_api)) as client:
-        verification = await sync.verify_album_api(client, "https://test.invalid", manifest, test_receipt)
+        verification = await sync.verify_album_api(
+            client, "https://test.invalid", manifest, test_receipt, rank_context_loader=forbid_rank_context
+        )
+    assert rank_context_calls == []
+
+    # Same-canonical duplicate under source-dated-rank-as-of-v1 with rank_context_loader installed must also succeed cleanly.
+    dup_stage = Stage(tmp_path / "dec6-dup-stage")
+    dup_stage.remember(
+        {
+            "id": 93943435,
+            "gameroomId": 778899,
+            "blackLevel": 3002,
+            "whiteLevel": 3002,
+            "playTime": {
+                "date": {"year": 2026, "month": 12, "day": 6},
+                "time": {"hour": 14, "minute": 30, "second": 0},
+            },
+        }
+    )
+    dup_stage.save_sgf("93943435", dec6_sgf)
+    dup_manifest = await orchestration.prepare_staged_games(
+        dup_stage.items(),
+        engine=test_db,
+        client=None,
+        names=ReviewedNames("golaxy-dec6-dup"),
+        decision_store=dup_stage,
+        check_identities=identity_check,
+    )
+    dup_receipt = catalog.publish_manifest(
+        test_db,
+        dup_manifest,
+        expected_manifest_sha256=canonical_sha256(dup_manifest),
+        deep_analysis_model=KIFU_MODEL_SHA256,
+        mark_hourly_deep_analysis=True,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_test_api)) as client:
+        await sync.verify_album_api(
+            client, "https://test.invalid", dup_manifest, dup_receipt, rank_context_loader=forbid_rank_context
+        )
+    assert rank_context_calls == []
 
     # Stripping publication_receipt (and outcome-linked original_sgf_sha256) on a source-dated-rank-as-of-v1 publish manifest must fail verification!
     without_receipt = deepcopy(verification)

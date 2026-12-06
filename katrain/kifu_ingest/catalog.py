@@ -87,7 +87,6 @@ from katrain.web.kifu.name_candidates import canonical_sha256, _validate_candida
 from katrain.web.kifu.name_parse import parse_event, parse_player
 from katrain.web.kifu.name_raw_player_scope import CONTEXT_FIELDS
 
-
 FORMAT = "kifu-incremental-manifest-v1"
 FORMATS = (FORMAT, FORMAT_V2)
 BINDING_VERSION = "kifu-incremental-binding-v1"
@@ -1725,6 +1724,33 @@ def _check_retained_publication_receipts(conn, batch_id, journals):
             )
 
 
+def _check_retained_source_dated_bindings(conn, batch_ids, artifacts, removed):
+    """Reject removing any album/link/source/player or native batch bound by retained source-dated receipts."""
+    removed_ids = {field: set() for field in ("album_id", "source_link_id", "source_id", "player_id")}
+    for entry in removed:
+        for field, row_id in entry.items():
+            if field in removed_ids:
+                removed_ids[field].add(row_id)
+    batch_shas = (
+        set(conn.scalars(select(KifuNameBatch.bundle_sha256).where(KifuNameBatch.id.in_(batch_ids))))
+        if batch_ids
+        else set()
+    )
+    if not any(removed_ids.values()) and not batch_shas:
+        return
+    for artifact in artifacts:
+        for binding in artifact.get("source_dated_rank_bindings", ()):
+            target = binding.get("target") or {}
+            basis = binding.get("basis") or {}
+            _require(
+                not any(target.get(field) in removed_ids[field] for field in removed_ids)
+                and not any(basis.get(field) in removed_ids[field] for field in removed_ids)
+                and basis.get("native_manifest_sha256") not in batch_shas
+                and all(obs.get("album_id") not in removed_ids["album_id"] for obs in binding.get("observations", ())),
+                "dependent applied source-dated rank receipt blocks compensation",
+            )
+
+
 def _check_retained_rank_dependencies(conn, batch_ids, journals, *, resource=None):
     """Reject all dependencies before the first compensation write."""
     created_facts, created_snapshots, changed_snapshots = set(), set(), set()
@@ -1763,15 +1789,21 @@ def _check_retained_rank_dependencies(conn, batch_ids, journals, *, resource=Non
                 # deletion can. Check all touched exact local bindings first.
                 removed.append({field: change["target_row_id"]})
     historical_ranks.assert_retained_rank_basis(conn, removed, excluding_batch_ids=batch_ids, resource=resource)
+    if not created_facts and not changed_snapshots and not removed:
+        return
+    retained_artifacts = list(
+        conn.scalars(
+            select(KifuNameBatch.reviewed_artifact).where(
+                KifuNameBatch.id.not_in(batch_ids),
+                KifuNameBatch.status == "applied",
+                KifuNameBatch.reviewed_artifact["publication_format"].as_string() == FORMAT_V2,
+            )
+        )
+    )
+    _check_retained_source_dated_bindings(conn, batch_ids, retained_artifacts, removed)
     if not created_facts and not changed_snapshots:
         return
-    for artifact in conn.scalars(
-        select(KifuNameBatch.reviewed_artifact).where(
-            KifuNameBatch.id.not_in(batch_ids),
-            KifuNameBatch.status == "applied",
-            KifuNameBatch.reviewed_artifact["publication_format"].as_string() == FORMAT_V2,
-        )
-    ):
+    for artifact in retained_artifacts:
         for binding in artifact.get("rank_bindings", ()):
             _require(
                 binding.get("rank_fact_id") not in created_facts
@@ -1887,7 +1919,10 @@ def undo_publication(engine, batch_id, *, lock_timeout_ms=15000):
             if deleted_albums:
                 # Serialize with manual admission's album row lock and FK inserts.
                 conn.execute(
-                    select(KifuAlbum.id).where(KifuAlbum.id.in_(deleted_albums)).order_by(KifuAlbum.id).with_for_update()
+                    select(KifuAlbum.id)
+                    .where(KifuAlbum.id.in_(deleted_albums))
+                    .order_by(KifuAlbum.id)
+                    .with_for_update()
                 ).all()
                 dependent_job = select(KifuAnalysisJob.id).where(KifuAnalysisJob.album_id.in_(deleted_albums)).limit(1)
                 _require(conn.scalar(dependent_job) is None, "analysis job blocks publication compensation")
@@ -1934,6 +1969,16 @@ def undo_publication(engine, batch_id, *, lock_timeout_ms=15000):
                 historical_ranks.assert_retained_rank_basis(
                     conn, removed, excluding_batch_ids=batch_ids, resource=resource
                 )
+                retained_artifacts = list(
+                    conn.scalars(
+                        select(KifuNameBatch.reviewed_artifact).where(
+                            KifuNameBatch.id.not_in(batch_ids),
+                            KifuNameBatch.status == "applied",
+                            KifuNameBatch.reviewed_artifact["publication_format"].as_string() == FORMAT_V2,
+                        )
+                    )
+                )
+                _check_retained_source_dated_bindings(conn, batch_ids, retained_artifacts, removed)
             for changes in journals:
                 for change in changes:
                     table = tables.get(change["target_table"])

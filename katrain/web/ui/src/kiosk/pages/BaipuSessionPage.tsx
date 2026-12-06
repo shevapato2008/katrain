@@ -88,20 +88,24 @@ function parseKifuAlbumId(source: string): number | null {
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-function toBaipuKifuMeta(album: Pick<
-  KifuAlbumDetail,
-  | 'id'
-  | 'display_player_black'
-  | 'display_player_white'
-  | 'player_black'
-  | 'player_white'
-  | 'display_black_rank'
-  | 'display_white_rank'
-  | 'black_rank'
-  | 'white_rank'
->): BaipuKifuMeta {
+function toBaipuKifuMeta(
+  album: Pick<
+    KifuAlbumDetail,
+    | 'id'
+    | 'display_player_black'
+    | 'display_player_white'
+    | 'player_black'
+    | 'player_white'
+    | 'display_black_rank'
+    | 'display_white_rank'
+    | 'black_rank'
+    | 'white_rank'
+  >,
+  lang: string,
+): BaipuKifuMeta {
   return {
     album_id: album.id,
+    lang,
     display_player_black: album.display_player_black,
     display_player_white: album.display_player_white,
     player_black: album.player_black,
@@ -156,7 +160,7 @@ const BaipuSessionPage = ({ collect }: { collect: boolean }) => {
     KifuAPI.getAlbum(kifuAlbumId, targetLang, controller.signal)
       .then((album) => {
         if (cancelled || controller.signal.aborted || !album) return;
-        const nextMeta = toBaipuKifuMeta(album);
+        const nextMeta = toBaipuKifuMeta(album, targetLang);
         setLiveKifuMeta({ source: targetSource, lang: targetLang, meta: nextMeta });
         cacheKifuMeta(targetSource, nextMeta, store);
       })
@@ -241,7 +245,9 @@ const BaipuSessionPage = ({ collect }: { collect: boolean }) => {
       .then(async (resp) => {
         if (cancelled || generation !== loadGeneration.current) return;
         if (resp.board_size !== 19) {
-          forgetSgf(source, store); setWrongSize(resp.board_size); setPhase('error'); return;
+          forgetSgf(source, store);
+          if (effectiveSource !== source) forgetSgf(effectiveSource, store);
+          setWrongSize(resp.board_size); setPhase('error'); return;
         }
         const progress = await history.open(resp.steps.length);
         if (cancelled || generation !== loadGeneration.current) return;
@@ -872,7 +878,9 @@ const BaipuSessionPage = ({ collect }: { collect: boolean }) => {
             color: 'B' as const,
             name:
               kifuAlbumId !== null
-                ? resolvedKifuMeta?.display_player_black?.trim() ||
+                ? ((!resolvedKifuMeta?.lang || resolvedKifuMeta.lang === lang)
+                    ? resolvedKifuMeta?.display_player_black?.trim()
+                    : null) ||
                   resolvedKifuMeta?.player_black?.trim() ||
                   meta?.player_black?.trim() ||
                   t('game:black_side', '黑方')
@@ -888,7 +896,9 @@ const BaipuSessionPage = ({ collect }: { collect: boolean }) => {
             color: 'W' as const,
             name:
               kifuAlbumId !== null
-                ? resolvedKifuMeta?.display_player_white?.trim() ||
+                ? ((!resolvedKifuMeta?.lang || resolvedKifuMeta.lang === lang)
+                    ? resolvedKifuMeta?.display_player_white?.trim()
+                    : null) ||
                   resolvedKifuMeta?.player_white?.trim() ||
                   meta?.player_white?.trim() ||
                   t('game:white_side', '白方')

@@ -976,10 +976,10 @@ async def verify_album_api(
     if rank_aware:
         validate_manifest_ranks(manifest_or_games)
         rank_outcomes = validate_rank_outcomes(manifest_or_games, receipt)
-        # The compatibility resolver accepts only wholly legacy publications.
-        # Mixed cached V1/new V3 requests retain their existing outcome checks.
+        # The compatibility resolver accepts only wholly legacy v1 publications.
+        # Mixed/current V3 or source-dated requests retain their existing outcome checks.
         if rank_context_loader is not None and all(
-            snapshot.get("version") == "kifu-rank-snapshot-v1"
+            snapshot.get("version") == "kifu-rank-snapshot-v1" and not requires_rank_disposition(snapshot)
             for game in manifest_or_games["games"]
             for snapshot in game["rank_snapshots"].values()
         ):

@@ -120,6 +120,7 @@ const KifuDetailPage = () => {
   const kifuMeta: BaipuKifuMeta | undefined = album
     ? {
         album_id: album.id,
+        lang,
         display_player_black: album.display_player_black,
         display_player_white: album.display_player_white,
         player_black: album.player_black,

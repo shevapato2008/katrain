@@ -1,5 +1,5 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { cacheKifuMeta, getCachedKifuMeta, type BaipuKifuMeta, type BaipuStep } from '../../api/baipuApi';
 import { kioskActivityStorage } from '../storage/kioskActivityStorage';
@@ -252,5 +252,63 @@ describe('BaipuSessionPage Kifu rank resolution & fallback', () => {
     renderAt('/kiosk/baipu/session/kifu_0');
     expect(await screen.findAllByText('等级未知')).toHaveLength(2);
     expect(mocks.getAlbum).not.toHaveBeenCalled();
+  });
+
+  it('does not leak stale localized display names across offline language switch and clears live ranks on route transitions', async () => {
+    function Harness() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <button type="button" data-testid="go-179407" onClick={() => navigate('/kiosk/baipu/session/kifu_179407')} />
+          <button type="button" data-testid="go-g1" onClick={() => navigate('/kiosk/baipu/session/g1')} />
+          <Routes>
+            <Route path="/kiosk/baipu/session/:source" element={<BaipuSessionPage collect={false} />} />
+          </Routes>
+        </>
+      );
+    }
+
+    mocks.lang = 'en';
+    mocks.getAlbum.mockRejectedValueOnce(new Error('offline'));
+    cacheKifuMeta(
+      'kifu_179408',
+      {
+        album_id: 179408,
+        lang: 'cn',
+        display_player_black: '中文旧名',
+        player_black: 'Yu Zhiying',
+        display_black_rank: '8p',
+        display_white_rank: '4p',
+      },
+      kioskActivityStorage('u1', false),
+    );
+    render(
+      <MemoryRouter initialEntries={['/kiosk/baipu/session/kifu_179408']}>
+        <Harness />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText('Yu Zhiying')).toBeInTheDocument();
+    expect(screen.queryByText('中文旧名')).toBeNull();
+    expect(screen.getByText('8p')).toHaveClass('kiosk-player-rank');
+
+    mocks.lang = 'cn';
+    mocks.getAlbum.mockResolvedValueOnce({
+      id: 179407,
+      display_player_black: '金恩持',
+      display_player_white: '周泓余',
+      display_black_rank: '9p',
+      display_white_rank: '7p',
+      black_rank: null,
+      white_rank: null,
+    });
+    fireEvent.click(screen.getByTestId('go-179407'));
+    expect(await screen.findByText('金恩持')).toBeInTheDocument();
+    expect(screen.getByText('九段')).toHaveClass('kiosk-player-rank');
+    expect(screen.getByText('七段')).toHaveClass('kiosk-player-rank');
+    expect(screen.queryByText('8p')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('go-g1'));
+    expect(await screen.findAllByText('等级未知')).toHaveLength(2);
+    expect(screen.queryByText('金恩持')).toBeNull();
   });
 });

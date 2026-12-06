@@ -1043,3 +1043,87 @@ def test_excluded_precise_root_date_preserves_literal_source_rank_without_infere
     with engine.connect() as conn:
         later = freeze(conn, game("99002"))["rank_snapshots"]["black"]
     assert later["origin"] == "unknown" and later["source_proof"]["basis"] is None
+
+
+def test_undo_publication_blocks_when_retained_source_dated_binding_depends_on_prior(tmp_path):
+    from katrain.kifu_ingest import catalog, orchestration, staging
+    from tests.test_kifu_incremental_decision_resume import ReviewedNames, _qualified_target
+    from tests.web_ui.test_kifu_incremental_catalog import publish
+    import asyncio
+
+    engine = make_engine(tmp_path / "undo-source-dated-dep.db")
+    with engine.begin() as conn:
+        conn.execute(m.KifuSource.__table__.insert().values(source_key="19x19"))
+
+    # Batch A publishes a bare-grade FORMAT_V1 prior ("九段") using disjoint event "Prior Open".
+    prior_sgf = "(;FF[4]GM[1]SZ[19]PB[Black Alias]PW[White Alias]BR[九段]EV[Prior Open]DT[2026-10-08];B[ab])"
+    stage_a = staging.Stage(tmp_path / "stage-a")
+    stage_a.remember({"id": 98001})
+    stage_a.save_sgf("98001", prior_sgf)
+
+    class PriorNames(ReviewedNames):
+        async def translate_and_review(self, kind, key, members, *, sources, context):
+            if kind == "raw_event":
+                context = {
+                    **(context or {}),
+                    "verified_reuse_displays": {
+                        "cn": "先期赛",
+                        "tw": "先期賽",
+                        "jp": "前期杯",
+                        "ko": "전기배",
+                        "en": "Prior Open",
+                    },
+                    "verified_reuse_methods": {lang: "translation" for lang in ("cn", "tw", "jp", "ko", "en")},
+                }
+            return await super().translate_and_review(kind, key, members, sources=sources, context=context)
+
+    batch_a = asyncio.run(
+        orchestration.prepare_staged_games(
+            stage_a.items(),
+            engine=engine,
+            client=None,
+            names=PriorNames("prior-v1"),
+            decision_store=stage_a,
+            check_identities=_qualified_target,
+        )
+    )
+    batch_a["format"] = catalog.FORMAT
+    batch_a.pop("rank_facts", None)
+    for g in batch_a["games"]:
+        g.pop("rank_snapshots", None)
+        g.pop("rank_observations", None)
+    receipt_a = publish(engine, batch_a)
+
+    # Batch B publishes a source-dated game that binds Batch A's album/source as its basis and observation.
+    batch_b = source_dated_manifest(engine, "99001")
+    assert batch_b["games"][0]["rank_snapshots"]["black"]["display_rank"] == "9段"
+    receipt_b = publish(engine, batch_b)
+    assert receipt_b["status"] == "applied"
+
+    # Undo of Batch A must be rejected because Batch B's retained source_dated_rank_bindings depend on it.
+    with pytest.raises(ValueError, match="blocks compensation"):
+        catalog.undo_publication(engine, receipt_a["batch_id"])
+    # Once Batch B itself is undone, compensating Batch A succeeds cleanly.
+    assert catalog.undo_publication(engine, receipt_b["batch_id"])["status"] == "undone"
+    assert catalog.undo_publication(engine, receipt_a["batch_id"])["status"] == "undone"
+
+
+def test_same_batch_no_dt_incoming_vetoes_fully_resolved_v3_sibling(tmp_path):
+    from katrain.kifu_ingest import ranks
+
+    engine = make_engine(tmp_path / "same-batch-veto.db")
+    seed_prior(engine, raw="8p", day="2026-10-01")
+    v3_resolved = game("99001", day="2026-10-10", dt="2026-10-10", raw="")
+    v3_resolved["sgf_content"] = v3_resolved["sgf_content"].replace("BR[]", "WR[9p]")
+    v3_resolved["sgf_sha256"] = sha256(v3_resolved["sgf_content"].encode()).hexdigest()
+    v3_resolved["metadata"] = derive_metadata(v3_resolved["sgf_content"])
+
+    no_dt_conflict = game("99002", day="2026-10-08", dt="", raw="9p")
+    with engine.connect() as conn:
+        first_pass = ranks.freeze_prepared_game_ranks(conn, [v3_resolved, no_dt_conflict], matched_at=WHEN)
+        retry_pass = ranks.freeze_prepared_game_ranks(
+            conn, [v3_resolved], matched_at=WHEN, incoming_games=[v3_resolved, no_dt_conflict]
+        )
+    assert first_pass[0]["rank_snapshots"]["black"]["origin"] == "unknown"
+    assert first_pass[0]["rank_snapshots"]["black"]["source_proof"]["refusal_reason"] == "incoming_original_conflict"
+    assert first_pass[0]["rank_snapshots"] == retry_pass[0]["rank_snapshots"]

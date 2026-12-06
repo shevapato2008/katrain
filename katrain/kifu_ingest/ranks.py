@@ -15,7 +15,6 @@ from katrain.web.kifu.name_candidates import canonical_sha256
 from katrain.web.kifu.name_parse import parse_player
 from katrain.web.kifu.player_ranks import build_source_rank_fact, normalize_rank, validate_rank_fact
 
-
 FORMAT_V2 = "kifu-incremental-manifest-v2"
 SNAPSHOT_VERSION = "kifu-rank-snapshot-v1"
 POLICY_VERSION = "source-library-current-v1"
@@ -311,15 +310,22 @@ def freeze_prepared_game_ranks(conn, games, *, matched_at=None, incoming_games=N
         decisions = freeze_source_dated_game_ranks(
             conn, games, matched_at=matched_at, resource=resource, incoming_games=incoming_games
         )
-        for i in gap:
-            candidate = decisions[i]
-            if any(
+        gap_set = set(gap)
+        for i, candidate in enumerate(decisions):
+            snapshots = candidate["rank_snapshots"].values()
+            if i in gap_set and any(
                 s["origin"] == "historical_prior"
                 or s["source_proof"]["target"]["kind"] == "19x19_play_time"
                 or s["source_proof"]["refusal_reason"] == "incoming_original_conflict"
                 or bool(s["raw_rank"])
                 and s["source_proof"]["target"]["day"] is None
-                for s in candidate["rank_snapshots"].values()
+                for s in snapshots
+            ):
+                frozen[i] = candidate
+            elif (
+                i not in gap_set
+                and games[i]["source_key"] == "19x19"
+                and any(s["source_proof"]["refusal_reason"] == "incoming_original_conflict" for s in snapshots)
             ):
                 frozen[i] = candidate
     return frozen

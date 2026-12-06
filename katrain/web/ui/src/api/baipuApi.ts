@@ -215,6 +215,7 @@ export interface BaipuCachedSgf {
 
 export interface BaipuKifuMeta {
   album_id?: number;
+  lang?: string;
   display_player_black?: string | null;
   display_player_white?: string | null;
   player_black?: string | null;

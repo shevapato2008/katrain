@@ -198,6 +198,7 @@ def _locked_write(engine, *, lock_timeout_ms=None, _emergency_undo=False,
     conn = engine.connect()
     acquired = []
     token = None
+    prune_context = None
     commit_started = False
     committed = False
     try:
@@ -232,6 +233,8 @@ def _locked_write(engine, *, lock_timeout_ms=None, _emergency_undo=False,
                 search_sync.begin_sync(conn, "bootstrap", {})
             else:
                 token = search_sync.begin_sync(conn, *search_operation)
+                if hasattr(search_sync, "SyncToken") and isinstance(token, search_sync.SyncToken):
+                    token.defer_prune = True
         if engine.dialect.name == "postgresql":
             # Finish only the lock/read transaction, before business table locks.
             conn.commit()
@@ -251,7 +254,11 @@ def _locked_write(engine, *, lock_timeout_ms=None, _emergency_undo=False,
         commit_started = True
         conn.commit()
         committed = True
-        search_sync.finish_sync(conn, token)
+        try:
+            search_sync.finish_sync(conn, token)
+        finally:
+            if token is not None:
+                prune_context = getattr(token, "prune_context", None)
         token = None
     except BaseException as exc:
         if not commit_started:
@@ -284,6 +291,8 @@ def _locked_write(engine, *, lock_timeout_ms=None, _emergency_undo=False,
             raise
         finally:
             conn.close()
+        if prune_context is not None:
+            search_sync.prune_after_sync(prune_context, engine=engine)
 
 
 def _primary_key(table):

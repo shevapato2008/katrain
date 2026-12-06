@@ -7,15 +7,18 @@ recovery authority; this module adds no business journal or database table.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import logging
 import json
+import math
 import os
 import re
-from time import perf_counter
+from time import perf_counter, sleep, time
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from katrain.web.core.models_db import (
@@ -36,6 +39,23 @@ from katrain.web.kifu.search_documents import SCHEMA_VERSION
 
 STATE_ID = "sync-state"
 logger = logging.getLogger(__name__)
+_VERIFICATION_MGET_CHUNK = 500
+_BLUE_GREEN_DIAGNOSTIC_KEYS = frozenset(
+    {
+        "source_index",
+        "source_epoch",
+        "source_album_count",
+        "source_visible_count",
+        "pg_synced_before",
+        "retired_from",
+        "activated_at",
+        "verification",
+        "completed_operation_type",
+        "completed_operation_ref",
+        "build_kind",
+        "build_catalog_watermark",
+    }
+)
 
 
 class SearchIndexPending(RuntimeError):
@@ -66,6 +86,12 @@ class SyncToken:
     client: object
     state: dict
     scope: ChangeScope
+    source_index: str = ""
+    pg_album_count_before: int | None = None
+    source_album_count: int | None = None
+    source_visible_count: int | None = None
+    prune_context: dict | None = None
+    defer_prune: bool = False
 
 
 def sync_mode():
@@ -386,7 +412,66 @@ def _validate_state(client, state, index):
         or state.get("strict_mode") is not strict_names_enabled()
         or state.get("target_index") != index
     ):
-        raise SearchIndexPending((state or {}).get("operation_ref"), "search index target or state is incompatible")
+        operation_ref = state.get("operation_ref") if isinstance(state, dict) else None
+        raise SearchIndexPending(operation_ref, "search index target or state is incompatible")
+
+
+def _index_alias(client):
+    settings = getattr(client, "settings", None)
+    alias = getattr(settings, "index_alias", None)
+    return alias if isinstance(alias, str) and alias else os.getenv("KIFU_ES_INDEX_ALIAS", "kifu-search")
+
+
+def _candidate_index_name(client, green_index, *, existing=None):
+    alias = _index_alias(client)
+    used = set(existing or ())
+    used.add(green_index)
+    for _ in range(16):
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+        candidate = f"{alias}-{stamp}-{os.urandom(3).hex()}"
+        if candidate not in used:
+            return candidate
+    raise RuntimeError("unable to allocate unique candidate search index name")
+
+
+def _creation_date_ms(entry):
+    if not isinstance(entry, dict):
+        return 0
+    settings = entry.get("settings")
+    if not isinstance(settings, dict):
+        return 0
+    index_cfg = settings.get("index")
+    raw = index_cfg.get("creation_date") if isinstance(index_cfg, dict) else settings.get("index.creation_date")
+    if isinstance(raw, bool):
+        return 0
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str) and raw.strip().isdigit():
+        return int(raw.strip())
+    return 0
+
+
+def _pg_album_counts(conn):
+    total = conn.scalar(select(func.count()).select_from(KifuAlbum))
+    visible = conn.scalar(
+        select(func.count())
+        .select_from(KifuAlbum)
+        .where(KifuAlbum.duplicate_of_id.is_(None), KifuAlbum.list_hidden_reason.is_(None))
+    )
+    return int(total or 0), int(visible or 0)
+
+
+def _es_album_counts(client, index):
+    total = client.count_documents({"term": {"doc_kind": "album"}}, index=index)
+    visible = client.count_documents(
+        {"bool": {"filter": [{"term": {"doc_kind": "album"}}, {"term": {"list_visible": True}}]}},
+        index=index,
+    )
+    return total, visible
+
+
+def _is_blue_green(token):
+    return bool(token.source_index) and token.source_index != token.state["target_index"]
 
 
 def _ready(token):
@@ -394,6 +479,164 @@ def _ready(token):
         raise SearchIndexPending(token.state["operation_ref"], "search alias changed during publication")
     state = {**token.state, "status": "ready", "operation_type": None, "operation_ref": None}
     token.client.put_document(STATE_ID, state, index=state["target_index"], refresh=True)
+
+
+def _read_sync_state(client, index):
+    doc = client.get_document(STATE_ID, index=index)
+    return doc.get("_source") if doc.get("found") is True else None
+
+
+def _ready_blue(token, verification):
+    blue = token.state["target_index"]
+    green = token.source_index
+    if token.client.resolve_index() != green:
+        raise SearchIndexPending(token.state["operation_ref"], "search alias changed during publication")
+    diag = deepcopy(token.state.get("diagnostics")) if isinstance(token.state.get("diagnostics"), dict) else {}
+    diag.update(
+        {
+            "retired_from": green,
+            "completed_operation_type": token.state["operation_type"],
+            "completed_operation_ref": deepcopy(token.state["operation_ref"]),
+            "verification": verification,
+        }
+    )
+    ready_state = {
+        **token.state,
+        "status": "ready",
+        "operation_type": None,
+        "operation_ref": None,
+        "diagnostics": diag,
+    }
+    token.client.put_document(STATE_ID, ready_state, index=blue, refresh=True)
+    checked_source = _read_sync_state(token.client, blue)
+    _validate_state(token.client, checked_source, blue)
+    if checked_source.get("status") != "ready" or checked_source.get("epoch") != ready_state["epoch"]:
+        raise SearchIndexPending(token.state["operation_ref"], "blue sync-state readiness check failed")
+    return ready_state
+
+
+def _activate_and_confirm(client, index, *, previous=None):
+    """Atomically switch the search alias to index, verifying ambiguous transient errors."""
+    from katrain.web.kifu.search_es import SearchUnavailable
+
+    try:
+        return client.activate(index, previous=previous)
+    except SearchUnavailable as exc:
+        try:
+            aliases = client.resolve_aliases()
+        except SearchUnavailable:
+            raise exc
+        if aliases == [index]:
+            return {"acknowledged": True, "confirmed_via_resolve_aliases": True}
+        raise exc
+
+
+def _stamp_activated_at(client, index, state, activated_at):
+    try:
+        diag = deepcopy(state.get("diagnostics")) if isinstance(state.get("diagnostics"), dict) else {}
+        diag["activated_at"] = activated_at
+        updated = {**state, "diagnostics": diag}
+        client.put_document(STATE_ID, updated, index=index, refresh=True)
+        return updated
+    except Exception as exc:
+        logger.warning("Failed to stamp activated_at on %s: %s", index, exc)
+        return state
+
+
+def _verify_blue_index(conn, client, token, actions):
+    """Verify blue candidate documents and album/visibility counts before alias swap."""
+    blue = token.state["target_index"]
+    green = token.source_index
+    ref = token.state.get("operation_ref")
+    if client.resolve_index() != green:
+        raise SearchIndexPending(ref, "search alias changed during blue verification")
+    blue_doc = client.get_document(STATE_ID, index=blue)
+    blue_state = blue_doc.get("_source") if blue_doc.get("found") is True else None
+    _validate_state(client, blue_state, blue)
+    if (
+        blue_doc.get("_index", blue) != blue
+        or blue_state.get("status") != "pending"
+        or blue_state.get("epoch") != token.state["epoch"]
+        or blue_state.get("schema_version") != SCHEMA_VERSION
+        or blue_state.get("strict_mode") is not strict_names_enabled()
+    ):
+        raise SearchIndexPending(ref, "blue sync-state is invalid for verification")
+
+    final_ops = {}
+    for action in actions:
+        final_ops[action["_id"]] = action
+    ordered_ops = list(final_ops.values())
+    for start in range(0, len(ordered_ops), _VERIFICATION_MGET_CHUNK):
+        chunk = ordered_ops[start : start + _VERIFICATION_MGET_CHUNK]
+        resp = client.mget([op["_id"] for op in chunk], index=blue)
+        docs = resp.get("docs")
+        if not isinstance(docs, list) or len(docs) != len(chunk):
+            raise SearchIndexPending(ref, "incomplete blue verification mget")
+        for op, got in zip(chunk, docs):
+            op_type = op.get("_op_type", "index")
+            if op_type == "index":
+                if (
+                    not isinstance(got, dict)
+                    or got.get("found") is not True
+                    or got.get("_index") != blue
+                    or got.get("_source") != op.get("_source")
+                ):
+                    raise SearchIndexPending(ref, f"blue document mismatch for {op['_id']}")
+            elif op_type == "delete":
+                if not isinstance(got, dict) or got.get("found") is not False:
+                    raise SearchIndexPending(ref, f"blue deleted document still present for {op['_id']}")
+            else:
+                raise SearchIndexPending(ref, f"unsupported action type {op_type}")
+
+    blue_albums, blue_visible = _es_album_counts(client, blue)
+    diag = blue_state.get("diagnostics") if isinstance(blue_state.get("diagnostics"), dict) else {}
+    pg_synced_before = diag.get("pg_synced_before")
+    if pg_synced_before is True:
+        pg_total, pg_visible = _pg_album_counts(conn)
+        if blue_albums != pg_total or blue_visible != pg_visible:
+            raise SearchIndexPending(ref, "blue album counts diverge from PostgreSQL")
+    else:
+        source_album_count = diag.get("source_album_count", token.source_album_count)
+        source_visible_count = diag.get("source_visible_count", token.source_visible_count)
+        if type(source_album_count) is not int or type(source_visible_count) is not int:
+            raise SearchIndexPending(ref, "blue verification missing source baseline counts")
+        album_ops = {doc_id: op for doc_id, op in final_ops.items() if doc_id.startswith("album:")}
+        old_affected_albums = 0
+        old_affected_visible = 0
+        new_affected_albums = 0
+        new_affected_visible = 0
+        if album_ops:
+            album_ids = list(album_ops.keys())
+            for start in range(0, len(album_ids), _VERIFICATION_MGET_CHUNK):
+                id_chunk = album_ids[start : start + _VERIFICATION_MGET_CHUNK]
+                resp = client.mget(id_chunk, index=green)
+                docs = resp.get("docs")
+                if not isinstance(docs, list) or len(docs) != len(id_chunk):
+                    raise SearchIndexPending(ref, "incomplete green baseline mget")
+                for got in docs:
+                    if isinstance(got, dict) and got.get("found") is True:
+                        src = got.get("_source") or {}
+                        if src.get("doc_kind") == "album":
+                            old_affected_albums += 1
+                            if src.get("list_visible") is True:
+                                old_affected_visible += 1
+            for op in album_ops.values():
+                if op.get("_op_type", "index") == "index":
+                    src = op.get("_source") or {}
+                    if src.get("doc_kind") == "album":
+                        new_affected_albums += 1
+                        if src.get("list_visible") is True:
+                            new_affected_visible += 1
+        expected_albums = source_album_count - old_affected_albums + new_affected_albums
+        expected_visible = source_visible_count - old_affected_visible + new_affected_visible
+        if blue_albums != expected_albums or blue_visible != expected_visible:
+            raise SearchIndexPending(ref, "blue album counts diverge from drift-adjusted baseline")
+
+    return {
+        "album_count": blue_albums,
+        "visible_count": blue_visible,
+        "verified_action_ids": len(final_ops),
+    }
 
 
 @contextmanager
@@ -417,6 +660,8 @@ def _stage_timing(token, stage, counts, *, started=None):
 
 def _apply_projection(conn, token):
     counts = {"action_count": 0}
+    blue_green = _is_blue_green(token)
+    target_index = token.state["target_index"]
     with _stage_timing(token, "projection", counts):
         scope = token.scope.merge(_operation_scope(conn, token.state["operation_type"], token.state["operation_ref"]))
         actions = _project_actions(conn, scope)
@@ -427,17 +672,420 @@ def _apply_projection(conn, token):
         started = perf_counter()
         for number, batch in enumerate(iter_bulk_batches(actions), 1):
             with _stage_timing(token, "bulk", {"action_count": len(batch), "bulk_batch": number}, started=started):
-                response = token.client.bulk(batch, index=token.state["target_index"], retry_transient=True)
+                response = token.client.bulk(batch, index=target_index, retry_transient=True)
                 if response.get("errors") or any(
                     next(iter(item.values())).get("error") for item in response.get("items", [])
                 ):
                     raise RuntimeError("Elasticsearch bulk contains failed items")
             started = perf_counter()
+    ready_state = None
     with _stage_timing(token, "refresh_ready", counts):
-        token.client.refresh(index=token.state["target_index"])
-        _ready(token)
-    if token.state["operation_type"] == "manual_import":
-        _summarize_manual(token.state["operation_ref"], scope)
+        if blue_green:
+            token.client.update_settings({"refresh_interval": "1s"}, index=target_index)
+            token.client.refresh(index=target_index)
+            verification = _verify_blue_index(conn, token.client, token, actions)
+            ready_state = _ready_blue(token, verification)
+        else:
+            token.client.refresh(index=target_index)
+            _ready(token)
+    if not blue_green:
+        return scope, None
+    _activate_and_confirm(token.client, target_index, previous=token.source_index)
+    activated_at = time()
+    return scope, {
+        "active_index": target_index,
+        "just_retired": token.source_index,
+        "activated_at": activated_at,
+        "ready_state": ready_state,
+    }
+
+
+def _finalize_manual_if_pending(conn, ref, *, scope=None):
+    from pathlib import Path
+
+    if not isinstance(ref, dict) or not isinstance(ref.get("record_path"), str):
+        return False
+    path = Path(ref["record_path"])
+    if not path.is_absolute() or path.is_symlink():
+        raise ValueError("manual import recovery record path is unsafe")
+    try:
+        record = _load_manual_record_file(path)
+    except FileNotFoundError:
+        return False
+    if not isinstance(record, dict):
+        raise ValueError("manual import original recovery record changed")
+    if (
+        record.get("status") == "repaired"
+        and record.get("input_sha256") == ref.get("input_sha256")
+        and record.get("record_sha256") == ref.get("record_sha256")
+    ):
+        return False
+    if record.get("status") != "pending":
+        raise ValueError("manual import original recovery record changed")
+    effective_scope = _manual_scope(conn, ref) if scope is None else scope
+    _summarize_manual(ref, effective_scope)
+    return True
+
+
+def _inspect_candidate_state(client, idx):
+    from katrain.web.kifu.search_es import SearchUnavailable
+
+    try:
+        doc = client.get_document(STATE_ID, index=idx)
+    except SearchUnavailable as exc:
+        if exc.status_code == 404:
+            return {"delete": True, "state": None}
+        if exc.status_code == 503:
+            try:
+                recovery = client.request("GET", f"/{idx}/_recovery")
+            except SearchUnavailable:
+                raise exc
+            entry = recovery.get(idx) if isinstance(recovery, dict) else None
+            shards = entry.get("shards") if isinstance(entry, dict) else None
+            if not recovery or entry is None or shards == []:
+                return {"delete": True, "state": None}
+            if isinstance(shards, list) and any(
+                not isinstance(shard, dict) or shard.get("stage") != "DONE" for shard in shards
+            ):
+                raise SearchIndexPending(None, f"candidate {idx} has active recovery") from exc
+        raise
+    if doc.get("found") is False:
+        return {"delete": True, "state": None}
+    return {"delete": False, "state": doc.get("_source")}
+
+
+def _verify_preswap_ready_candidate(conn, client, idx, state, diag):
+    _validate_state(client, state, idx)
+    verification = diag.get("verification")
+    if (
+        not isinstance(verification, dict)
+        or type(verification.get("album_count")) is not int
+        or type(verification.get("visible_count")) is not int
+    ):
+        raise SearchIndexPending(diag.get("completed_operation_ref"), "pre-swap candidate lacks verification metadata")
+    live_albums, live_visible = _es_album_counts(client, idx)
+    if live_albums != verification["album_count"] or live_visible != verification["visible_count"]:
+        raise SearchIndexPending(
+            diag.get("completed_operation_ref"), "pre-swap candidate live counts mismatch verification"
+        )
+    if diag.get("pg_synced_before") is True:
+        pg_total, pg_visible = _pg_album_counts(conn)
+        if live_albums != pg_total or live_visible != pg_visible:
+            raise SearchIndexPending(diag.get("completed_operation_ref"), "pre-swap candidate diverges from PostgreSQL")
+
+
+def _reconcile_unaliased_candidates(conn, client, green, green_state):
+    """Single-pass inspection and lineage-checked reconciliation of unaliased indices."""
+    all_indices = client.list_indices()
+    green_creation_ms = _creation_date_ms(all_indices.get(green))
+    snapshots = [
+        (_creation_date_ms(entry), idx, _inspect_candidate_state(client, idx))
+        for idx, entry in all_indices.items()
+        if idx != green and not entry.get("aliases")
+    ]
+
+    immediate_deletes = []
+    remaining = []
+    for creation_ms, idx, info in snapshots:
+        state = info["state"]
+        if (
+            info["delete"]
+            or not isinstance(state, dict)
+            or state.get("doc_kind") != "sync_state"
+            or state.get("target_index") != idx
+            or state.get("status") == "building"
+        ):
+            immediate_deletes.append(idx)
+        else:
+            epoch_val = state.get("epoch")
+            remaining.append((creation_ms, epoch_val if type(epoch_val) is int else -1, idx, state))
+
+    for idx in immediate_deletes:
+        client.delete_index(idx)
+
+    remaining.sort()
+    last_swap = None
+    manual_jobs = []
+    for creation_ms, _epoch, idx, state in remaining:
+        diag = state.get("diagnostics") if isinstance(state.get("diagnostics"), dict) else {}
+        if diag.get("build_kind") == "cli_build":
+            continue
+
+        status = state.get("status")
+        if status == "pending":
+            _validate_state(client, state, idx)
+            outcome = _operation_outcome(conn, state.get("operation_type"), state.get("operation_ref"))
+            if outcome == "not_committed":
+                client.delete_index(idx)
+                continue
+            if outcome == "unknown":
+                raise SearchIndexPending(state.get("operation_ref"), "unresolved earlier search publication")
+            if outcome != "committed":
+                raise SearchIndexPending(state.get("operation_ref"), "unrecognized operation outcome")
+            if (
+                diag.get("source_index") != green
+                or diag.get("source_epoch") != green_state["epoch"]
+                or state["epoch"] <= green_state["epoch"]
+            ):
+                raise SearchIndexPending(
+                    state.get("operation_ref"), "pending candidate lineage diverges from active index"
+                )
+            recovery_token = SyncToken(
+                client=client,
+                state=state,
+                scope=ChangeScope(),
+                source_index=green,
+                source_album_count=diag.get("source_album_count"),
+                source_visible_count=diag.get("source_visible_count"),
+            )
+            scope, swap_result = _apply_projection(conn, recovery_token)
+            if swap_result is None:
+                continue
+            ready_state = swap_result["ready_state"]
+            activated_at = swap_result["activated_at"]
+            manual_op = (state.get("operation_ref"), scope) if state.get("operation_type") == "manual_import" else None
+        elif status == "ready":
+            is_preswap_successor = (
+                diag.get("source_index") == green
+                and diag.get("source_epoch") == green_state["epoch"]
+                and type(state.get("epoch")) is int
+                and state["epoch"] > green_state["epoch"]
+            )
+            if not is_preswap_successor:
+                green_diag = green_state.get("diagnostics") if isinstance(green_state.get("diagnostics"), dict) else {}
+                if idx == green_diag.get("retired_from") or creation_ms < green_creation_ms:
+                    continue
+                if (
+                    creation_ms == green_creation_ms
+                    and type(state.get("epoch")) is int
+                    and state["epoch"] < green_state["epoch"]
+                ):
+                    continue
+                raise SearchIndexPending(
+                    diag.get("completed_operation_ref") or state.get("operation_ref"),
+                    f"unrecognized unaliased ready candidate {idx}",
+                )
+            _verify_preswap_ready_candidate(conn, client, idx, state, diag)
+            _activate_and_confirm(client, idx, previous=green)
+            activated_at = time()
+            ready_state = state
+            manual_op = (
+                (diag.get("completed_operation_ref"), None)
+                if diag.get("completed_operation_type") == "manual_import"
+                else None
+            )
+        else:
+            raise SearchIndexPending(state.get("operation_ref"), f"unexpected candidate status {status!r}")
+
+        updated_state = _stamp_activated_at(client, idx, ready_state, activated_at)
+        if manual_op is not None:
+            manual_jobs.append(manual_op)
+        last_swap = {
+            "active_index": idx,
+            "just_retired": green,
+            "just_retired_at": activated_at,
+        }
+        green = idx
+        green_state = updated_state
+        green_creation_ms = creation_ms
+
+    return green, green_state, last_swap, manual_jobs
+
+
+def _recover_active_and_candidates(conn, client, *, unresolved_msg):
+    green = client.resolve_index()
+    green_state = _read_sync_state(client, green)
+    _validate_state(client, green_state, green)
+    client.ensure_writable(green)
+    manual_jobs = []
+    if green_state["status"] == "pending":
+        outcome = _operation_outcome(conn, green_state.get("operation_type"), green_state.get("operation_ref"))
+        old = SyncToken(client, green_state, ChangeScope(), source_index="")
+        if outcome == "committed":
+            scope_old, _ = _apply_projection(conn, old)
+            if green_state.get("operation_type") == "manual_import":
+                manual_jobs.append((green_state.get("operation_ref"), scope_old))
+        elif outcome == "not_committed":
+            _ready(old)
+        else:
+            raise SearchIndexPending(green_state.get("operation_ref"), unresolved_msg)
+        green_state = _read_sync_state(client, green)
+        _validate_state(client, green_state, green)
+    green, green_state, last_swap, extra_manuals = _reconcile_unaliased_candidates(conn, client, green, green_state)
+    manual_jobs.extend(extra_manuals)
+    diag = green_state.get("diagnostics") if isinstance(green_state.get("diagnostics"), dict) else {}
+    if diag.get("completed_operation_type") == "manual_import":
+        manual_jobs.append((diag.get("completed_operation_ref"), None))
+    return green, green_state, last_swap, manual_jobs
+
+
+def _cleanup_failed_blue(client, blue_index, green_index):
+    if green_index:
+        try:
+            client.ensure_writable(green_index)
+        except Exception as exc:
+            logger.warning("Failed to verify active index %s writable after error: %s", green_index, exc)
+    if blue_index:
+        try:
+            client.delete_index(blue_index)
+        except Exception as exc:
+            logger.warning("Failed to clean up aborted candidate index %s: %s", blue_index, exc)
+
+
+def _parse_retain_previous():
+    val = int(os.getenv("KIFU_ES_RETAIN_PREVIOUS_INDICES", "1").strip())
+    if val < 0:
+        raise ValueError("KIFU_ES_RETAIN_PREVIOUS_INDICES must be >= 0")
+    return val
+
+
+def _parse_drain_seconds():
+    val = float(os.getenv("KIFU_ES_INDEX_DRAIN_SECONDS", "10.0").strip())
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError("KIFU_ES_INDEX_DRAIN_SECONDS must be finite and >= 0")
+    return val
+
+
+def _collect_retired_indices(es, all_indices, active_index, active_aliases, active_creation_ms):
+    retired = []
+    for idx, entry in all_indices.items():
+        if idx == active_index or idx in active_aliases or entry.get("aliases"):
+            continue
+        try:
+            state = _read_sync_state(es, idx)
+        except Exception as exc:
+            if getattr(exc, "status_code", None) in {404, 503}:
+                continue
+            raise
+        if (
+            not isinstance(state, dict)
+            or state.get("doc_kind") != "sync_state"
+            or state.get("target_index") != idx
+            or state.get("status") != "ready"
+        ):
+            continue
+        diag = state.get("diagnostics") if isinstance(state.get("diagnostics"), dict) else {}
+        creation_ms = _creation_date_ms(entry)
+        if diag.get("build_kind") == "cli_build" and creation_ms > active_creation_ms and "activated_at" not in diag:
+            continue
+        activated_at = diag.get("activated_at")
+        effective_activated_sec = (
+            float(activated_at)
+            if isinstance(activated_at, (int, float)) and not isinstance(activated_at, bool)
+            else creation_ms / 1000.0
+        )
+        epoch = state.get("epoch") if type(state.get("epoch")) is int else -1
+        retired.append(
+            {
+                "index": idx,
+                "effective_activated_sec": effective_activated_sec,
+                "creation_ms": creation_ms,
+                "epoch": epoch,
+                "activated_at": activated_at,
+            }
+        )
+    retired.sort(
+        key=lambda item: (item["effective_activated_sec"], item["creation_ms"], item["epoch"], item["index"]),
+        reverse=True,
+    )
+    return retired
+
+
+def prune_after_sync(prune_context, *, client=None, engine=None) -> list[str]:
+    """Drain and delete unaliased retired indices beyond KIFU_ES_RETAIN_PREVIOUS_INDICES."""
+    deleted = []
+    local_client = None
+    try:
+        retain_previous = _parse_retain_previous()
+        drain_seconds = _parse_drain_seconds()
+        ctx = prune_context if isinstance(prune_context, dict) else {}
+        if client is None:
+            local_client = _writer_client()
+            es = local_client
+        else:
+            es = client
+
+        active_aliases = es.resolve_aliases()
+        active_index = ctx.get("active_index")
+        if not active_index:
+            if len(active_aliases) != 1:
+                return deleted
+            active_index = active_aliases[0]
+        if active_index not in active_aliases or len(active_aliases) != 1:
+            return deleted
+
+        all_indices = es.list_indices()
+        active_entry = all_indices.get(active_index)
+        if not isinstance(active_entry, dict):
+            return deleted
+        active_creation_ms = _creation_date_ms(active_entry)
+        active_state = _read_sync_state(es, active_index) or {}
+        active_diag = active_state.get("diagnostics") if isinstance(active_state.get("diagnostics"), dict) else {}
+        active_activated_at = active_diag.get("activated_at")
+
+        retired = _collect_retired_indices(es, all_indices, active_index, active_aliases, active_creation_ms)
+
+        ordered = [{"index": active_index, "activated_at": active_activated_at}, *retired]
+        just_retired = ctx.get("just_retired")
+        just_retired_at = ctx.get("just_retired_at")
+
+        delete_targets = []
+        for pos in range(1 + retain_previous, len(ordered)):
+            candidate = ordered[pos]
+            successor = ordered[pos - 1]
+            if (
+                candidate["index"] == just_retired
+                and isinstance(just_retired_at, (int, float))
+                and not isinstance(just_retired_at, bool)
+            ):
+                retired_at = float(just_retired_at)
+            else:
+                succ_act = successor.get("activated_at")
+                if isinstance(succ_act, (int, float)) and not isinstance(succ_act, bool):
+                    retired_at = float(succ_act)
+                else:
+                    retired_at = time()
+            delete_targets.append((candidate["index"], retired_at))
+
+        for idx, retired_at in reversed(delete_targets):
+            remaining = max(0.0, drain_seconds - (time() - retired_at))
+            if remaining > 0.0:
+                sleep(remaining)
+            try:
+
+                def _delete_if_unaliased():
+                    current_aliases = set(es.resolve_aliases())
+                    current_indices = es.list_indices()
+                    if (
+                        idx not in current_indices
+                        or idx == active_index
+                        or idx in current_aliases
+                        or current_indices[idx].get("aliases")
+                    ):
+                        return False
+                    es.delete_index(idx)
+                    return True
+
+                if engine is not None:
+                    from katrain.web.kifu.name_batch import _locked_write
+
+                    with _locked_write(engine, lock_timeout_ms=2000, _search_maintenance=True):
+                        if _delete_if_unaliased():
+                            deleted.append(idx)
+                else:
+                    if _delete_if_unaliased():
+                        deleted.append(idx)
+            except Exception as exc:
+                logger.warning("Failed to prune retired search index %s: %s", idx, exc)
+    except Exception as exc:
+        logger.warning("Post-sync search index pruning failed: %s", exc)
+    finally:
+        if local_client is not None:
+            try:
+                local_client.close()
+            except Exception as exc:
+                logger.warning("Failed to close temporary prune search client: %s", exc)
+    return deleted
 
 
 def begin_sync(conn, operation_type, operation_ref):
@@ -452,48 +1100,112 @@ def begin_sync(conn, operation_type, operation_ref):
     if mode != "enabled":
         return None
     client = _writer_client()
+    created_blue = None
+    clone_attempted = False
+    green = None
     try:
-        index = client.resolve_index()
-        state = client.get_document(STATE_ID, index=index).get("_source")
-        _validate_state(client, state, index)
-        if state["status"] == "pending":
-            outcome = _operation_outcome(conn, state.get("operation_type"), state.get("operation_ref"))
-            old = SyncToken(client, state, ChangeScope())
-            if outcome == "committed":
-                _apply_projection(conn, old)
-            elif outcome == "not_committed":
-                _ready(old)
-            else:
-                raise SearchIndexPending(state.get("operation_ref"), "unresolved earlier search publication")
-        scope = _operation_scope(conn, operation_type, operation_ref)
-        pending = {
-            **state,
-            "doc_kind": "sync_state",
-            "status": "pending",
-            "epoch": state["epoch"] + 1,
-            "operation_type": operation_type,
-            "operation_ref": operation_ref,
-            "target_index": index,
-        }
-        client.put_document(STATE_ID, pending, index=index, refresh=True)
-        return SyncToken(client, pending, scope)
-    except SearchIndexPending:
+        try:
+            green, green_state, _, manual_jobs = _recover_active_and_candidates(
+                conn, client, unresolved_msg="unresolved earlier search publication"
+            )
+        except SearchIndexPending:
+            raise
+        except Exception as exc:
+            raise SearchIndexPending(operation_ref, "search gate could not be established") from exc
+
+        for manual_ref, manual_scope in manual_jobs:
+            _finalize_manual_if_pending(conn, manual_ref, scope=manual_scope)
+
+        try:
+            scope = _operation_scope(conn, operation_type, operation_ref)
+            green_album_count, green_visible_count = _es_album_counts(client, green)
+            pg_total, pg_visible = _pg_album_counts(conn)
+            pg_synced_before = green_album_count == pg_total and green_visible_count == pg_visible
+            existing = set(client.list_indices())
+            blue_index = _candidate_index_name(client, green, existing=existing)
+            clone_attempted = True
+            try:
+                client.clone_index(green, blue_index)
+                created_blue = blue_index
+            except Exception as clone_exc:
+                if getattr(clone_exc, "created_index", None) == blue_index:
+                    created_blue = blue_index
+                raise
+            inherited = green_state.get("diagnostics") if isinstance(green_state.get("diagnostics"), dict) else {}
+            blue_diagnostics = {
+                key: deepcopy(value) for key, value in inherited.items() if key not in _BLUE_GREEN_DIAGNOSTIC_KEYS
+            }
+            blue_diagnostics.update(
+                {
+                    "source_index": green,
+                    "source_epoch": green_state["epoch"],
+                    "source_album_count": green_album_count,
+                    "source_visible_count": green_visible_count,
+                    "pg_synced_before": pg_synced_before,
+                }
+            )
+            pending = {
+                **green_state,
+                "doc_kind": "sync_state",
+                "schema_version": SCHEMA_VERSION,
+                "strict_mode": strict_names_enabled(),
+                "status": "pending",
+                "epoch": green_state["epoch"] + 1,
+                "operation_type": operation_type,
+                "operation_ref": operation_ref,
+                "target_index": blue_index,
+                "diagnostics": blue_diagnostics,
+            }
+            client.put_document(STATE_ID, pending, index=blue_index, refresh=True)
+            return SyncToken(
+                client=client,
+                state=pending,
+                scope=scope,
+                source_index=green,
+                pg_album_count_before=pg_total,
+                source_album_count=green_album_count,
+                source_visible_count=green_visible_count,
+            )
+        except SearchIndexPending:
+            raise
+        except Exception as exc:
+            raise SearchIndexPending(operation_ref, "search gate could not be established") from exc
+    except BaseException:
+        if clone_attempted:
+            _cleanup_failed_blue(client, created_blue, green)
         client.close()
         raise
-    except Exception as exc:
-        client.close()
-        raise SearchIndexPending(operation_ref, "search gate could not be established") from exc
 
 
 def finish_sync(conn, token):
     if token is None:
         return
     try:
-        _apply_projection(conn, token)
-    except Exception as exc:
-        if isinstance(exc, SearchIndexPending):
-            raise
-        raise SearchIndexPending(token.state["operation_ref"]) from exc
+        try:
+            scope, swap_result = _apply_projection(conn, token)
+        except Exception as exc:
+            if isinstance(exc, SearchIndexPending):
+                raise
+            raise SearchIndexPending(token.state["operation_ref"]) from exc
+        prune_context = None
+        if swap_result is not None:
+            _stamp_activated_at(
+                token.client,
+                swap_result["active_index"],
+                swap_result["ready_state"],
+                swap_result["activated_at"],
+            )
+            prune_context = {
+                "active_index": swap_result["active_index"],
+                "just_retired": swap_result["just_retired"],
+                "just_retired_at": swap_result["activated_at"],
+            }
+            if token.defer_prune:
+                token.prune_context = prune_context
+        if token.state["operation_type"] == "manual_import":
+            _summarize_manual(token.state["operation_ref"], scope)
+        if prune_context is not None and not token.defer_prune:
+            prune_after_sync(prune_context, client=token.client)
     finally:
         token.client.close()
 
@@ -503,7 +1215,20 @@ def cancel_sync(token):
     if token is None:
         return
     try:
-        _ready(token)
+        if _is_blue_green(token):
+            errors = []
+            try:
+                token.client.ensure_writable(token.source_index)
+            except Exception as exc:
+                errors.append(exc)
+            try:
+                token.client.delete_index(token.state["target_index"])
+            except Exception as exc:
+                errors.append(exc)
+            if errors:
+                raise errors[0]
+        else:
+            _ready(token)
         if token.state["operation_type"] == "manual_import":
             _summarize_manual(token.state["operation_ref"], token.scope)
     except Exception as exc:
@@ -567,24 +1292,27 @@ def recover_pending(engine):
         raise ValueError("search recovery requires enabled sync mode")
     from katrain.web.kifu.name_batch import _locked_write
 
+    prune_context = None
+    result = None
     with _locked_write(engine, _search_maintenance=True) as conn:
         client = _writer_client()
         try:
-            index = client.resolve_index()
-            state = client.get_document(STATE_ID, index=index).get("_source")
-            _validate_state(client, state, index)
-            if state["status"] == "pending":
-                outcome = _operation_outcome(conn, state.get("operation_type"), state.get("operation_ref"))
-                token = SyncToken(client, state, ChangeScope())
-                if outcome == "committed":
-                    _apply_projection(conn, token)
-                elif outcome == "not_committed":
-                    _ready(token)
-                else:
-                    raise SearchIndexPending(state.get("operation_ref"), "original operation cannot be resolved")
-            return {"status": "ready", "epoch": state["epoch"]}
+            green, green_state, last_swap, manual_jobs = _recover_active_and_candidates(
+                conn, client, unresolved_msg="original operation cannot be resolved"
+            )
+            for manual_ref, manual_scope in manual_jobs:
+                _finalize_manual_if_pending(conn, manual_ref, scope=manual_scope)
+            prune_context = last_swap or {
+                "active_index": green,
+                "just_retired": None,
+                "just_retired_at": None,
+            }
+            result = {"status": "ready", "epoch": green_state["epoch"]}
         finally:
             client.close()
+    if prune_context is not None:
+        prune_after_sync(prune_context, engine=engine)
+    return result
 
 
 def _atomic_private_json(path, record):
@@ -617,10 +1345,20 @@ def _atomic_private_json(path, record):
             temporary.unlink()
 
 
-def _read_manual_record(ref):
+def _load_manual_record_file(path):
     import json
-    from pathlib import Path
     import stat
+
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o777 != 0o600 or info.st_size > 256 * 1024:
+            raise ValueError("manual import recovery record must be private and bounded")
+        return json.load(handle)
+
+
+def _read_manual_record(ref):
+    from pathlib import Path
 
     if (
         not isinstance(ref, dict)
@@ -631,12 +1369,7 @@ def _read_manual_record(ref):
     path = Path(ref["record_path"])
     if not path.is_absolute() or path.is_symlink():
         raise ValueError("manual import recovery record path is unsafe")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(fd, "r", encoding="utf-8") as handle:
-        info = os.fstat(handle.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o777 != 0o600 or info.st_size > 256 * 1024:
-            raise ValueError("manual import recovery record must be private and bounded")
-        record = json.load(handle)
+    record = _load_manual_record_file(path)
     if (
         not isinstance(record, dict)
         or record.get("version") != 1

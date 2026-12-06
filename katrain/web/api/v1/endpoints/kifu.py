@@ -1,5 +1,6 @@
 """REST API endpoints for the kifu album (tournament game records) module."""
 
+from copy import deepcopy
 from typing import Annotated, Optional, List
 import hashlib
 import re
@@ -437,6 +438,14 @@ def _search_unavailable():
     )
 
 
+class SearchStalePage(SearchUnavailable):
+    """Search page includes deleted, hidden, or deduplicated albums not yet synced to ES."""
+
+    def __init__(self, message: str, stale_ids=()):
+        super().__init__(message)
+        self.stale_ids = tuple(stale_ids)
+
+
 def _checked_search_state(document):
     value = document.get("_source", {})
     if (
@@ -455,96 +464,127 @@ def _checked_search_state(document):
     return value
 
 
+def _metadata_document_ids(q, player_id):
+    ids = [SYNC_STATE_DOCUMENT_ID]
+    if player_id is not None:
+        ids.append(public_player_document_id(player_id))
+    elif q:
+        ids.append(term_document_id(q))
+        if not strict_names_enabled():
+            ids.append(alias_document_id(q))
+        q_clean = q.strip()
+        q_condensed = re.sub(r"\s+", "", q_clean)
+        if q_condensed and q_condensed.lower() != q_clean.lower():
+            ids.append(term_document_id(q_condensed))
+            if not strict_names_enabled():
+                ids.append(alias_document_id(q_condensed))
+    return ids
+
+
+async def _load_search_context(client, ids, q, player_id, lang):
+    result = await client.mget(ids)
+    docs = result.get("docs")
+    if not isinstance(docs, list) or len(docs) != len(ids):
+        raise SearchUnavailable("Incomplete search metadata")
+    for ident, doc in zip(ids, docs):
+        if not isinstance(doc, dict) or doc.get("_id") != ident or "error" in doc or type(doc.get("found")) is not bool:
+            raise SearchUnavailable("Search metadata item failed")
+    state = _checked_search_state(docs[0])
+    index, epoch = docs[0]["_index"], state["epoch"]
+    if any(doc.get("_index") != index for doc in docs):
+        raise SearchUnavailable("Search metadata changed index")
+    payloads = [doc.get("_source", {}) if doc["found"] else {} for doc in docs[1:]]
+    if player_id is not None:
+        classification = payloads[0].get("classification", payloads[0])
+    else:
+        plans = [payload.get("classification", payload) for payload in payloads]
+        classification = merge_classifications(*plans) if plans else {}
+    classification = {
+        "strict": strict_names_enabled(),
+        **classification,
+        "include_provisional": not strict_names_enabled() and name_display_language(lang) == "cn",
+    }
+    compiled = compile_query(classification, q, player_id)
+    return index, epoch, compiled
+
+
 async def read_album_page_elasticsearch(
     client, session_factory, *, q=None, player_id=None, page=1, page_size=20, lang="cn", timings=None
 ):
     """Read one concrete index, enrich this PG page, then reject concurrent writes."""
     _validate_list_params(q, player_id, lang)
     timings = {} if timings is None else timings
+    max_visibility_retries = 2
     try:
         started = perf_counter()
-        ids = [SYNC_STATE_DOCUMENT_ID]
-        if player_id is not None:
-            ids.append(public_player_document_id(player_id))
-        elif q:
-            ids.append(term_document_id(q))
-            if not strict_names_enabled():
-                ids.append(alias_document_id(q))
-            q_clean = q.strip()
-            q_condensed = re.sub(r"\s+", "", q_clean)
-            if q_condensed and q_condensed.lower() != q_clean.lower():
-                ids.append(term_document_id(q_condensed))
-                if not strict_names_enabled():
-                    ids.append(alias_document_id(q_condensed))
-        result = await client.mget(ids)
-        docs = result.get("docs")
-        if not isinstance(docs, list) or len(docs) != len(ids):
-            raise SearchUnavailable("Incomplete search metadata")
-        for ident, doc in zip(ids, docs):
-            if (
-                not isinstance(doc, dict)
-                or doc.get("_id") != ident
-                or "error" in doc
-                or type(doc.get("found")) is not bool
-            ):
-                raise SearchUnavailable("Search metadata item failed")
-        state = _checked_search_state(docs[0])
-        index, epoch = docs[0]["_index"], state["epoch"]
-        if any(doc.get("_index") != index for doc in docs):
-            raise SearchUnavailable("Search metadata changed index")
-        payloads = [doc.get("_source", {}) if doc["found"] else {} for doc in docs[1:]]
-        if player_id is not None:
-            classification = payloads[0].get("classification", payloads[0])
-        else:
-            plans = [payload.get("classification", payload) for payload in payloads]
-            classification = merge_classifications(*plans) if plans else {}
-        classification = {
-            "strict": strict_names_enabled(),
-            **classification,
-            "include_provisional": not strict_names_enabled() and name_display_language(lang) == "cn",
-        }
-        compiled = compile_query(classification, q, player_id)
+        ids = _metadata_document_ids(q, player_id)
+        index, epoch, compiled = await _load_search_context(client, ids, q, player_id, lang)
         timings["kifu_term"] = (perf_counter() - started) * 1000
         offset = (page - 1) * page_size
-        body = {**compiled, "track_total_hits": True, "size": page_size}
-        if offset + page_size > MAX_RESULT_WINDOW:
-            body["size"] = 0
-        else:
-            body["from"] = offset
-        started = perf_counter()
-        found = await client.search(body, index=index)
-        timings["kifu_es"] = (perf_counter() - started) * 1000
-        total = found.get("hits", {}).get("total", {})
-        hits = found.get("hits", {}).get("hits")
-        if (
-            found.get("timed_out") is not False
-            or found.get("_shards", {}).get("failed") != 0
-            or total.get("relation") != "eq"
-            or type(total.get("value")) is not int
-            or total["value"] < 0
-            or not isinstance(hits, list)
-        ):
-            raise SearchUnavailable("Incomplete search response")
-        if body["size"] == 0 and offset < total["value"]:
-            raise SearchUnavailable("Search result window is too small")
-        expected = max(0, min(page_size, total["value"] - offset))
-        if len(hits) != expected:
-            raise SearchUnavailable("Incomplete search page")
-        started = perf_counter()
-        if hits:
-            page_result = await run_in_threadpool(
-                _enrich_elasticsearch_page, session_factory, hits, total["value"], page, page_size, lang
-            )
-        else:
-            page_result = KifuAlbumListResponse(items=[], total=total["value"], page=page, page_size=page_size)
-        timings["kifu_enrich"] = (perf_counter() - started) * 1000
-        started = perf_counter()
-        final = await client.get_document(SYNC_STATE_DOCUMENT_ID, index=index)
-        final_state = _checked_search_state(final)
-        if final["_index"] != index or final_state["epoch"] != epoch:
-            raise SearchUnavailable("Search changed during the request")
-        timings["kifu_state_final"] = (perf_counter() - started) * 1000
-        return page_result
+        excluded_ids: set[int] = set()
+
+        for attempt in range(max_visibility_retries + 1):
+            effective_compiled = compiled
+            if excluded_ids:
+                query = deepcopy(compiled["query"])
+                query["bool"].setdefault("must_not", []).append({"terms": {"album_id": sorted(excluded_ids)}})
+                effective_compiled = {**compiled, "query": query}
+            body = {**effective_compiled, "track_total_hits": True, "size": page_size}
+            if offset + page_size > MAX_RESULT_WINDOW:
+                body["size"] = 0
+            else:
+                body["from"] = offset
+            started = perf_counter()
+            found = await client.search(body, index=index)
+            timings["kifu_es"] = (perf_counter() - started) * 1000
+            total = found.get("hits", {}).get("total", {})
+            hits = found.get("hits", {}).get("hits")
+            if (
+                found.get("timed_out") is not False
+                or found.get("_shards", {}).get("failed") != 0
+                or total.get("relation") != "eq"
+                or type(total.get("value")) is not int
+                or total["value"] < 0
+                or not isinstance(hits, list)
+            ):
+                raise SearchUnavailable("Incomplete search response")
+            if body["size"] == 0 and offset < total["value"]:
+                raise SearchUnavailable("Search result window is too small")
+            expected = max(0, min(page_size, total["value"] - offset))
+            if len(hits) != expected:
+                raise SearchUnavailable("Incomplete search page")
+            started = perf_counter()
+            try:
+                if hits:
+                    page_result = await run_in_threadpool(
+                        _enrich_elasticsearch_page, session_factory, hits, total["value"], page, page_size, lang
+                    )
+                else:
+                    page_result = KifuAlbumListResponse(items=[], total=total["value"], page=page, page_size=page_size)
+            except SearchStalePage as stale:
+                if not stale.stale_ids or attempt >= max_visibility_retries:
+                    raise
+                term_started = perf_counter()
+                new_index, new_epoch, new_compiled = await _load_search_context(client, ids, q, player_id, lang)
+                timings["kifu_term"] = (perf_counter() - term_started) * 1000
+                if new_index != index:
+                    excluded_ids.clear()
+                    index, epoch, compiled = new_index, new_epoch, new_compiled
+                else:
+                    previous_count = len(excluded_ids)
+                    excluded_ids.update(stale.stale_ids)
+                    if len(excluded_ids) == previous_count:
+                        raise
+                    epoch, compiled = new_epoch, new_compiled
+                continue
+            timings["kifu_enrich"] = (perf_counter() - started) * 1000
+            started = perf_counter()
+            final = await client.get_document(SYNC_STATE_DOCUMENT_ID, index=index)
+            final_state = _checked_search_state(final)
+            if final["_index"] != index or final_state["epoch"] != epoch:
+                raise SearchUnavailable("Search changed during the request")
+            timings["kifu_state_final"] = (perf_counter() - started) * 1000
+            return page_result
     except (SearchUnavailable, httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
         raise _search_unavailable() from exc
 
@@ -563,11 +603,16 @@ def _enrich_elasticsearch_page(session_factory, hits, total, page, page_size, la
             .filter(KifuAlbum.id.in_(ids))
             .all()
         }
-        if records.keys() != set(ids):
-            raise SearchUnavailable("Search page no longer exists")
+        stale_ids = tuple(
+            ident
+            for ident in ids
+            if ident not in records
+            or records[ident].duplicate_of_id is not None
+            or records[ident].list_hidden_reason is not None
+        )
+        if stale_ids:
+            raise SearchStalePage("Search page visibility changed", stale_ids)
         albums = [records[ident] for ident in ids]
-        if any(record.duplicate_of_id is not None or record.list_hidden_reason is not None for record in albums):
-            raise SearchUnavailable("Search page visibility changed")
         availability = report_availability(db, albums, KIFU_MODEL_SHA256, KIFU_VISITS)
         ranks = lookup_album_rank_snapshots(db.connection(), ids)
         items = []

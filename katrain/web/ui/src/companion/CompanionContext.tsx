@@ -32,7 +32,15 @@ export interface CompanionSurfaceState {
   updated_at?: number;
 }
 
-export type CompanionModeId = 'go' | 'xiangqi' | 'chess' | 'gomoku';
+export type CompanionModeId = 'go' | 'xiangqi' | 'chess' | 'gomoku' | 'hermes';
+
+export function companionAppHandoffUrl(mode: CompanionModeId): string {
+  const pathname = typeof window !== 'undefined' ? window.location.pathname : '';
+  const match = /^\/d\/([^/]+)(?:\/|$)/.exec(pathname);
+  const prefix = match ? `/d/${encodeURIComponent(decodeURIComponent(match[1]))}` : '';
+  if (mode === 'go') return `${prefix}/kiosk/play?companion=1`;
+  return `${prefix}/app/${mode}/?companion=1`;
+}
 
 export interface CompanionModeOption {
   id: CompanionModeId;
@@ -84,6 +92,7 @@ export const COMPANION_MODES: readonly CompanionModeOption[] = [
   { id: 'xiangqi', label: '中国象棋', enLabel: 'Xiangqi', description: '切换盒子到中国象棋大厅' },
   { id: 'chess', label: '国际象棋', enLabel: 'Chess', description: '切换盒子到国际象棋大厅' },
   { id: 'gomoku', label: '五子棋', enLabel: 'Gomoku', description: '切换盒子到五子棋大厅' },
+  { id: 'hermes', label: 'AI 助手', enLabel: 'Hermes', description: '切换盒子到 AI 助教助手' },
 ];
 
 const DEFAULT_MEDIA_STATE: CompanionMediaState = {

@@ -1,12 +1,15 @@
 import { isPrimaryBoxPort8081, sanitizeApiBasePrefix } from '../companion/companionSync';
 
-const BOX_COMPANION_GATEWAY_ORIGIN = 'http://127.0.0.1:8095';
+function boxCompanionGatewayOrigin(): string {
+  const proto = typeof window !== 'undefined' && window.location?.protocol ? window.location.protocol : 'http:';
+  return `${proto}//127.0.0.1:8095`;
+}
 
 export function resolveApiUrl(path: string): string {
   if (/^https?:\/\//i.test(path)) return path;
   const normalized = path.startsWith('/') ? path : `/${path}`;
   if (isPrimaryBoxPort8081() && normalized.startsWith('/api/companion/')) {
-    return `${BOX_COMPANION_GATEWAY_ORIGIN}${normalized}`;
+    return `${boxCompanionGatewayOrigin()}${normalized}`;
   }
   const prefix = typeof window !== 'undefined'
     ? sanitizeApiBasePrefix((window as { __SMARTBOX_API_BASE__?: unknown }).__SMARTBOX_API_BASE__)
@@ -18,7 +21,7 @@ export function resolveCompanionHostUrl(path: string): string {
   if (/^https?:\/\//i.test(path)) return path;
   const normalized = path.startsWith('/') ? path : `/${path}`;
   if (isPrimaryBoxPort8081()) {
-    return `${BOX_COMPANION_GATEWAY_ORIGIN}${normalized}`;
+    return `${boxCompanionGatewayOrigin()}${normalized}`;
   }
   return resolveApiUrl(normalized);
 }
@@ -33,7 +36,7 @@ function getWindowOrigin(): string | null {
 }
 
 function fetchResolved(resolved: string, init?: RequestInit): Promise<Response> {
-  if (resolved.startsWith(`${BOX_COMPANION_GATEWAY_ORIGIN}/`) && !init?.credentials) {
+  if (resolved.startsWith(`${boxCompanionGatewayOrigin()}/`) && !init?.credentials) {
     return fetch(resolved, { ...init, credentials: 'include' });
   }
   return init === undefined ? fetch(resolved) : fetch(resolved, init);

@@ -36,7 +36,7 @@ import { Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-
 import { ThemeProvider, CssBaseline } from '@mui/material';
 import { kioskTheme } from './theme';
 import { KioskTypographyProvider, useKioskTypography } from './typography/KioskTypographyContext';
-import { CompanionProvider, useCompanion, type CompanionFontScale, type CompanionModeId } from '../companion/CompanionContext';
+import { CompanionProvider, companionAppHandoffUrl, useCompanion, type CompanionFontScale, type CompanionModeId } from '../companion/CompanionContext';
 import { isPrimaryBoxPort8081 } from '../companion/companionSync';
 import { installKioskTextSizing } from './typography/applyTextSizing';
 import { accessAllowed, kioskAccessPolicy } from '../components/auth/accessPolicy';
@@ -276,6 +276,8 @@ function CompanionChrome({
     const ok = await switchMode(modeId);
     if (ok && modeId === 'go') {
       onGoReady();
+    } else if (ok && typeof window !== 'undefined') {
+      window.location.assign(companionAppHandoffUrl(modeId));
     }
     setDrawerOpen(false);
   };
@@ -459,7 +461,11 @@ function KioskAppContent() {
                   disabled={switchingMode !== null}
                   onClick={() => {
                     void switchMode(mode.id).then((ok) => {
-                      if (ok && mode.id === 'go') refreshAppearance();
+                      if (ok && mode.id === 'go') {
+                        refreshAppearance();
+                      } else if (ok && typeof window !== 'undefined') {
+                        window.location.assign(companionAppHandoffUrl(mode.id));
+                      }
                     });
                   }}
                 >
@@ -468,7 +474,20 @@ function KioskAppContent() {
                 </button>
               ))}
             </div>
-            <div>
+            <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+              {(activeMode === 'xiangqi' || activeMode === 'chess' || activeMode === 'gomoku' || activeMode === 'hermes') && (
+                <button
+                  type="button"
+                  className="companion-toolbar__btn companion-toolbar__btn--primary"
+                  onClick={() => {
+                    if (typeof window !== 'undefined') {
+                      window.location.assign(companionAppHandoffUrl(activeMode as CompanionModeId));
+                    }
+                  }}
+                >
+                  进入{activeModeLabel}大屏
+                </button>
+              )}
               <button
                 type="button"
                 className="companion-toolbar__btn companion-toolbar__btn--primary"

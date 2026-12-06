@@ -19,6 +19,7 @@ BASE_IMAGE = "smartbox-nuitka-toolchain:arm64"
 DEFAULT_CCACHE_IMAGE = "smartbox-nuitka-toolchain:arm64-ccache"
 DEFAULT_JOBS = 8
 DEFAULT_CCACHE_MAXSIZE = "4G"
+DEFAULT_SMARTBOX_PYTEST_PYTHON = Path("/opt/miniconda3/envs/py311_smartbox/bin/python")
 CONTAINER_CCACHE_ROOT = "/root/.cache/Nuitka"
 CONTAINER_CCACHE_DIR = "/root/.cache/Nuitka/ccache/3.11"
 
@@ -302,6 +303,115 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def resolve_preflight_python(explicit: Path | None = None) -> Path:
+    """Resolve the host Python interpreter used for pre-compile contract tests."""
+    if explicit is not None:
+        resolved = explicit.expanduser().resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Preflight python not found: {resolved}")
+        return resolved
+
+    env_py = os.environ.get("SMARTBOX_PYTEST_PYTHON", "").strip()
+    if env_py:
+        resolved = Path(env_py).expanduser().resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"SMARTBOX_PYTEST_PYTHON not found: {resolved}")
+        return resolved
+
+    if DEFAULT_SMARTBOX_PYTEST_PYTHON.is_file():
+        return DEFAULT_SMARTBOX_PYTEST_PYTHON
+
+    return Path(sys.executable).resolve()
+
+
+def _run_snapshot_pytest_group(
+    *,
+    python_exe: Path,
+    snap_dir: Path,
+    extra_paths: list[Path],
+    cwd: Path,
+    targets: list[Path],
+    label: str,
+) -> None:
+    """Run pytest while pinning *snap_dir* at sys.path[0] and asserting katrain resolves inside it."""
+    missing = [str(t) for t in targets if not t.is_file()]
+    if missing:
+        raise FileNotFoundError(f"Missing preflight test target(s) for {label}: {missing}")
+
+    ordered_paths = [str(snap_dir.resolve()), *[str(p.resolve()) for p in extra_paths]]
+    bootstrap = (
+        "import json, pathlib, sys, pytest\n"
+        "snap = pathlib.Path(sys.argv[1]).resolve()\n"
+        "extra = json.loads(sys.argv[2])\n"
+        "pytest_args = json.loads(sys.argv[3])\n"
+        "sys.path[:0] = [str(snap), *extra]\n"
+        "import katrain\n"
+        "katrain_file = pathlib.Path(katrain.__file__).resolve()\n"
+        "if not katrain_file.is_relative_to(snap):\n"
+        "    raise RuntimeError(f'katrain imported outside snapshot: {katrain_file} not in {snap}')\n"
+        "raise SystemExit(pytest.main(pytest_args))\n"
+    )
+    pytest_args = [
+        "-o",
+        f"pythonpath={' '.join(ordered_paths)}",
+        "--override-ini=asyncio_mode=auto",
+        "-q",
+        *[str(t.resolve()) for t in targets],
+    ]
+    cmd = [
+        str(python_exe),
+        "-c",
+        bootstrap,
+        str(snap_dir.resolve()),
+        json.dumps(ordered_paths[1:]),
+        json.dumps(pytest_args),
+    ]
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    proc = subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        detail = "\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part)
+        raise RuntimeError(f"Preflight contract gate '{label}' failed (exit {proc.returncode}):\n{detail}")
+
+
+def run_preflight_contract_tests(*, repo: Path, snap_dir: Path, python_exe: Path) -> dict[str, object]:
+    """Run Go vision and cross-repo Gomoku contract tests against the exact staged snapshot."""
+    t0 = time.time()
+    katrain_targets = [
+        repo / "tests" / "test_vision" / "test_sync_regressions.py",
+        repo / "tests" / "test_vision" / "test_worker_safety.py",
+    ]
+    _run_snapshot_pytest_group(
+        python_exe=python_exe,
+        snap_dir=snap_dir,
+        extra_paths=[repo],
+        cwd=repo,
+        targets=katrain_targets,
+        label="katrain-vision",
+    )
+
+    gomoku_contract = repo.parent.parent / "gomoku" / "api" / "tests" / "test_vision_katrain_contract.py"
+    gomoku_target_str: str | None = None
+    if gomoku_contract.is_file():
+        gomoku_api_dir = gomoku_contract.parents[1]
+        _run_snapshot_pytest_group(
+            python_exe=python_exe,
+            snap_dir=snap_dir,
+            extra_paths=[gomoku_api_dir],
+            cwd=gomoku_api_dir,
+            targets=[gomoku_contract],
+            label="gomoku-katrain-contract",
+        )
+        gomoku_target_str = str(gomoku_contract)
+
+    return {
+        "passed": True,
+        "python": str(python_exe),
+        "katrain_vision_tests": [str(t) for t in katrain_targets],
+        "gomoku_contract_test": gomoku_target_str,
+        "elapsed_s": round(time.time() - t0, 2),
+    }
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     default_repo = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(
@@ -372,6 +482,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Print the resolved configuration and Docker command as JSON without running Docker.",
     )
+    parser.add_argument(
+        "--skip-preflight-tests",
+        action="store_true",
+        help="Skip pre-compile Go + Gomoku vision contract tests (emergency bypass only).",
+    )
+    parser.add_argument(
+        "--preflight-python",
+        type=Path,
+        default=None,
+        help="Python interpreter to run preflight pytest contract tests (auto-detects py311_smartbox).",
+    )
     return parser.parse_args(argv)
 
 
@@ -382,6 +503,7 @@ def main(argv: list[str] | None = None) -> int:
     image = args.image or (DEFAULT_CCACHE_IMAGE if use_ccache else BASE_IMAGE)
     ccache_dir = args.ccache_dir.expanduser().resolve() if use_ccache else None
     dockerfile = Path(__file__).resolve().parent / "rk3562-nuitka-ccache.Dockerfile"
+    preflight_python = resolve_preflight_python(args.preflight_python) if not args.skip_preflight_tests else None
 
     if args.working_tree:
         full_sha = None
@@ -441,12 +563,23 @@ def main(argv: list[str] | None = None) -> int:
                 "ccache_dir": str(ccache_dir) if ccache_dir is not None else None,
                 "ccache_maxsize": args.ccache_maxsize if use_ccache else None,
                 "module_count": len(modules),
+                "preflight_tests_enabled": not args.skip_preflight_tests,
+                "preflight_python": str(preflight_python) if preflight_python is not None else None,
                 "output": str(output_path),
                 "work_dir": str(work_dir),
                 "command": nuitka_cmd,
             }
             print(json.dumps(summary, indent=2))
             return 0
+
+        preflight_summary: dict[str, object] | None = None
+        if not args.skip_preflight_tests:
+            assert preflight_python is not None
+            preflight_summary = run_preflight_contract_tests(
+                repo=repo,
+                snap_dir=snap_dir,
+                python_exe=preflight_python,
+            )
 
         ensure_toolchain_image(image, dockerfile, use_ccache=use_ccache)
         compiler_dir.mkdir(parents=True, exist_ok=True)
@@ -510,6 +643,7 @@ def main(argv: list[str] | None = None) -> int:
             "ccache_dir": str(ccache_dir) if ccache_dir is not None else None,
             "ccache_maxsize": args.ccache_maxsize if use_ccache else None,
             "module_count": len(modules),
+            "preflight_tests": preflight_summary,
             "output": str(output_path),
             "sha256": sha256,
             "size_bytes": size_bytes,

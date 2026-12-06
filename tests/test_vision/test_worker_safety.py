@@ -1786,3 +1786,123 @@ def test_unbind_clears_last_raw_and_bstats_and_glow_pending():
     assert w._glow_pending == set()
     assert not hasattr(w, "_last_camera_metadata")
     assert not hasattr(w, "_ae")
+
+
+class _SubprocessWorkerServiceProxy:
+    def __init__(self, worker: _VisionWorkerLoop):
+        self._worker = worker
+
+    def send_command(self, cmd: WorkerCommand) -> None:
+        self._worker._cmd_queue.put(cmd)
+
+    def get_event(self):
+        return _pop_q(self._worker._event_queue)
+
+    def get_status(self):
+        return _pop_q(self._worker._status_queue)
+
+
+def _wire_real_service_and_worker(kind: str, frames_entries, *, consistency_frames: int = 3):
+    if kind == "inprocess":
+        cam = _DuplicateMetadataCamera(
+            [(frame, 1, seq, float(seq + 1)) for seq, frame in enumerate(frames_entries, start=1)]
+        )
+        worker = _make_inprocess(cam, consistency_frames=consistency_frames)
+        worker._warp_frame = lambda img: (img, True)
+        worker_proxy = worker
+        drain = worker._drain_commands
+        run_loop = worker._loop
+    else:
+        cam = _DuplicateIdentifiedCamera(
+            [(frame, seq, float(seq + 1)) for seq, frame in enumerate(frames_entries, start=1)]
+        )
+        worker = _make_subprocess(cam, consistency_frames=consistency_frames)
+        worker._board_finder.find_focus.return_value = (frames_entries[0], True)
+        worker_proxy = _SubprocessWorkerServiceProxy(worker)
+        drain = worker._process_commands
+        run_loop = worker._processing_loop
+
+    worker._bound = False
+    worker._binding_epoch = 0
+    worker._expected_revision = 0
+    worker._expected_np = None
+    worker._sync = SyncStateMachine()
+    worker._move_detector = MoveDetector(consistency_frames=consistency_frames)
+
+    svc = VisionService(VisionServiceConfig(enabled=True, process_mode=kind, move_confirm_frames=consistency_frames))
+    svc._worker = worker_proxy
+    return svc, worker, cam, drain, run_loop
+
+
+@pytest.mark.parametrize("kind", ["inprocess", "subprocess"])
+def test_sessionless_bind_emits_confirmed_move_through_real_vision_service(kind: str, caplog) -> None:
+    """Sessionless callers (e.g. Gomoku) keep expected_revision == 0; confirmed moves
+    must still emit without claiming sync ownership, while unresolved stones still trigger
+    illegal_change mismatches."""
+    stone_frame = _board_frame([(9, 9, BLACK)])
+    svc, worker, cam, drain, run_loop = _wire_real_service_and_worker(kind, [stone_frame] * 3)
+    worker._detector.detect.return_value = [_det(9, 9, 0, conf=0.92)]
+
+    svc.bind_session("gomoku-free-1")
+    svc.confirm_pose_lock()
+    svc.set_expected_board(_empty())
+    drain()
+
+    assert worker._authority_versioned is False
+    assert worker._binding_epoch == svc.binding_epoch >= 1
+    assert worker._expected_revision == 0
+
+    with caplog.at_level("WARNING"):
+        worker._running = True
+        run_loop()
+
+    assert "claim_confirmed_move rejected" not in caplog.text
+    move = svc.get_confirmed_move()
+    assert move is not None
+    assert (move.row, move.col, move.color) == (9, 9, BLACK)
+    assert move.binding_epoch == svc.binding_epoch
+    assert move.expected_revision == 0
+    assert worker._move_detector.prev_board[9, 9] == BLACK
+    assert worker._sync.has_confirmed_move is False
+
+    # Feed 5 more frames without updating expected_board (simulating downstream rejection
+    # like WrongColor): SyncStateMachine must still emit illegal_change for (9, 9, BLACK).
+    next_entries = [
+        (stone_frame, 1, seq, float(seq + 1)) if kind == "inprocess" else (stone_frame, seq, float(seq + 1))
+        for seq in range(4, 9)
+    ]
+    cam._entries = next_entries
+    worker._running = True
+    run_loop()
+
+    events = svc.poll_events()
+    illegal_events = [evt for evt in events if evt.get("type") == "illegal_change"]
+    assert illegal_events
+    assert any((9, 9, BLACK) in evt["data"]["positions"] for evt in illegal_events)
+
+
+@pytest.mark.parametrize("kind", ["inprocess", "subprocess"])
+def test_session_backed_bind_keeps_claim_confirmed_move_gate(kind: str, caplog) -> None:
+    """Session-backed callers (Go) keep authority_versioned=True so claim_confirmed_move
+    still blocks emissions before versioned expected authority is published."""
+    stone_frame = _board_frame([(3, 3, BLACK)])
+    svc, worker, _cam, drain, run_loop = _wire_real_service_and_worker(kind, [stone_frame] * 3)
+    worker._detector.detect.return_value = [_det(3, 3, 0, conf=0.92)]
+
+    session = SimpleNamespace(katrain=SimpleNamespace(game=object()))
+    svc.bind_session("go-1", session=session)
+    svc.confirm_pose_lock()
+    drain()
+    worker._expected_np = _empty()
+    worker._sync.set_expected_board(_empty())
+    worker._move_detector.force_sync(_empty())
+
+    assert worker._authority_versioned is True
+    assert worker._expected_revision == 0
+
+    with caplog.at_level("WARNING"):
+        worker._running = True
+        run_loop()
+
+    assert "claim_confirmed_move rejected (3,3)" in caplog.text
+    assert svc.get_confirmed_move() is None

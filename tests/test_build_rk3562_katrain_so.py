@@ -14,7 +14,6 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import build_rk3562_katrain_so as builder  # noqa: E402
 
-
 REAL_CCACHE_4_2_STATS = """\
 cache directory                     /root/.cache/Nuitka/ccache/3.11
 primary config                      /root/.cache/Nuitka/ccache/3.11/ccache.conf
@@ -133,7 +132,55 @@ def test_cli_dry_run_against_repo() -> None:
     assert payload["jobs"] == 8
     assert payload["image"] == builder.DEFAULT_CCACHE_IMAGE
     assert payload["module_count"] > 400
+    assert payload["preflight_tests_enabled"] is True
+    assert payload["preflight_python"]
     assert payload["ccache_dir"].endswith("/.cache/smartbox-nuitka-ccache")
     assert "--jobs=8" in payload["command"]
     assert f"CCACHE_DIR={builder.CONTAINER_CCACHE_DIR}" in payload["command"]
     assert not Path(payload["work_dir"]).exists()
+
+
+def test_resolve_preflight_python_precedence(tmp_path: Path, monkeypatch) -> None:
+    explicit = tmp_path / "explicit-python"
+    explicit.write_text("", encoding="utf-8")
+    env_py = tmp_path / "env-python"
+    env_py.write_text("", encoding="utf-8")
+
+    monkeypatch.setenv("SMARTBOX_PYTEST_PYTHON", str(env_py))
+    assert builder.resolve_preflight_python(explicit) == explicit.resolve()
+    assert builder.resolve_preflight_python(None) == env_py.resolve()
+
+    monkeypatch.delenv("SMARTBOX_PYTEST_PYTHON", raising=False)
+    resolved = builder.resolve_preflight_python(None)
+    assert resolved.is_file()
+
+
+def test_run_preflight_contract_tests_fails_closed_before_docker(tmp_path: Path, monkeypatch) -> None:
+    repo = tmp_path / "repo"
+    snap = tmp_path / "snap"
+    (repo / "tests" / "test_vision").mkdir(parents=True)
+    (repo / "tests" / "test_vision" / "test_sync_regressions.py").write_text("def test_ok():\n    assert True\n")
+    (repo / "tests" / "test_vision" / "test_worker_safety.py").write_text(
+        "import katrain\ndef test_fail():\n    assert False, katrain.__file__\n"
+    )
+    (snap / "katrain").mkdir(parents=True)
+    (snap / "katrain" / "__init__.py").write_text("")
+    # Decoy package in repo to ensure snap_dir wins sys.path[0]
+    (repo / "katrain").mkdir(parents=True)
+    (repo / "katrain" / "__init__.py").write_text("")
+
+    py = builder.resolve_preflight_python(None)
+    import pytest
+
+    with pytest.raises(RuntimeError, match="Preflight contract gate 'katrain-vision' failed"):
+        builder.run_preflight_contract_tests(repo=repo, snap_dir=snap, python_exe=py)
+
+    (repo / "tests" / "test_vision" / "test_worker_safety.py").write_text(
+        "import pathlib, katrain\n"
+        f"SNAP = pathlib.Path({str(snap.resolve())!r})\n"
+        "def test_ok():\n"
+        "    assert pathlib.Path(katrain.__file__).resolve().is_relative_to(SNAP)\n"
+    )
+    summary = builder.run_preflight_contract_tests(repo=repo, snap_dir=snap, python_exe=py)
+    assert summary["passed"] is True
+    assert summary["gomoku_contract_test"] is None

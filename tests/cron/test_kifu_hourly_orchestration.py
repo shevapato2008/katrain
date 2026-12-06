@@ -965,3 +965,174 @@ async def test_cached_incoming_original_vetoes_new_rank_without_refreezing_check
     assert by_source["99001"]["rank_snapshots"] == old["rank_snapshots"] and path.read_bytes() == original_bytes
     fresh = by_source["99002"]["rank_snapshots"]["black"]
     assert fresh["origin"] == "unknown" and fresh["source_proof"]["refusal_reason"] == "incoming_original_conflict"
+
+
+@pytest.mark.asyncio
+async def test_golaxy_live_room_without_dt_or_pblevel_resolves_both_ranks_and_admits_deep_analysis(
+    tmp_path, monkeypatch
+):
+    """Exact Dec 4-6 19x19 live-room payload (no DT/BR/WR/pbLevel/pwLevel) resolves both ranks and receives deep analysis."""
+    import io
+    import sys
+    from sqlalchemy.orm import Session
+    from katrain.cron import config as cron_config
+    from katrain.cron.kifu_parameters import KIFU_MODEL_SHA256
+    from katrain.kifu_ingest import analysis_admission, catalog, orchestration, sync
+    from katrain.web.api.v1.endpoints import kifu
+    from katrain.web.core import models_db as m
+    from tests.test_kifu_incremental_decision_resume import ReviewedNames
+    from tests.web_ui.test_kifu_historical_rank_native import seed_prior
+    from tests.web_ui.test_kifu_incremental_catalog import make_engine
+
+    test_db = make_engine(tmp_path / "golaxy-live-test.db")
+    prod_db = make_engine(tmp_path / "golaxy-live-prod.db", players=(117, 118))
+
+    # 1. Seed a DT prior on 2026-12-01 for Black (8p) on both test_db and prod_db with different local IDs.
+    seed_prior(test_db, raw="8p", day="2026-12-01", ident=93850001)
+    with prod_db.begin() as conn:
+        conn.execute(m.KifuSource.__table__.insert().values(id=101, source_key="unrelated"))
+    with test_db.connect() as conn:
+        prior = dict(conn.execute(select(m.KifuAlbum.__table__).where(m.KifuAlbum.id == 93850001)).mappings().one())
+    prior.update(id=12003, black_player_id=117, white_player_id=118)
+    with prod_db.begin() as conn:
+        conn.execute(m.KifuAlbum.__table__.insert().values(**prior))
+        conn.execute(m.KifuSource.__table__.insert().values(id=102, source_key="19x19"))
+        conn.execute(
+            m.KifuAlbumSource.__table__.insert().values(
+                id=201,
+                album_id=12003,
+                source_id=102,
+                origin_path="data/kifu-album/19x19/93850001.sgf",
+                match_method="source_path",
+            )
+        )
+
+    # 2. Publish a Dec 3 no-DT native v2 prior for White (WR[4p], BR missing) to prove no-DT native prior lookup works too.
+    dec3_stage = Stage(tmp_path / "dec3-stage")
+    dec3_stage.remember(
+        {
+            "id": 93853618,
+            "playTime": {"date": {"year": 2026, "month": 12, "day": 3}, "time": {"hour": 18, "minute": 0, "second": 0}},
+        }
+    )
+    dec3_sgf = "(;GM[1]FF[4]SZ[19]KM[7.5]PB[Black Alias]PW[White Alias]WR[4p]EV[Summer Cup];B[pd];W[dd])"
+    dec3_stage.save_sgf("93853618", dec3_sgf)
+    names = ReviewedNames("golaxy-dec3")
+    identity_check = lambda request: catalog.check_identity_instructions(prod_db, request)
+    dec3_manifest = await orchestration.prepare_staged_games(
+        dec3_stage.items(),
+        engine=test_db,
+        client=None,
+        names=names,
+        decision_store=dec3_stage,
+        check_identities=identity_check,
+    )
+    for db in (test_db, prod_db):
+        catalog.publish_manifest(db, dec3_manifest, expected_manifest_sha256=canonical_sha256(dec3_manifest))
+
+    # 3. Stage Dec 6 Golaxy live-room game: NO DT/BR/WR in SGF, NO pbLevel/pwLevel, gameroomId + blackLevel/whiteLevel=3002 + playTime.
+    dec6_stage = Stage(tmp_path / "dec6-stage")
+    dec6_meta = {
+        "id": 93943434,
+        "gameroomId": 778899,
+        "blackLevel": 3002,
+        "whiteLevel": 3002,
+        "playTime": {"date": {"year": 2026, "month": 12, "day": 6}, "time": {"hour": 14, "minute": 30, "second": 0}},
+    }
+    dec6_stage.remember(dec6_meta)
+    dec6_sgf = "(;GM[1]FF[4]SZ[19]KM[7.5]PB[Black Alias]PW[White Alias]EV[Summer Cup];B[pd];W[dd])"
+    dec6_stage.save_sgf("93943434", dec6_sgf)
+
+    manifest = await orchestration.prepare_staged_games(
+        dec6_stage.items(),
+        engine=test_db,
+        client=None,
+        names=ReviewedNames("golaxy-dec6"),
+        decision_store=dec6_stage,
+        check_identities=identity_check,
+    )
+    snapshots = manifest["games"][0]["rank_snapshots"]
+    assert snapshots["black"]["policy_version"] == "source-dated-rank-as-of-v1"
+    assert snapshots["white"]["policy_version"] == "source-dated-rank-as-of-v1"
+    assert (snapshots["black"]["origin"], snapshots["black"]["display_rank"], snapshots["black"]["source_as_of"]) == (
+        "historical_prior",
+        "8p",
+        "2026-12-01",
+    )
+    assert (snapshots["white"]["origin"], snapshots["white"]["display_rank"], snapshots["white"]["source_as_of"]) == (
+        "historical_prior",
+        "4p",
+        "2026-12-03",
+    )
+    assert analysis_admission.supports_hourly_analysis(manifest) is True
+
+    digest = canonical_sha256(manifest)
+    test_receipt = catalog.publish_manifest(
+        test_db,
+        manifest,
+        expected_manifest_sha256=digest,
+        deep_analysis_model=KIFU_MODEL_SHA256,
+        mark_hourly_deep_analysis=True,
+    )
+    assert test_receipt["hourly_deep_analysis"] is True
+    test_album_id = test_receipt["games"][0]["album_id"]
+    with test_db.connect() as conn:
+        assert conn.scalar(select(m.KifuAnalysisJob.id).where(m.KifuAnalysisJob.album_id == test_album_id)) is not None
+
+    async def handle_test_api(request):
+        with Session(test_db) as db:
+            if request.url.path.endswith("/albums"):
+                value = kifu.read_album_page(
+                    db,
+                    q=request.url.params.get("q"),
+                    page=int(request.url.params.get("page", 1)),
+                    page_size=int(request.url.params.get("page_size", 100)),
+                    lang=request.url.params.get("lang", "cn"),
+                )
+            else:
+                value = kifu.read_album_detail(
+                    db, int(request.url.path.rsplit("/", 1)[1]), lang=request.url.params.get("lang", "cn")
+                )
+        return httpx.Response(200, json=json.loads(value.model_dump_json()))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_test_api)) as client:
+        verification = await sync.verify_album_api(client, "https://test.invalid", manifest, test_receipt)
+
+    # Stripping publication_receipt (and outcome-linked original_sgf_sha256) on a source-dated-rank-as-of-v1 publish manifest must fail verification!
+    without_receipt = deepcopy(verification)
+    without_receipt.pop("publication_receipt")
+    without_receipt["manifest_sha256"] = digest
+    for item in (*without_receipt["checks"], *without_receipt["public_cards"]):
+        item.pop("original_sgf_sha256", None)
+    with pytest.raises(ValueError, match="receipt"):
+        sync.validate_test_verification(manifest, digest, without_receipt)
+
+    # End-to-end receive on PROD preserves both historical ranks and queues KifuAnalysisJob.
+    monkeypatch.setattr(cron_config, "KIFU_AUTO_ANALYSIS_ENABLED", True)
+    monkeypatch.setattr(cron_config, "KATAGO_EXPECTED_MODEL_SHA256", KIFU_MODEL_SHA256)
+    monkeypatch.setattr(orchestration, "_engine", lambda: prod_db)
+    outputs = []
+    monkeypatch.setattr(orchestration, "_output", outputs.append)
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(
+            json.dumps(
+                {
+                    "manifest": manifest,
+                    "manifest_sha256": digest,
+                    "test_verification": {**verification, "manifest_sha256": digest},
+                }
+            )
+        ),
+    )
+    assert orchestration.main(["receive"]) == 0
+    prod_receipt = outputs[-1]["receipt"]
+    assert "hourly_deep_analysis" not in prod_receipt
+    prod_album_id = prod_receipt["games"][0]["album_id"]
+    with prod_db.connect() as conn:
+        assert conn.scalar(select(m.KifuAnalysisJob.id).where(m.KifuAnalysisJob.album_id == prod_album_id)) is not None
+    with Session(prod_db) as db:
+        card = kifu.read_album_detail(db, prod_album_id, lang="cn")
+        assert (card.display_black_rank, card.black_rank_origin, card.black_rank) == ("8p", "historical_prior", None)
+        assert (card.display_white_rank, card.white_rank_origin, card.white_rank) == ("4p", "historical_prior", None)

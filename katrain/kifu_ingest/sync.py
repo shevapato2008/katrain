@@ -28,11 +28,11 @@ from katrain.kifu_ingest.ranks import (
     validate_rank_outcomes,
     expected_rank_for_outcome,
     is_historical_snapshot,
+    requires_rank_disposition,
 )
 from katrain.kifu_ingest.verification import AlbumCheckpoint, RANK_ALGORITHM_VERSION, VerificationGET, normalized_target
 from katrain.web.kifu.name_candidates import canonical_sha256
 from katrain.web.kifu.name_parse import parse_player
-
 
 LANGUAGES = ("cn", "tw", "jp", "ko", "en")
 _MAX_VERIFICATION_BYTES = 4 * 1024 * 1024
@@ -794,7 +794,7 @@ def _validate_rank_report(manifest, digest, verification, *, current_ranks=None)
     if (
         manifest.get("mode", "publish") == "publish"
         and any(
-            is_historical_snapshot(snapshot)
+            requires_rank_disposition(snapshot)
             for game in manifest["games"]
             for snapshot in game["rank_snapshots"].values()
         )

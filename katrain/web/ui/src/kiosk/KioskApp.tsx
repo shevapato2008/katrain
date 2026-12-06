@@ -291,7 +291,9 @@ function CompanionChrome({
             aria-expanded={drawerOpen}
             onClick={() => setDrawerOpen(open => !open)}
           >
-            切换棋类<span className="companion-btn-ext">模式</span>
+            <span>
+              切换棋类<span className="companion-btn-ext">模式</span>
+            </span>
           </button>
           <span className="companion-toolbar__status">
             <span className="companion-toolbar__status-label">当前：</span>
@@ -309,7 +311,10 @@ function CompanionChrome({
               aria-pressed={fontScale === scale}
               onClick={() => setFontScale(scale)}
             >
-              {shortLabel}<span className="companion-btn-ext"> {scale}px</span>
+              <span>
+                {shortLabel}
+                <span className="companion-btn-ext"> {scale}px</span>
+              </span>
             </button>
           ))}
         </div>

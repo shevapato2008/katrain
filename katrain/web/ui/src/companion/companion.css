@@ -198,8 +198,60 @@
   font-size: var(--companion-fs-base);
 }
 
-:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-topbar {
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen:not(:has(.lc-arena)) .kiosk-topbar {
   display: none;
+}
+
+/* Kept for routes that portal controls into .kiosk-topbar (e.g. LocalConfirmGame .lc-arena). */
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen:has(.lc-arena) .kiosk-topbar {
+  height: auto;
+  min-height: 54px;
+  padding: 6px 12px;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen:has(.lc-arena) .kiosk-topbar__right,
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen:has(.lc-arena) .lc-header {
+  flex-wrap: wrap;
+  white-space: normal;
+  gap: 8px;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .lc-arena {
+  width: 100%;
+  max-width: 1040px;
+  height: auto;
+  margin: 0 auto;
+  grid-template-columns: minmax(190px, 224px) minmax(400px, 512px) minmax(190px, 224px);
+  justify-content: center;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-board.lc-board {
+  width: min(100%, 512px);
+  height: auto;
+}
+
+:root[data-companion-mode='1'] .kiosk.kiosk--companion .lc-seat {
+  height: auto;
+  min-height: 360px;
+}
+
+@media (max-width: 1023px) {
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .lc-arena {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-board.lc-board {
+    width: min(100%, calc(100vw - 34px), 460px);
+    height: auto;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .lc-seat {
+    min-height: 0;
+    padding: 10px 12px;
+  }
 }
 
 :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-topbar__brand-zh {
@@ -881,11 +933,43 @@
 
 /* Phone portrait (390x844): all primary controls visible in one viewport without scroll */
 @media (max-width: 767px) {
+  :root[data-companion-mode='1'],
+  :root[data-companion-mode='1'][data-companion-font='20'] {
+    --phone-fs-btn: 14px;
+    --phone-fs-meta: 12px;
+    --phone-fs-card-name: 15px;
+    --phone-fs-clock: 16px;
+    --phone-fs-fold: 15px;
+    --phone-fs-title: 17px;
+  }
+
+  :root[data-companion-mode='1'][data-companion-font='24'] {
+    --phone-fs-btn: 16px;
+    --phone-fs-meta: 13px;
+    --phone-fs-card-name: 16px;
+    --phone-fs-clock: 17px;
+    --phone-fs-fold: 17px;
+    --phone-fs-title: 19px;
+  }
+
+  :root[data-companion-mode='1'][data-companion-font='28'] {
+    --phone-fs-btn: 17px;
+    --phone-fs-meta: 14px;
+    --phone-fs-card-name: 17px;
+    --phone-fs-clock: 18px;
+    --phone-fs-fold: 18px;
+    --phone-fs-title: 21px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen:has(.lc-arena) .kiosk-topbar__left {
+    display: none;
+  }
+
   :root[data-companion-mode='1'] .companion-toolbar {
     flex-wrap: nowrap;
     gap: 6px;
     padding: 4px 8px;
-    min-height: 56px;
+    min-height: 54px;
   }
 
   :root[data-companion-mode='1'] .companion-toolbar__group {
@@ -901,7 +985,7 @@
 
   :root[data-companion-mode='1'] .companion-toolbar__btn {
     padding: 4px 10px;
-    font-size: 16px;
+    font-size: var(--phone-fs-btn);
     white-space: nowrap;
   }
 
@@ -919,19 +1003,19 @@
     width: 100%;
     min-width: 48px;
     padding: 4px;
-    font-size: 16px;
+    font-size: var(--phone-fs-btn);
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-engine-warmup,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-engine-warmup {
     margin: 4px 8px 0;
     padding: 3px 10px;
-    font-size: 12px;
+    font-size: var(--phone-fs-meta);
     line-height: 1.25;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-content {
-    padding: 6px 8px 12px;
+    padding: 4px 8px 10px;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-layout-l1,
@@ -948,12 +1032,12 @@
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-board {
     --companion-board-ruler: 20px;
-    width: min(100%, calc(100vw - 34px), 356px);
-    height: min(100%, calc(100vw - 34px), 356px);
+    width: min(100%, calc(100vw - 34px), 344px);
+    height: auto;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-rail {
-    gap: 6px;
+    gap: 5px;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-rail > .ai-player-cards,
@@ -997,7 +1081,7 @@
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-player-card:last-child,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card:first-child,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card:last-child {
-    padding: 6px 8px;
+    padding: 5px 8px;
     gap: 2px;
     border-radius: 10px;
   }
@@ -1013,22 +1097,22 @@
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card h4 {
-    font-size: 16px;
+    font-size: var(--phone-fs-card-name);
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-player-rank {
-    font-size: 13px;
+    font-size: var(--phone-fs-meta);
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card .clock b,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card .clock--untimed span {
-    font-size: 17px;
+    font-size: var(--phone-fs-clock);
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card .clock span,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card .clock--untimed b,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card__foot {
-    font-size: 13px;
+    font-size: var(--phone-fs-meta);
     line-height: 1.2;
   }
 
@@ -1046,14 +1130,14 @@
     min-height: 48px;
     padding: 4px 2px;
     gap: 3px;
-    font-size: 16px;
+    font-size: var(--phone-fs-btn);
     white-space: nowrap;
     line-height: 1.1;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-actions .kiosk-icon {
-    width: 16px;
-    height: 16px;
+    width: 15px;
+    height: 15px;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .gtoggles,
@@ -1074,7 +1158,7 @@
     min-height: 48px;
     padding: 4px 10px;
     gap: 4px;
-    font-size: 16px;
+    font-size: var(--phone-fs-btn);
     white-space: nowrap;
     line-height: 1.1;
   }
@@ -1087,7 +1171,7 @@
     width: auto;
     text-align: right;
     justify-content: flex-end;
-    font-size: 12px;
+    font-size: var(--phone-fs-meta);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1105,18 +1189,27 @@
     height: 48px;
     min-width: 104px;
     padding: 4px 10px;
-    font-size: 16px;
+    font-size: var(--phone-fs-btn);
     white-space: nowrap;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-pagebar__title {
-    font-size: 18px;
+    font-size: var(--phone-fs-title);
     line-height: 1.15;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-pagebar__sub {
-    font-size: 12px;
+    font-size: var(--phone-fs-meta);
     line-height: 1.2;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-fold .kiosk-fold__head {
+    min-height: 48px;
+    font-size: var(--phone-fs-fold);
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-fold .kiosk-fold__head b {
+    font-size: var(--phone-fs-meta);
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .engine-button-cluster .items {
@@ -1124,8 +1217,95 @@
   }
 }
 
-/* iPad landscape (1024x768): entire board + right-rail controls visible in one viewport */
-@media (min-width: 768px) and (max-width: 1199px) {
+/* Portrait tablet (768-899px, e.g. iPad portrait 768x1024): stacked layout avoids squeezing 4-col actions */
+@media (min-width: 768px) and (max-width: 899px) {
+  :root[data-companion-mode='1'] .companion-toolbar {
+    padding: 6px 14px;
+    min-height: 58px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-content {
+    padding: 8px 14px 14px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-layout-l1,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-layout-a {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-board {
+    width: min(100%, calc(100dvh - 590px), 420px);
+    height: auto;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-rail {
+    gap: 6px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-rail > .kiosk-pagebar {
+    order: 0;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-rail > .ai-player-cards,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-rail > .kiosk-player-pair {
+    order: 1;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-rail > .gtoggles {
+    order: 2;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-rail > .kiosk-actions,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-rail > .engine-button-cluster {
+    order: 3;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-rail > .kiosk-fold {
+    order: 4;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-player-pair {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-player-pair > .kiosk-player-card,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .ai-player-card {
+    padding: 6px 10px;
+    gap: 3px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-fold[data-fold='eval'] {
+    --eval-graph-h: 64px;
+    min-height: 108px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-fold .kiosk-fold__head {
+    min-height: 48px;
+    padding: 6px 10px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-actions,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-actions {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-actions button,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-actions button {
+    min-height: 48px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-cards,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-play-home .kiosk-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+}
+
+/* Tablet landscape (900-1199px, e.g. iPad 1024x768): entire board + right-rail controls visible in one viewport */
+@media (min-width: 900px) and (max-width: 1199px) {
   :root[data-companion-mode='1'] .companion-toolbar {
     padding: 6px 14px;
     min-height: 58px;
@@ -1173,13 +1353,13 @@
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-fold[data-fold='eval'] {
-    --eval-graph-h: 76px;
-    min-height: 110px;
+    --eval-graph-h: 72px;
+    min-height: 118px;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-fold .kiosk-fold__head {
-    min-height: 36px;
-    padding: 4px 10px;
+    min-height: 48px;
+    padding: 6px 10px;
     font-size: clamp(16px, 1.9vw, var(--companion-fs-base));
   }
 

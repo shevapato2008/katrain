@@ -7,9 +7,12 @@ import { useTranslation } from '../../hooks/useTranslation';
 import { useSound } from '../../hooks/useSound';
 import { translateResult } from '../../utils/resultTranslation';
 import { type BaipuCaptureErrorReason,
-  BaipuAPI, forgetSgf,
-  canonToGtp, type BaipuStep, type BaipuMeta, type BaipuGeometryCorrection,
+  BaipuAPI, cacheKifuMeta, forgetSgf, getCachedKifuMeta,
+  canonToGtp, type BaipuKifuMeta, type BaipuStep, type BaipuMeta, type BaipuGeometryCorrection,
 } from '../../api/baipuApi';
+import { KifuAPI } from '../../api/kifuApi';
+import type { KifuAlbumDetail } from '../../types/kifu';
+import { formatKifuRank } from '../../utils/rank';
 import { LedAPI, type LedColor } from '../../api/ledApi';
 import { LED_HEX } from '../constants/ledColors';
 import { replayBaipuMatrix, replayBaipuSteps } from '../../utils/baipuReplay';
@@ -78,10 +81,46 @@ const PCARD_CLASS: Record<Mood, string> = {
  * hints pause recognition; resume/undo restore the completed authoritative board.
  * The shared 19x19 board/rail geometry and red/green/blue LED meanings are unchanged.
  */
+function parseKifuAlbumId(source: string): number | null {
+  const match = /^kifu_(\d+)$/.exec(source);
+  if (!match) return null;
+  const id = Number(match[1]);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+function toBaipuKifuMeta(album: Pick<
+  KifuAlbumDetail,
+  | 'id'
+  | 'display_player_black'
+  | 'display_player_white'
+  | 'player_black'
+  | 'player_white'
+  | 'display_black_rank'
+  | 'display_white_rank'
+  | 'black_rank'
+  | 'white_rank'
+>): BaipuKifuMeta {
+  return {
+    album_id: album.id,
+    display_player_black: album.display_player_black,
+    display_player_white: album.display_player_white,
+    player_black: album.player_black,
+    player_white: album.player_white,
+    display_black_rank: album.display_black_rank,
+    display_white_rank: album.display_white_rank,
+    black_rank: album.black_rank,
+    white_rank: album.white_rank,
+  };
+}
+
+function matchesKifuAlbum(meta: BaipuKifuMeta | null | undefined, albumId: number | null): meta is BaipuKifuMeta {
+  return albumId !== null && meta != null && (meta.album_id == null || meta.album_id === albumId);
+}
+
 const BaipuSessionPage = ({ collect }: { collect: boolean }) => {
   const { source = '' } = useParams();
   const location = useLocation();
-  const { t } = useTranslation();
+  const { t, lang = 'cn' } = useTranslation();
   const { play: playSound } = useSound();
   // 返回 / 退出 / 完成都去**打开这一屏的那一页**(2026-09-22):棋谱屏导入、棋谱详情「摆这一局」
   // 返回原来的棋谱或报告页；直接输入 URL 时默认回棋谱屏。
@@ -89,11 +128,58 @@ const BaipuSessionPage = ({ collect }: { collect: boolean }) => {
   const backLabel = (location.state as { backLabel?: string } | null)?.backLabel ?? t('baipu:back_kifu', '棋谱');
   const { user, isGuest, isLoading } = useAuth();
   const identityKey = user?.uuid ?? null;
-  const history = useBaipuSessionHistory({ source, navigation: location.state as { sgf?: string; name?: string; baipuIdentity?: string } | null });
+  const navState = location.state as {
+    sgf?: string;
+    name?: string;
+    baipuIdentity?: string;
+    kifuMeta?: BaipuKifuMeta;
+  } | null;
+  const history = useBaipuSessionHistory({ source, navigation: navState });
   const store = useMemo(
     () => kioskActivityStorage(isLoading || isGuest ? null : identityKey, isGuest),
     [isLoading, isGuest, identityKey],
   );
+  const effectiveSource = history.record?.source_id ?? source;
+  const kifuAlbumId = useMemo(() => parseKifuAlbumId(effectiveSource), [effectiveSource]);
+  const [liveKifuMeta, setLiveKifuMeta] = useState<{
+    source: string;
+    lang: string;
+    meta: BaipuKifuMeta;
+  } | null>(null);
+
+  useEffect(() => {
+    if (isLoading || kifuAlbumId == null) return;
+    let cancelled = false;
+    const controller = new AbortController();
+    const targetSource = effectiveSource;
+    const targetLang = lang;
+    KifuAPI.getAlbum(kifuAlbumId, targetLang, controller.signal)
+      .then((album) => {
+        if (cancelled || controller.signal.aborted || !album) return;
+        const nextMeta = toBaipuKifuMeta(album);
+        setLiveKifuMeta({ source: targetSource, lang: targetLang, meta: nextMeta });
+        cacheKifuMeta(targetSource, nextMeta, store);
+      })
+      .catch(() => {
+        // 离线或 Kifu 服务不可达时不阻断摆谱主路径
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [effectiveSource, kifuAlbumId, lang, store, isLoading]);
+
+  const navKifuMeta = matchesKifuAlbum(navState?.kifuMeta, kifuAlbumId) ? navState!.kifuMeta : null;
+  const cachedKifuMeta = useMemo(() => {
+    if (kifuAlbumId == null) return null;
+    const cached = getCachedKifuMeta(effectiveSource, store);
+    return matchesKifuAlbum(cached, kifuAlbumId) ? cached : null;
+  }, [effectiveSource, kifuAlbumId, store, lang]);
+
+  const resolvedKifuMeta =
+    liveKifuMeta && liveKifuMeta.source === effectiveSource && liveKifuMeta.lang === lang
+      ? liveKifuMeta.meta
+      : navKifuMeta ?? cachedKifuMeta;
 
   const [phase, setPhase] = useState<Phase>('loading');
   // ⚠️ `null` = 没失败;`''` = 失败了但服务端没给话。**存的不是译文**(见 `driftLine` 那段)。
@@ -782,16 +868,53 @@ const BaipuSessionPage = ({ collect }: { collect: boolean }) => {
         </div>}
 
         <div className="baipu-players ai-player-cards kiosk-player-pair" role="group" aria-label={t('game:players', '对局双方')}>{!collect && ([
-          { color: 'B' as const, name: meta?.player_black?.trim() || t('game:black_side', '黑方'), side: t('game:plays_black', '执黑'), rank: presentPlayerRank(knownRank(meta?.player_black_rank), t) },
-          { color: 'W' as const, name: meta?.player_white?.trim() || t('game:white_side', '白方'), side: t('game:plays_white', '执白'), rank: presentPlayerRank(knownRank(meta?.player_white_rank), t) },
-        ]).map(({ color, name, side, rank }, index) => {
+          {
+            color: 'B' as const,
+            name:
+              kifuAlbumId !== null
+                ? resolvedKifuMeta?.display_player_black?.trim() ||
+                  resolvedKifuMeta?.player_black?.trim() ||
+                  meta?.player_black?.trim() ||
+                  t('game:black_side', '黑方')
+                : meta?.player_black?.trim() || t('game:black_side', '黑方'),
+            side: t('game:plays_black', '执黑'),
+            kifuRank:
+              kifuAlbumId !== null
+                ? formatKifuRank(resolvedKifuMeta?.display_black_rank, resolvedKifuMeta?.black_rank || meta?.player_black_rank, t, lang)
+                : null,
+            legacyRank: kifuAlbumId === null ? presentPlayerRank(knownRank(meta?.player_black_rank), t) : null,
+          },
+          {
+            color: 'W' as const,
+            name:
+              kifuAlbumId !== null
+                ? resolvedKifuMeta?.display_player_white?.trim() ||
+                  resolvedKifuMeta?.player_white?.trim() ||
+                  meta?.player_white?.trim() ||
+                  t('game:white_side', '白方')
+                : meta?.player_white?.trim() || t('game:white_side', '白方'),
+            side: t('game:plays_white', '执白'),
+            kifuRank:
+              kifuAlbumId !== null
+                ? formatKifuRank(resolvedKifuMeta?.display_white_rank, resolvedKifuMeta?.white_rank || meta?.player_white_rank, t, lang)
+                : null,
+            legacyRank: kifuAlbumId === null ? presentPlayerRank(knownRank(meta?.player_white_rank), t) : null,
+          },
+        ]).map(({ color, name, side, kifuRank, legacyRank }, index) => {
           const turn = nextColor === color && phase !== 'done' && mood !== 'trying' && mood !== 'hint';
           return (
             <div key={color} className={`pcard ai-player-card kiosk-player-card${turn ? ' turn' : ''}`} data-testid={`baipu-player-${color === 'B' ? 'black' : 'white'}`} data-turn={turn}>
               <PlayerCardSurface left={index === 0} />
               <span className={color === 'B' ? 'disc b' : 'disc w'} aria-hidden="true" />
               <div>
-                <h4 className="kiosk-player-name-line"><span title={name}>{name}</span><span className="kiosk-player-rank" title={rank.title}>{rank.label}</span></h4>
+                <h4 className="kiosk-player-name-line">
+                  <span title={name}>{name}</span>
+                  {legacyRank ? (
+                    <span className="kiosk-player-rank" title={legacyRank.title}>{legacyRank.label}</span>
+                  ) : kifuRank ? (
+                    <span className="kiosk-player-rank" title={kifuRank}>{kifuRank}</span>
+                  ) : null}
+                </h4>
                 <p>{side}{turn && coord ? ` · ${coord}` : ''}</p>
               </div>
             </div>

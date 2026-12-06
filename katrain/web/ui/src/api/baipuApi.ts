@@ -204,12 +204,25 @@ export const BaipuAPI = {
 const SGF_KEY = (id: string) => `baipu:sgf:${id}`;
 const RECENT_KEY = 'baipu:recent';
 const PROGRESS_KEY = (id: string) => `baipu:progress:${id}`;
+const KIFU_META_KEY = (id: string) => `baipu:kifu-meta:${id}`;
 
 export interface BaipuCachedSgf {
   id: string;
   name: string;
   sgf: string;
   savedAt: number;
+}
+
+export interface BaipuKifuMeta {
+  album_id?: number;
+  display_player_black?: string | null;
+  display_player_white?: string | null;
+  player_black?: string | null;
+  player_white?: string | null;
+  display_black_rank?: string | null;
+  display_white_rank?: string | null;
+  black_rank?: string | null;
+  white_rank?: string | null;
 }
 
 export interface BaipuRecentEntry {
@@ -309,12 +322,36 @@ export function clearProgress(
  * 把一份谱从「最近摆过」、本地缓存和进度里整份拿掉。
  * 只给「这份谱摆不了」那一种用(K2:非 19 路)—— 留着它,棋谱屏会给一颗点了还是摆不了的「接着摆」。
  */
+export function cacheKifuMeta(
+  id: string,
+  meta: BaipuKifuMeta,
+  store: KioskActivityStorage = getCurrentKioskActivityStorage(),
+): void {
+  try {
+    store.setItem(KIFU_META_KEY(id), JSON.stringify(meta));
+  } catch {
+    // 存储满了或禁用时不阻断摆谱主路径
+  }
+}
+
+export function getCachedKifuMeta(
+  id: string,
+  store: KioskActivityStorage = getCurrentKioskActivityStorage(),
+): BaipuKifuMeta | null {
+  try {
+    return safeParse<BaipuKifuMeta>(store.getItem(KIFU_META_KEY(id)));
+  } catch {
+    return null;
+  }
+}
+
 export function forgetSgf(
   id: string,
   store: KioskActivityStorage = getCurrentKioskActivityStorage(),
 ): void {
   try {
     store.removeItem(SGF_KEY(id));
+    store.removeItem(KIFU_META_KEY(id));
     store.removeItem(PROGRESS_KEY(id));
     const recent = (safeParse<BaipuRecentEntry[]>(store.getItem(RECENT_KEY)) ?? []).filter((e) => e.id !== id);
     store.setItem(RECENT_KEY, JSON.stringify(recent));

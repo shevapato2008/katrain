@@ -242,7 +242,21 @@ describe('屏 16 棋谱详情 · 两个出口', () => {
     expect(mockNavigate).toHaveBeenCalledWith(
       '/kiosk/baipu/session/kifu_7',
       // backTo:摆谱会话的返回键回这一局的详情页(2026-09-22),不是一律回摆谱列表
-      expect.objectContaining({ state: expect.objectContaining({ sgf: ALBUM.sgf_content, backTo: '/kiosk/kifu/7' }) }),
+      expect.objectContaining({
+        state: expect.objectContaining({
+          sgf: ALBUM.sgf_content,
+          backTo: '/kiosk/kifu/7',
+          kifuMeta: expect.objectContaining({
+            album_id: 7,
+            display_player_black: '申真谞',
+            display_player_white: '柯洁',
+            display_black_rank: '九段',
+            display_white_rank: '九段',
+            black_rank: '九段',
+            white_rank: '九段',
+          }),
+        }),
+      }),
     );
   });
 

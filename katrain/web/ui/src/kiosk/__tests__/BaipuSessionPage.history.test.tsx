@@ -2,10 +2,11 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import type { BaipuHistoryDetail } from '../../api/baipuHistoryApi';
-const { auth, load, getHistory, openHistory, saveHistory, resolveHistory } = vi.hoisted(() => ({
+const { auth, load, getHistory, openHistory, saveHistory, resolveHistory, getAlbum } = vi.hoisted(() => ({
   auth: { user: { uuid: 'u1' } as { uuid: string } | null, identityKey: 'u1' as string | null, isGuest: false, isLoading: false, token: 'token' },
-  load: vi.fn(), getHistory: vi.fn(), openHistory: vi.fn(), saveHistory: vi.fn(), resolveHistory: vi.fn(),
+  load: vi.fn(), getHistory: vi.fn(), openHistory: vi.fn(), saveHistory: vi.fn(), resolveHistory: vi.fn(), getAlbum: vi.fn(),
 }));
+vi.mock('../../api/kifuApi', () => ({ KifuAPI: { getAlbum } }));
 vi.mock('../../context/AuthContext', () => ({ useAuth: () => auth }));
 vi.mock('../../api/baipuApi', async original => {
   const actual = await original<typeof import('../../api/baipuApi')>();
@@ -33,6 +34,7 @@ const at = (history = true) => <MemoryRouter initialEntries={[history ? `/kiosk/
 beforeEach(() => {
   vi.clearAllMocks(); localStorage.clear(); auth.user = { uuid: 'u1' }; auth.identityKey = 'u1'; auth.isLoading = false;
   load.mockResolvedValue(loaded); getHistory.mockResolvedValue(record()); openHistory.mockResolvedValue(record());
+  getAlbum.mockRejectedValue(new Error('not needed for g1'));
   saveHistory.mockImplementation(async (_id, cursor) => ({ ...record(cursor.k), local_revision: 2 }));
 });
 describe('physical session with the real account-history hook', () => {
@@ -84,4 +86,29 @@ it('keeps the real history save alive on exit and can retry a failed final curso
   fireEvent.click(screen.getByRole('button', { name: '重试' }));
   await waitFor(() => expect(saveHistory).toHaveBeenCalledTimes(2));
   expect(saveHistory.mock.calls[1][1]).toMatchObject({ k: 2, mutation_id: saveHistory.mock.calls[0][1].mutation_id });
+});
+
+it('resolves Kifu player ranks via KifuAPI.getAlbum when resuming an account history session whose source_id is kifu_<id>', async () => {
+  const kifuRecord = { ...record(), source_id: 'kifu_179408' };
+  getHistory.mockResolvedValueOnce(kifuRecord);
+  openHistory.mockResolvedValueOnce(kifuRecord);
+  load.mockResolvedValueOnce({ ...loaded, meta: { player_black: '於之莹', player_white: '仲邑堇' } });
+  getAlbum.mockResolvedValueOnce({
+    id: 179408,
+    display_player_black: '於之莹',
+    display_player_white: '仲邑堇',
+    display_black_rank: '八段',
+    display_white_rank: '4p',
+    black_rank: null,
+    white_rank: null,
+  });
+  render(
+    <MemoryRouter initialEntries={[`/kiosk/baipu/session/history_${id}?history=${id}`]}>
+      <Routes><Route path="/kiosk/baipu/session/:source" element={<Page />} /></Routes>
+    </MemoryRouter>,
+  );
+  await screen.findByTestId('baipu-resume');
+  await waitFor(() => expect(getAlbum).toHaveBeenCalledWith(179408, 'cn', expect.any(AbortSignal)));
+  await waitFor(() => expect(screen.getByTestId('baipu-player-black')).toHaveTextContent('八段'));
+  expect(screen.getByTestId('baipu-player-white')).toHaveTextContent('四段');
 });

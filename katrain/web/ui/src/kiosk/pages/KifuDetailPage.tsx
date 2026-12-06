@@ -8,6 +8,7 @@ import { KifuAPI } from '../../api/kifuApi';
 import { buildReplayPosition } from '../../utils/goReplay';
 import { sgfToMoves } from '../../utils/sgfSerializer';
 import { translateResult } from '../../utils/resultTranslation';
+import type { BaipuKifuMeta } from '../../api/baipuApi';
 import { formatKifuRank } from '../../utils/rank';
 import { colsFor, rowsFor } from '../shell/goBoard';
 import { GoBoardSvg } from '../shell/GoBoardSvg';
@@ -116,6 +117,19 @@ const KifuDetailPage = () => {
     : t('kifu:back_kifu', '棋谱');
   const blackRank = formatKifuRank(album?.display_black_rank, album?.black_rank, t, lang);
   const whiteRank = formatKifuRank(album?.display_white_rank, album?.white_rank, t, lang);
+  const kifuMeta: BaipuKifuMeta | undefined = album
+    ? {
+        album_id: album.id,
+        display_player_black: album.display_player_black,
+        display_player_white: album.display_player_white,
+        player_black: album.player_black,
+        player_white: album.player_white,
+        display_black_rank: album.display_black_rank,
+        display_white_rank: album.display_white_rank,
+        black_rank: album.black_rank,
+        white_rank: album.white_rank,
+      }
+    : undefined;
 
   const meta = album
     ? [
@@ -221,7 +235,13 @@ const KifuDetailPage = () => {
               </div>
             </section>
             <div className="kifu-replay-actions" data-testid="kifu-detail-actions">
-              <PhysicalBoardButton source={`kifu_${album.id}`} name={title} sgf={album.sgf_content} boardSize={boardSize} />
+              <PhysicalBoardButton
+                source={`kifu_${album.id}`}
+                name={title}
+                sgf={album.sgf_content}
+                boardSize={boardSize}
+                kifuMeta={kifuMeta}
+              />
             </div>
             <div className="kifu-replay-playback" data-testid="kifu-detail-movenav">
               <button type="button" aria-label={t('kifu:to_start', '回到开局')} disabled={at === 0} onClick={() => setCursor(0)}><Icon name="caret-double-left" /></button>

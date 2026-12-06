@@ -859,3 +859,109 @@ def test_candidate_catalog_lookup_keeps_hidden_and_provenance_rows_bounded(tmp_p
         assert not queries
     finally:
         database.dispose()
+
+
+@pytest.mark.asyncio
+async def test_source_dated_normal_preparation_test_prod_and_frozen_retry(tmp_path):
+    """The hourly preparation API produces one portable decision across local IDs."""
+    from katrain.kifu_ingest import catalog, orchestration
+    from katrain.web.core import models_db as m
+    from tests.web_ui.test_kifu_incremental_catalog import make_engine
+    from tests.web_ui.test_kifu_historical_rank_native import seed_prior
+    from tests.web_ui.test_kifu_rank_snapshots_api import detail
+    from sqlalchemy.orm import Session
+
+    test_db = make_engine(tmp_path / "source-date-test.db")
+    prod_db = make_engine(tmp_path / "source-date-prod.db", players=(117, 118))
+    seed_prior(test_db, raw="九段", day="2026-10-08")
+    with prod_db.begin() as conn:
+        conn.execute(m.KifuSource.__table__.insert().values(id=101, source_key="unrelated"))
+    with test_db.connect() as conn:
+        prior = dict(conn.execute(select(m.KifuAlbum.__table__).where(m.KifuAlbum.id == 12)).mappings().one())
+    prior.update(id=12003, black_player_id=117, white_player_id=118)
+    with prod_db.begin() as conn:
+        conn.execute(m.KifuAlbum.__table__.insert().values(**prior))
+        conn.execute(m.KifuSource.__table__.insert().values(id=102, source_key="19x19"))
+        conn.execute(
+            m.KifuAlbumSource.__table__.insert().values(
+                id=201,
+                album_id=12003,
+                source_id=102,
+                origin_path="data/kifu-album/19x19/12.sgf",
+                match_method="source_path",
+            )
+        )
+    stage = Stage(tmp_path / "source-date-stage")
+    source = {
+        "id": 99001,
+        "playTime": {"date": {"year": 2026, "month": 11, "day": 3}, "time": {"hour": 12, "minute": 0, "second": 0}},
+    }
+    stage.remember(source)
+    body = "(;SZ[19]PB[Black Alias]PW[White Alias]EV[Summer Cup];B[bb];W[cc])"
+    stage.save_sgf("99001", body)
+    from tests.test_kifu_incremental_decision_resume import ReviewedNames
+
+    names = ReviewedNames("source-date-local")
+    identity_check = lambda request: catalog.check_identity_instructions(prod_db, request)
+    manifest = await orchestration.prepare_staged_games(
+        stage.items(), engine=test_db, client=None, names=names, decision_store=stage, check_identities=identity_check
+    )
+    snapshot = manifest["games"][0]["rank_snapshots"]["black"]
+    assert snapshot["display_rank"] == "9段" and snapshot["policy_version"] == "source-dated-rank-as-of-v1"
+    frozen = deepcopy(manifest["games"][0]["rank_snapshots"])
+    target_ids = []
+    for db in (test_db, prod_db):
+        receipt = catalog.publish_manifest(db, manifest, expected_manifest_sha256=canonical_sha256(manifest))
+        assert catalog.publish_manifest(db, manifest, expected_manifest_sha256=canonical_sha256(manifest)) == receipt
+        target_ids.append(receipt["games"][0]["album_id"])
+        with Session(db) as session:
+            from katrain.web.api.v1.endpoints import kifu
+
+            card = kifu.read_album_detail(session, target_ids[-1], lang="cn")
+            assert (card.display_black_rank, card.black_rank_origin, card.black_rank) == (
+                "9段",
+                "historical_prior",
+                None,
+            )
+            assert card.sgf_content == body and card.black_rank_source["target_date"] == "2026-11-03"
+    assert target_ids[0] != target_ids[1]
+    seed_prior(test_db, raw="8p", day="2026-10-10", ident=99201)
+    retried = await orchestration.prepare_staged_games(
+        stage.items(), engine=test_db, client=None, names=names, decision_store=stage, check_identities=identity_check
+    )
+    assert retried["games"][0]["rank_snapshots"] == frozen
+
+
+@pytest.mark.asyncio
+async def test_cached_incoming_original_vetoes_new_rank_without_refreezing_checkpoint(tmp_path):
+    from katrain.kifu_ingest import orchestration, ranks
+    from tests.web_ui.test_kifu_incremental_catalog import make_engine
+    from tests.web_ui.test_kifu_historical_rank_native import seed_prior
+    from tests.test_kifu_incremental_decision_resume import ReviewedNames, _qualified_target
+    from tests.test_kifu_source_dated_ranks import game, WHEN
+
+    engine = make_engine(tmp_path / "cached-veto.db")
+    seed_prior(engine, raw="8p", day="2026-10-08")
+    stage = Stage(tmp_path / "cached-veto-stage")
+    for value in (game("99001", day="2026-10-01", raw="9p"), game("99002")):
+        stage.remember(value["source_metadata"])
+        stage.save_sgf(value["source_item_id"], value["sgf_content"])
+    cached_game = await orchestration.derive_staged_record(stage.manifest["items"]["99001"])
+    cached_game["identities"] = {"black": {"canonical_name": "Black"}, "white": {"canonical_name": "White"}}
+    with engine.connect() as conn:
+        old = ranks.freeze_prepared_game_ranks(conn, [cached_game], matched_at=WHEN)[0]
+    stage.save_rank_decision(cached_game, old)
+    path = stage._rank_decision_path(cached_game, source_dated=True)[0]
+    original_bytes = path.read_bytes()
+    manifest = await orchestration.prepare_staged_games(
+        stage.items(),
+        engine=engine,
+        client=None,
+        names=ReviewedNames("cached-veto"),
+        decision_store=stage,
+        check_identities=_qualified_target,
+    )
+    by_source = {g["source_item_id"]: g for g in manifest["games"]}
+    assert by_source["99001"]["rank_snapshots"] == old["rank_snapshots"] and path.read_bytes() == original_bytes
+    fresh = by_source["99002"]["rank_snapshots"]["black"]
+    assert fresh["origin"] == "unknown" and fresh["source_proof"]["refusal_reason"] == "incoming_original_conflict"

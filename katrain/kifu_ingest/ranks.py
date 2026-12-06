@@ -78,10 +78,14 @@ def merge_rank_facts(*fact_maps):
     return merged
 
 
-def rank_decision_request(game, *, historical=False):
+def rank_decision_request(game, *, historical=False, source_dated=False):
     """The independent disk cache key intentionally excludes mutable profiles."""
     return {
-        "policy_version": "historical-rank-as-of-v1" if historical else POLICY_VERSION,
+        "policy_version": (
+            "source-dated-rank-as-of-v1"
+            if source_dated
+            else "historical-rank-as-of-v1" if historical else POLICY_VERSION
+        ),
         "source_key": game["source_key"],
         "source_item_id": game["source_item_id"],
         "sgf_sha256": game["sgf_sha256"],
@@ -216,6 +220,28 @@ def is_historical_snapshot(snapshot):
     return isinstance(snapshot, dict) and snapshot.get("version") == "kifu-rank-snapshot-v3"
 
 
+def requires_rank_disposition(snapshot):
+    """Policies whose source-bound overlay must defer to a different original."""
+    from katrain.kifu_ingest.source_dated_ranks import is_source_dated_snapshot
+
+    return is_historical_snapshot(snapshot) or is_source_dated_snapshot(snapshot)
+
+
+def rank_snapshot_original_ref(snapshot):
+    """Normalize a validated supported policy to the exact original path shape."""
+    validate_rank_snapshot(snapshot)
+    _require(requires_rank_disposition(snapshot), "rank disposition policy invalid")
+    if is_historical_snapshot(snapshot):
+        return deepcopy(snapshot["source_ref"])
+    ref = snapshot["source_ref"]
+    return {
+        "source_key": ref["source_key"],
+        "origin_path": f"data/kifu-album/{ref['source_key']}/{ref['source_item_id']}.sgf",
+        "sgf_sha256": ref["sgf_sha256"],
+        "slot": ref["slot"],
+    }
+
+
 def historical_game_targets(games):
     """Portable proposed slots; pending rows deliberately carry no local IDs."""
     targets = []
@@ -243,12 +269,14 @@ def historical_game_targets(games):
     return targets
 
 
-def freeze_historical_game_ranks(conn, games, *, matched_at=None):
+def freeze_historical_game_ranks(conn, games, *, matched_at=None, resource=None):
     """Freeze a bounded incoming batch from existing original evidence only."""
     from katrain.web.kifu.historical_ranks import prepare_rank_decisions
 
     when = _utc(matched_at)
-    decisions = prepare_rank_decisions(conn, historical_game_targets(games), matched_at=when)["decisions"]
+    decisions = prepare_rank_decisions(conn, historical_game_targets(games), matched_at=when, resource=resource)[
+        "decisions"
+    ]
     result = []
     for index, game in enumerate(games):
         # Inferences are never promoted to original rank facts. Keep only true
@@ -256,6 +284,45 @@ def freeze_historical_game_ranks(conn, games, *, matched_at=None):
         source = freeze_game_ranks(game, matched_at=when)
         result.append({**source, "rank_snapshots": dict(zip(("black", "white"), decisions[2 * index : 2 * index + 2]))})
     return result
+
+
+def freeze_prepared_game_ranks(conn, games, *, matched_at=None, incoming_games=None):
+    """New preparation alone may use the explicit source-date gap adapter."""
+    from katrain.kifu_ingest.source_dated_ranks import freeze_source_dated_game_ranks
+
+    from katrain.web.kifu.historical_ranks import EvidenceBudget
+
+    resource = EvidenceBudget()
+    frozen = freeze_historical_game_ranks(conn, games, matched_at=matched_at, resource=resource)
+    gap = [
+        i
+        for i, game in enumerate(games)
+        if game["source_key"] == "19x19"
+        and (
+            incoming_games is not None
+            or any(
+                s["origin"] == "unknown" or s["rank_system"] == "dan_unspecified"
+                for s in frozen[i]["rank_snapshots"].values()
+            )
+        )
+    ]
+    if gap:
+        # Supply the whole incoming batch so even an old-policy source can veto.
+        decisions = freeze_source_dated_game_ranks(
+            conn, games, matched_at=matched_at, resource=resource, incoming_games=incoming_games
+        )
+        for i in gap:
+            candidate = decisions[i]
+            if any(
+                s["origin"] == "historical_prior"
+                or s["source_proof"]["target"]["kind"] == "19x19_play_time"
+                or s["source_proof"]["refusal_reason"] == "incoming_original_conflict"
+                or bool(s["raw_rank"])
+                and s["source_proof"]["target"]["day"] is None
+                for s in candidate["rank_snapshots"].values()
+            ):
+                frozen[i] = candidate
+    return frozen
 
 
 def _validate_historical_slot(game, side, snapshot, observations, facts, used):
@@ -292,6 +359,10 @@ def _validate_historical_slot(game, side, snapshot, observations, facts, used):
 
 def validate_rank_snapshot(snapshot):
     """Validate standalone snapshot shape and self hash (not its DB authority)."""
+    from katrain.kifu_ingest.source_dated_ranks import is_source_dated_snapshot, validate_snapshot
+
+    if is_source_dated_snapshot(snapshot):
+        return validate_snapshot(snapshot)
     if is_historical_snapshot(snapshot):
         from katrain.web.kifu.historical_ranks import validate_rank_decision
 
@@ -448,6 +519,11 @@ def validate_manifest_ranks(manifest):
         )
         for side, snapshot in snapshots.items():
             validate_rank_snapshot(snapshot)
+            from katrain.kifu_ingest.source_dated_ranks import is_source_dated_snapshot, validate_game_slot
+
+            if is_source_dated_snapshot(snapshot):
+                validate_game_slot(game, side, snapshot, observations, facts, used)
+                continue
             if is_historical_snapshot(snapshot):
                 _validate_historical_slot(game, side, snapshot, observations, facts, used)
                 continue
@@ -573,6 +649,25 @@ def display_rank_for_game_slot(snapshot, raw_rank=""):
     if snapshot is None:
         return {"rank": raw_rank or "", "rank_origin": "source" if raw_rank else "unknown", "rank_source": None}
     validate_rank_snapshot(snapshot)
+    from katrain.kifu_ingest.source_dated_ranks import is_source_dated_snapshot
+
+    if is_source_dated_snapshot(snapshot):
+        proof = snapshot["source_proof"]
+        return {
+            "rank": snapshot["display_rank"],
+            "rank_origin": snapshot["origin"],
+            "rank_source": {
+                "policy_version": snapshot["policy_version"],
+                "snapshot_sha256": snapshot["content_sha256"],
+                "rank_system": snapshot["rank_system"],
+                "origin": snapshot["origin"],
+                "source_ref": deepcopy(snapshot["source_ref"]),
+                "source_as_of": snapshot["source_as_of"],
+                "target_date": proof["target"]["day"],
+                "proof_sha256": proof["content_sha256"],
+                "refusal_reason": proof["refusal_reason"],
+            },
+        }
     if is_historical_snapshot(snapshot):
         basis = snapshot["basis"]
         return {
@@ -729,7 +824,7 @@ def expected_rank_for_outcome(game, side, outcome):
     from katrain.web.kifu.source_rank_normalization import normalize_source_rank, trusted_source_link
 
     requested = game["rank_snapshots"][side]
-    _require(is_historical_snapshot(requested), "rank outcome requires a v3 request")
+    _require(requires_rank_disposition(requested), "rank outcome requires an explicit source-bound policy")
     _require(
         isinstance(outcome, dict)
         and set(outcome) == _OUTCOME_FIELDS
@@ -762,9 +857,12 @@ def expected_rank_for_outcome(game, side, outcome):
     )
     status, retained = outcome["status"], outcome["retained_snapshot"]
     if status == "applied":
-        _require(ref == requested["source_ref"] and retained is None, "applied rank outcome differs from request")
+        _require(
+            ref == rank_snapshot_original_ref(requested) and retained is None,
+            "applied rank outcome differs from request",
+        )
         return display_rank_for_game_slot(requested)
-    _require(ref != requested["source_ref"], "retained rank outcome still owns requested source")
+    _require(ref != rank_snapshot_original_ref(requested), "retained rank outcome still owns requested source")
     if status == "retained":
         _require(isinstance(retained, dict), "retained rank snapshot missing")
         return _retained_rank_display(game, side, retained, ref, outcome["album_id"])
@@ -803,7 +901,7 @@ def validate_rank_outcomes(manifest, receipt):
         (key[0], key[1], side)
         for key, game in games.items()
         for side, snapshot in game.get("rank_snapshots", {}).items()
-        if is_historical_snapshot(snapshot)
+        if requires_rank_disposition(snapshot)
     }
     _require(
         isinstance(outcomes, list) and len(outcomes) == len(expected) and bool(expected),

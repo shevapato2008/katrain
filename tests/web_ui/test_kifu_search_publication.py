@@ -2159,7 +2159,7 @@ def test_prune_contextless_sorts_and_times_by_successor_retirement_chain(setup, 
         index="kifu-search-c",
     )
 
-    # With retain_previous=1, drain=10: B is deleted without sleep, A is KEPT in rollback slot 1!
+    # With retain_previous=1, drain=10: B (unchained, activated_at=now-30) is deleted without sleep; A is KEPT!
     monkeypatch.setenv("KIFU_ES_RETAIN_PREVIOUS_INDICES", "1")
     monkeypatch.setenv("KIFU_ES_INDEX_DRAIN_SECONDS", "10.0")
     deleted = sync.prune_after_sync({"active_index": "kifu-search-c"}, client=es, engine=engine)
@@ -2186,6 +2186,7 @@ def test_ready_blue_propagates_retired_history_and_strips_on_pending(setup, monk
         "retired_from": "kifu-search-prev-1",
         "retired_history": ["kifu-search-prev-1", "kifu-search-prev-0"],
         "superseded_before_ts": 1_750_000_000.0,
+        "superseded_indices": ["kifu-search-stale-orphan"],
     }
     observed_pending_diag = []
     orig_project = sync._project_actions
@@ -2201,6 +2202,7 @@ def test_ready_blue_propagates_retired_history_and_strips_on_pending(setup, monk
     assert "retired_from" not in observed_pending_diag[0]
     assert "retired_history" not in observed_pending_diag[0]
     assert "superseded_before_ts" not in observed_pending_diag[0]
+    assert "superseded_indices" not in observed_pending_diag[0]
     assert es.state["diagnostics"]["retired_from"] == "kifu-search-test-1"
     assert es.state["diagnostics"]["retired_history"] == [
         "kifu-search-test-1",
@@ -2272,3 +2274,93 @@ def test_ready_blue_propagates_retired_history_and_strips_on_pending(setup, monk
     assert sync.recover_pending(engine) == {"status": "ready", "epoch": 4}
     assert "kifu-search-a" in es.indices
     assert "kifu-search-c" in es.indices
+
+
+def test_prune_contextless_drains_when_successor_lacks_activated_at_and_across_rollback_cycles(setup, monkeypatch):
+    sync, engine, es = setup
+    now = 1_750_001_000.0
+    clock = [now]
+    sleeps = []
+    monkeypatch.setattr(sync, "time", lambda: clock[0])
+
+    def fake_sleep(secs):
+        sleeps.append(secs)
+        clock[0] += secs
+
+    monkeypatch.setattr(sync, "sleep", fake_sleep)
+    monkeypatch.setenv("KIFU_ES_RETAIN_PREVIOUS_INDICES", "1")
+    monkeypatch.setenv("KIFU_ES_INDEX_DRAIN_SECONDS", "10.0")
+
+    # Scenario 1: A -> B (unstamped, retired A 1s ago) -> C (active at now).
+    # Even though A started at now - 600, B lacks activated_at, so A must drain full 10.0s!
+    es.indices.clear()
+    for idx, created, epoch, diag, active in [
+        ("kifu-search-a", now - 700.0, 1, {"activated_at": now - 600.0}, False),
+        ("kifu-search-b", now - 2.0, 2, {"retired_from": "kifu-search-a"}, False),
+        ("kifu-search-c", now - 1.0, 3, {"retired_from": "kifu-search-b", "activated_at": now}, True),
+        # Unactivated non-chain orphan pointing retired_from=A must NOT impersonate A's successor
+        ("kifu-search-fake", now - 50.0, 1, {"retired_from": "kifu-search-a"}, False),
+    ]:
+        es.create_index(idx, creation_date_ms=int(created * 1000))
+        if active:
+            es.indices[idx]["aliases"][es.alias] = {}
+        es.put_document(
+            "sync-state",
+            {
+                "doc_kind": "sync_state",
+                "status": "ready",
+                "schema_version": "kifu-search-v1",
+                "strict_mode": False,
+                "epoch": epoch,
+                "target_index": idx,
+                "operation_type": None,
+                "operation_ref": None,
+                "diagnostics": diag,
+            },
+            index=idx,
+        )
+    deleted = sync.prune_after_sync({"active_index": "kifu-search-c"}, client=es, engine=engine)
+    assert "kifu-search-a" in deleted
+    assert sleeps == [10.0]
+
+    # Scenario 2: Rollback cycle A -> B -> C -> B (A not in retired_by because B.retired_from=C,
+    # A is in chain_depth with activated_at=now - 3600). Pruning A must drain full 10.0s!
+    clock[0] = now
+    sleeps.clear()
+    es.indices.clear()
+    for idx, created, epoch, diag, active in [
+        ("kifu-search-a", now - 3700.0, 1, {"activated_at": now - 3600.0}, False),
+        ("kifu-search-c", now - 2.0, 3, {"retired_from": "kifu-search-b", "activated_at": now - 1.0}, False),
+        (
+            "kifu-search-b",
+            now - 3.0,
+            4,
+            {
+                "retired_from": "kifu-search-c",
+                "retired_history": ["kifu-search-c", "kifu-search-a"],
+                "activated_at": now,
+            },
+            True,
+        ),
+    ]:
+        es.create_index(idx, creation_date_ms=int(created * 1000))
+        if active:
+            es.indices[idx]["aliases"][es.alias] = {}
+        es.put_document(
+            "sync-state",
+            {
+                "doc_kind": "sync_state",
+                "status": "ready",
+                "schema_version": "kifu-search-v1",
+                "strict_mode": False,
+                "epoch": epoch,
+                "target_index": idx,
+                "operation_type": None,
+                "operation_ref": None,
+                "diagnostics": diag,
+            },
+            index=idx,
+        )
+    deleted_cycle = sync.prune_after_sync({"active_index": "kifu-search-b"}, client=es, engine=engine)
+    assert deleted_cycle == ["kifu-search-a"]
+    assert sleeps == [10.0]

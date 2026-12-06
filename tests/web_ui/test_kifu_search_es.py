@@ -2537,7 +2537,9 @@ def test_cli_do_activate_rollback_to_older_cli_build_never_strands_on_failed_can
         source_index=idx_a,
         source_epoch=4,
     )
-    es.indices["kifu-search-b-pend"]["settings"]["index"]["creation_date"] = str(int((t0 + 200.0) * 1000))
+    # Simulate +205s ES-vs-host clock skew on B* (creation_date ahead of CLI lock_entered_at at T=400)
+    # to prove explicit superseded_indices clears B* regardless of clock skew!
+    es.indices["kifu-search-b-pend"]["settings"]["index"]["creation_date"] = str(int((t0 + 405.0) * 1000))
 
     _seed_pending_candidate(
         es,
@@ -2548,7 +2550,7 @@ def test_cli_do_activate_rollback_to_older_cli_build_never_strands_on_failed_can
         source_epoch=4,
         extra_diagnostics={"verification": {"album_count": 2, "visible_count": 1, "verified_action_ids": 0}},
     )
-    es.indices["kifu-search-b-ready"]["settings"]["index"]["creation_date"] = str(int((t0 + 200.0) * 1000))
+    es.indices["kifu-search-b-ready"]["settings"]["index"]["creation_date"] = str(int((t0 + 405.0) * 1000))
 
     # Also seed an unactivated pre-swap ready candidate off A with epoch=7 (> C's epoch=6) to verify
     # rollback do_activate --replace adds non-retired predecessor orphans to superseded_candidates too.
@@ -2620,6 +2622,9 @@ def test_cli_do_activate_rollback_to_older_cli_build_never_strands_on_failed_can
     assert "kifu-search-b-ready" in es.indices
     assert "kifu-search-b-ready-hi" in es.indices
     assert es.state["diagnostics"].get("superseded_before_ts") == t0 + 400.0
+    assert {"kifu-search-b-pend", "kifu-search-b-ready", "kifu-search-b-ready-hi"} <= set(
+        es.state["diagnostics"].get("superseded_indices") or []
+    )
 
     # 5. Next recover_pending / begin_sync deletes all B* cleanly and NEVER raises SearchIndexPending
     es.delete_index = orig_delete

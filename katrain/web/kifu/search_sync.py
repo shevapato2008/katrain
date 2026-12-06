@@ -51,6 +51,7 @@ _BLUE_GREEN_DIAGNOSTIC_KEYS = frozenset(
         "retired_from",
         "retired_history",
         "superseded_before_ts",
+        "superseded_indices",
         "activated_at",
         "verification",
         "completed_operation_type",
@@ -907,8 +908,11 @@ def _reconcile_unaliased_candidates(conn, client, green, green_state):
 
         green_diag = green_state.get("diagnostics") if isinstance(green_state.get("diagnostics"), dict) else {}
         is_cli_replacement = green_diag.get("build_kind") == "cli_build" and (
-            "retired_from" in green_diag or "superseded_before_ts" in green_diag
+            "retired_from" in green_diag or "superseded_before_ts" in green_diag or "superseded_indices" in green_diag
         )
+        superseded_set = {
+            name for name in (green_diag.get("superseded_indices") or ()) if isinstance(name, str) and name
+        }
         raw_superseded_ts = green_diag.get("superseded_before_ts")
         superseded_cutoff_ms = (
             max(green_creation_ms, int(raw_superseded_ts * 1000))
@@ -932,7 +936,11 @@ def _reconcile_unaliased_candidates(conn, client, green, green_state):
                 or diag.get("source_epoch") != green_state["epoch"]
                 or state["epoch"] <= green_state["epoch"]
             ):
-                if is_cli_replacement and idx not in retired_chain and creation_ms <= superseded_cutoff_ms:
+                if (
+                    is_cli_replacement
+                    and idx not in retired_chain
+                    and (idx in superseded_set or creation_ms <= superseded_cutoff_ms)
+                ):
                     client.delete_index(idx)
                     continue
                 raise SearchIndexPending(
@@ -972,7 +980,7 @@ def _reconcile_unaliased_candidates(conn, client, green, green_state):
                     is_cli_replacement
                     and diag.get("build_kind") != "cli_build"
                     and "activated_at" not in diag
-                    and creation_ms <= superseded_cutoff_ms
+                    and (idx in superseded_set or creation_ms <= superseded_cutoff_ms)
                 ):
                     client.delete_index(idx)
                     continue
@@ -1192,6 +1200,12 @@ def _collect_retired_indices(
         "diagnostics": active_diag,
     }
     for succ in (active_succ, *raw_items.values()):
+        if (
+            succ["index"] != active_index
+            and succ["index"] not in chain_depth
+            and "activated_at" not in succ["diagnostics"]
+        ):
+            continue
         target = succ["diagnostics"].get("retired_from")
         if not isinstance(target, str) or not target or target not in raw_items or target == succ["index"]:
             continue
@@ -1217,13 +1231,13 @@ def _collect_retired_indices(
                 drain_retired_at = default_now
             elif _is_numeric(item["activated_at"]):
                 retired_sec = float(item["activated_at"])
-                drain_retired_at = retired_sec
+                drain_retired_at = default_now
             else:
                 retired_sec = default_now
                 drain_retired_at = default_now
         elif _is_numeric(item["activated_at"]):
             retired_sec = float(item["activated_at"])
-            drain_retired_at = retired_sec
+            drain_retired_at = default_now if idx in chain_depth else retired_sec
         else:
             retired_sec = item["creation_ms"] / 1000.0
             drain_retired_at = default_now

@@ -703,6 +703,19 @@ def do_activate(client, args, *, engine=None):
                     diag.get("retired_from"),
                     diag.get("retired_history"),
                 )
+            if replace or previous is not None:
+                blocked = set(next_diag.get("retired_history") or ())
+                if previous is not None:
+                    blocked.add(previous)
+                merged_superseded = _merge_retired_history(
+                    args.index,
+                    superseded_candidates,
+                    diag.get("superseded_indices"),
+                    old_diag.get("superseded_indices"),
+                    limit=64,
+                )
+                next_diag["superseded_indices"] = [name for name in merged_superseded if name not in blocked]
+            if previous is not None:
                 state = {
                     **state,
                     "status": "ready",

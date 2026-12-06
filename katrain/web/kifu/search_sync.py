@@ -700,7 +700,39 @@ def _apply_projection(conn, token):
     }
 
 
-def _finalize_manual_if_pending(conn, ref, *, scope=None):
+def _is_valid_superseded_manual_record(path, record):
+    if not isinstance(record, dict) or record.get("version") != 1:
+        return False
+    status = record.get("status")
+    if status == "repaired":
+        return (
+            isinstance(record.get("input_sha256"), str)
+            and bool(record["input_sha256"])
+            and isinstance(record.get("record_sha256"), str)
+            and bool(record["record_sha256"])
+            and type(record.get("source_count")) is int
+            and record["source_count"] > 0
+            and type(record.get("affected_album_count")) is int
+            and record["affected_album_count"] >= 0
+        )
+    if status == "pending":
+        if not isinstance(record.get("input_sha256"), str) or not isinstance(record.get("record_sha256"), str):
+            return False
+        try:
+            _read_manual_record(
+                {
+                    "record_path": str(path),
+                    "input_sha256": record["input_sha256"],
+                    "record_sha256": record["record_sha256"],
+                }
+            )
+            return True
+        except ValueError:
+            return False
+    return False
+
+
+def _finalize_manual_if_pending(conn, ref, *, scope=None, allow_superseded=False):
     from pathlib import Path
 
     if not isinstance(ref, dict) or not isinstance(ref.get("record_path"), str):
@@ -714,11 +746,14 @@ def _finalize_manual_if_pending(conn, ref, *, scope=None):
         return False
     if not isinstance(record, dict):
         raise ValueError("manual import original recovery record changed")
-    if (
-        record.get("status") == "repaired"
-        and record.get("input_sha256") == ref.get("input_sha256")
-        and record.get("record_sha256") == ref.get("record_sha256")
-    ):
+    same_identity = record.get("input_sha256") == ref.get("input_sha256") and record.get("record_sha256") == ref.get(
+        "record_sha256"
+    )
+    if not same_identity:
+        if allow_superseded and _is_valid_superseded_manual_record(path, record):
+            return False
+        raise ValueError("manual import original recovery record changed")
+    if record.get("status") == "repaired":
         return False
     if record.get("status") != "pending":
         raise ValueError("manual import original recovery record changed")
@@ -892,19 +927,33 @@ def _reconcile_unaliased_candidates(conn, client, green, green_state):
     return green, green_state, last_swap, manual_jobs
 
 
+def _manual_job_key(ref):
+    return (ref.get("record_path"), ref.get("record_sha256")) if isinstance(ref, dict) else None
+
+
 def _recover_active_and_candidates(conn, client, *, unresolved_msg):
     green = client.resolve_index()
     green_state = _read_sync_state(client, green)
     _validate_state(client, green_state, green)
     client.ensure_writable(green)
     manual_jobs = []
+    seen_manual_keys = set()
+
+    def _add_manual_job(ref, scope, allow_superseded):
+        key = _manual_job_key(ref)
+        if key is not None:
+            if key in seen_manual_keys:
+                return
+            seen_manual_keys.add(key)
+        manual_jobs.append((ref, scope, allow_superseded))
+
     if green_state["status"] == "pending":
         outcome = _operation_outcome(conn, green_state.get("operation_type"), green_state.get("operation_ref"))
         old = SyncToken(client, green_state, ChangeScope(), source_index="")
         if outcome == "committed":
             scope_old, _ = _apply_projection(conn, old)
             if green_state.get("operation_type") == "manual_import":
-                manual_jobs.append((green_state.get("operation_ref"), scope_old))
+                _add_manual_job(green_state.get("operation_ref"), scope_old, False)
         elif outcome == "not_committed":
             _ready(old)
         else:
@@ -912,10 +961,11 @@ def _recover_active_and_candidates(conn, client, *, unresolved_msg):
         green_state = _read_sync_state(client, green)
         _validate_state(client, green_state, green)
     green, green_state, last_swap, extra_manuals = _reconcile_unaliased_candidates(conn, client, green, green_state)
-    manual_jobs.extend(extra_manuals)
+    for manual_ref, manual_scope in extra_manuals:
+        _add_manual_job(manual_ref, manual_scope, False)
     diag = green_state.get("diagnostics") if isinstance(green_state.get("diagnostics"), dict) else {}
     if diag.get("completed_operation_type") == "manual_import":
-        manual_jobs.append((diag.get("completed_operation_ref"), None))
+        _add_manual_job(diag.get("completed_operation_ref"), None, True)
     return green, green_state, last_swap, manual_jobs
 
 
@@ -1113,8 +1163,8 @@ def begin_sync(conn, operation_type, operation_ref):
         except Exception as exc:
             raise SearchIndexPending(operation_ref, "search gate could not be established") from exc
 
-        for manual_ref, manual_scope in manual_jobs:
-            _finalize_manual_if_pending(conn, manual_ref, scope=manual_scope)
+        for manual_ref, manual_scope, allow_superseded in manual_jobs:
+            _finalize_manual_if_pending(conn, manual_ref, scope=manual_scope, allow_superseded=allow_superseded)
 
         try:
             scope = _operation_scope(conn, operation_type, operation_ref)
@@ -1300,8 +1350,8 @@ def recover_pending(engine):
             green, green_state, last_swap, manual_jobs = _recover_active_and_candidates(
                 conn, client, unresolved_msg="original operation cannot be resolved"
             )
-            for manual_ref, manual_scope in manual_jobs:
-                _finalize_manual_if_pending(conn, manual_ref, scope=manual_scope)
+            for manual_ref, manual_scope, allow_superseded in manual_jobs:
+                _finalize_manual_if_pending(conn, manual_ref, scope=manual_scope, allow_superseded=allow_superseded)
             prune_context = last_swap or {
                 "active_index": green,
                 "just_retired": None,

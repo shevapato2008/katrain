@@ -1135,8 +1135,9 @@ def test_verification_failure_on_source_mismatch_missing_delete_or_visible_drift
 
 
 def test_activate_transient_timeout_checks_alias_before_failing_and_post_lock_prune_runs_after_unlock(
-    setup, tmp_path, monkeypatch
+    setup, tmp_path, monkeypatch, caplog
 ):
+    import logging
     from types import SimpleNamespace
 
     sync, engine, es = setup
@@ -1224,25 +1225,24 @@ def test_activate_transient_timeout_checks_alias_before_failing_and_post_lock_pr
     assert len(es.indices) == 1
 
     # (d) Post-swap listing or delete error logs warning without raising SearchIndexPending
-    es.fail_list_indices = True
-    # Note: begin_sync calls list_indices too; inject failure ONLY during prune_after_sync
-    es.fail_list_indices = False
     monkeypatch.setenv("KIFU_ES_INDEX_DRAIN_SECONDS", "0")
-    orig_list = es.list_indices
-    calls = {"n": 0}
 
-    def list_then_fail(**kwargs):
-        calls["n"] += 1
-        if calls["n"] >= 3:  # begin_sync (1-2) succeeds; prune_after_sync fails
-            raise SearchUnavailable("list_indices post-swap failure", status_code=503)
-        return orig_list(**kwargs)
+    def project_then_fail_list(conn, scope):
+        es.fail_list_indices = True
+        return []
 
-    monkeypatch.setattr(es, "list_indices", list_then_fail)
-    sync.sync_ids(engine, [])  # MUST NOT raise SearchIndexPending!
-    monkeypatch.setattr(es, "list_indices", orig_list)
+    monkeypatch.setattr(sync, "_project_actions", project_then_fail_list)
+    with caplog.at_level(logging.WARNING, logger=sync.__name__):
+        sync.sync_ids(engine, [])  # MUST NOT raise SearchIndexPending!
+    assert any("pruning failed" in rec.getMessage() for rec in caplog.records)
+    es.fail_list_indices = False
+    monkeypatch.setattr(sync, "_project_actions", lambda conn, scope: [])
 
+    caplog.clear()
     es.fail_verify_delete = True
-    sync.sync_ids(engine, [])  # MUST NOT raise SearchIndexPending!
+    with caplog.at_level(logging.WARNING, logger=sync.__name__):
+        sync.sync_ids(engine, [])  # MUST NOT raise SearchIndexPending!
+    assert any("Failed to prune retired search index" in rec.getMessage() for rec in caplog.records)
 
     # Post-swap _summarize_manual OSError must NOT wrap as SearchIndexPending
     es.fail_verify_delete = False
@@ -1635,3 +1635,85 @@ def test_crash_recovery_covers_aborted_clone_pre_swap_ready_manual_import_multip
         assert sync._operation_outcome(conn, "sync_event_batch", {"batch_id": 999999}) == "unknown"
         assert sync._operation_outcome(conn, "sync_ids", {"album_ids": []}) == "committed"
         assert sync._operation_outcome(conn, "sync_ids", {"album_ids": [1, 2]}) == "committed"
+
+
+def test_consecutive_shared_record_manual_imports_cancel_and_recovery_never_wedge(setup, tmp_path, monkeypatch):
+    sync, engine, es = setup
+    monkeypatch.setenv("KIFU_ES_INDEX_DRAIN_SECONDS", "0")
+    monkeypatch.setenv("KIFU_ES_RETAIN_PREVIOUS_INDICES", "1")
+    manual_path = tmp_path / "manual-import.json"
+
+    # Chunk 1 succeeds: active green holds ref_1, manual-import.json is "repaired" for ref_1
+    ref_1 = sync.prepare_manual_import(manual_path, "1" * 64, [{"source_path": "c1.sgf", "old_album_id": None}])
+    with name_batch._locked_write(engine, search_operation=("manual_import", ref_1)) as conn:
+        conn.execute(
+            KifuAlbum.__table__.insert().values(
+                id=101, player_black="B1", player_white="W1", sgf_content="(;)", source_path="c1.sgf"
+            )
+        )
+    assert json.loads(manual_path.read_text())["input_sha256"] == "1" * 64
+    assert json.loads(manual_path.read_text())["status"] == "repaired"
+    assert es.state["diagnostics"]["completed_operation_ref"] == ref_1
+
+    # Chunk 2 reuses the SAME manual_path (ref_2 pending on disk while green still holds ref_1) -> must NOT wedge!
+    ref_2 = sync.prepare_manual_import(manual_path, "2" * 64, [{"source_path": "c2.sgf", "old_album_id": None}])
+    with name_batch._locked_write(engine, search_operation=("manual_import", ref_2)) as conn:
+        conn.execute(
+            KifuAlbum.__table__.insert().values(
+                id=102, player_black="B2", player_white="W2", sgf_content="(;)", source_path="c2.sgf"
+            )
+        )
+    summary_2 = json.loads(manual_path.read_text())
+    assert summary_2["status"] == "repaired"
+    assert summary_2["input_sha256"] == "2" * 64
+    assert es.state["diagnostics"]["completed_operation_ref"] == ref_2
+    epoch_after_c2 = es.state["epoch"]
+
+    # Chunk 3 reuses the SAME manual_path (ref_3), rolls back in PG -> cancel_sync repairs ref_3;
+    # subsequent recover_pending sees green holding ref_2 while disk has repaired ref_3 -> must NOT wedge!
+    ref_3 = sync.prepare_manual_import(manual_path, "3" * 64, [{"source_path": "c3.sgf", "old_album_id": None}])
+    with pytest.raises(ValueError, match="abort chunk 3"):
+        with name_batch._locked_write(engine, search_operation=("manual_import", ref_3)) as conn:
+            conn.execute(
+                KifuAlbum.__table__.insert().values(
+                    id=103, player_black="B3", player_white="W3", sgf_content="(;)", source_path="c3.sgf"
+                )
+            )
+            raise ValueError("abort chunk 3")
+    assert es.state["epoch"] == epoch_after_c2
+    assert json.loads(manual_path.read_text())["status"] == "repaired"
+    assert json.loads(manual_path.read_text())["input_sha256"] == "3" * 64
+    assert sync.recover_pending(engine) == {"status": "ready", "epoch": epoch_after_c2}
+
+    # Chunk 4 reuses the SAME manual_path (ref_4), fails ES bulk -> repair_manual_import recovers & avoids duplicate finalize
+    ref_4 = sync.prepare_manual_import(manual_path, "4" * 64, [{"source_path": "c4.sgf", "old_album_id": None}])
+    es.fail_bulk = True
+    with pytest.raises(sync.SearchIndexPending):
+        with name_batch._locked_write(engine, search_operation=("manual_import", ref_4)) as conn:
+            conn.execute(
+                KifuAlbum.__table__.insert().values(
+                    id=104, player_black="B4", player_white="W4", sgf_content="(;)", source_path="c4.sgf"
+                )
+            )
+    es.fail_bulk = False
+
+    finalize_calls = []
+    orig_finalize = sync._finalize_manual_if_pending
+
+    def spy_finalize(conn, ref, *, scope=None, allow_superseded=False):
+        finalize_calls.append((ref.get("record_sha256"), allow_superseded))
+        return orig_finalize(conn, ref, scope=scope, allow_superseded=allow_superseded)
+
+    monkeypatch.setattr(sync, "_finalize_manual_if_pending", spy_finalize)
+    assert sync.repair_manual_import(engine, manual_path) == {"status": "repaired", "original_import_status": "unknown"}
+    assert finalize_calls == [(ref_4["record_sha256"], False)]
+    summary_4 = json.loads(manual_path.read_text())
+    assert summary_4["status"] == "repaired"
+    assert summary_4["input_sha256"] == "4" * 64
+    assert es.state["diagnostics"]["completed_operation_ref"] == ref_4
+
+    # Tampered on-disk file still raises ValueError even when green has a historical manual_import ref
+    monkeypatch.setattr(sync, "_finalize_manual_if_pending", orig_finalize)
+    manual_path.write_text(json.dumps({"version": 1, "status": "bogus"}))
+    with pytest.raises(ValueError, match="changed"):
+        sync.recover_pending(engine)

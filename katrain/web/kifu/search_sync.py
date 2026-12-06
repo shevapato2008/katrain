@@ -7,6 +7,7 @@ recovery authority; this module adds no business journal or database table.
 
 from __future__ import annotations
 
+from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass, field
 from contextlib import contextmanager
@@ -48,6 +49,8 @@ _BLUE_GREEN_DIAGNOSTIC_KEYS = frozenset(
         "source_visible_count",
         "pg_synced_before",
         "retired_from",
+        "retired_history",
+        "superseded_before_ts",
         "activated_at",
         "verification",
         "completed_operation_type",
@@ -92,6 +95,7 @@ class SyncToken:
     source_visible_count: int | None = None
     prune_context: dict | None = None
     defer_prune: bool = False
+    source_retired_history: list[str] | None = None
 
 
 def sync_mode():
@@ -481,6 +485,25 @@ def _ready(token):
     token.client.put_document(STATE_ID, state, index=state["target_index"], refresh=True)
 
 
+def _is_numeric(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _merge_retired_history(target_index, *sources, limit=32):
+    """Merge unique non-target retired index names preserving first-seen order."""
+    history = []
+    seen = set()
+    for source in sources:
+        items = source if isinstance(source, (list, tuple)) else (source,)
+        for item in items:
+            if isinstance(item, str) and item and item != target_index and item not in seen:
+                seen.add(item)
+                history.append(item)
+                if len(history) >= limit:
+                    return history
+    return history
+
+
 def _read_sync_state(client, index):
     doc = client.get_document(STATE_ID, index=index)
     return doc.get("_source") if doc.get("found") is True else None
@@ -493,9 +516,22 @@ def _ready_blue(token, verification):
         raise SearchIndexPending(token.state["operation_ref"], "search alias changed during publication")
     diag = deepcopy(token.state.get("diagnostics")) if isinstance(token.state.get("diagnostics"), dict) else {}
     diag.pop("activated_at", None)
+    prev_history = token.source_retired_history
+    if prev_history is None:
+        green_state = _read_sync_state(token.client, green) or {}
+        green_diag = green_state.get("diagnostics") if isinstance(green_state.get("diagnostics"), dict) else {}
+        retired_history = _merge_retired_history(
+            blue,
+            [green],
+            green_diag.get("retired_from"),
+            green_diag.get("retired_history"),
+        )
+    else:
+        retired_history = _merge_retired_history(blue, [green], prev_history)
     diag.update(
         {
             "retired_from": green,
+            "retired_history": retired_history,
             "completed_operation_type": token.state["operation_type"],
             "completed_operation_ref": deepcopy(token.state["operation_ref"]),
             "verification": verification,
@@ -837,8 +873,22 @@ def _reconcile_unaliased_candidates(conn, client, green, green_state):
     by_idx = {idx: st for _, _, idx, st in remaining}
     retired_chain = set()
     initial_green_diag = green_state.get("diagnostics") if isinstance(green_state.get("diagnostics"), dict) else {}
-    cursor = initial_green_diag.get("retired_from")
-    while isinstance(cursor, str) and cursor and cursor not in retired_chain:
+    queue = deque()
+
+    def _enqueue_retired(raw_value):
+        if isinstance(raw_value, str) and raw_value and raw_value != green and raw_value not in retired_chain:
+            queue.append(raw_value)
+        elif isinstance(raw_value, (list, tuple)):
+            for item in raw_value:
+                if isinstance(item, str) and item and item != green and item not in retired_chain:
+                    queue.append(item)
+
+    _enqueue_retired(initial_green_diag.get("retired_from"))
+    _enqueue_retired(initial_green_diag.get("retired_history"))
+    while queue:
+        cursor = queue.popleft()
+        if cursor in retired_chain or cursor == green:
+            continue
         retired_chain.add(cursor)
         prev_state = by_idx.get(cursor)
         prev_diag = (
@@ -846,7 +896,8 @@ def _reconcile_unaliased_candidates(conn, client, green, green_state):
             if isinstance(prev_state, dict) and isinstance(prev_state.get("diagnostics"), dict)
             else {}
         )
-        cursor = prev_diag.get("retired_from")
+        _enqueue_retired(prev_diag.get("retired_from"))
+        _enqueue_retired(prev_diag.get("retired_history"))
     last_swap = None
     manual_jobs = []
     for creation_ms, _epoch, idx, state in remaining:
@@ -855,7 +906,15 @@ def _reconcile_unaliased_candidates(conn, client, green, green_state):
             continue
 
         green_diag = green_state.get("diagnostics") if isinstance(green_state.get("diagnostics"), dict) else {}
-        is_cli_replacement = green_diag.get("build_kind") == "cli_build" and "retired_from" in green_diag
+        is_cli_replacement = green_diag.get("build_kind") == "cli_build" and (
+            "retired_from" in green_diag or "superseded_before_ts" in green_diag
+        )
+        raw_superseded_ts = green_diag.get("superseded_before_ts")
+        superseded_cutoff_ms = (
+            max(green_creation_ms, int(raw_superseded_ts * 1000))
+            if _is_numeric(raw_superseded_ts)
+            else green_creation_ms
+        )
 
         status = state.get("status")
         if status == "pending":
@@ -873,7 +932,7 @@ def _reconcile_unaliased_candidates(conn, client, green, green_state):
                 or diag.get("source_epoch") != green_state["epoch"]
                 or state["epoch"] <= green_state["epoch"]
             ):
-                if is_cli_replacement and diag.get("source_index") != green and creation_ms <= green_creation_ms:
+                if is_cli_replacement and idx not in retired_chain and creation_ms <= superseded_cutoff_ms:
                     client.delete_index(idx)
                     continue
                 raise SearchIndexPending(
@@ -886,6 +945,12 @@ def _reconcile_unaliased_candidates(conn, client, green, green_state):
                 source_index=green,
                 source_album_count=diag.get("source_album_count"),
                 source_visible_count=diag.get("source_visible_count"),
+                source_retired_history=_merge_retired_history(
+                    idx,
+                    [green],
+                    green_diag.get("retired_from"),
+                    green_diag.get("retired_history"),
+                ),
             )
             scope, swap_result = _apply_projection(conn, recovery_token)
             if swap_result is None:
@@ -907,8 +972,7 @@ def _reconcile_unaliased_candidates(conn, client, green, green_state):
                     is_cli_replacement
                     and diag.get("build_kind") != "cli_build"
                     and "activated_at" not in diag
-                    and diag.get("source_index") != green
-                    and creation_ms <= green_creation_ms
+                    and creation_ms <= superseded_cutoff_ms
                 ):
                     client.delete_index(idx)
                     continue
@@ -1026,11 +1090,28 @@ def _parse_drain_seconds():
     return val
 
 
-def _collect_retired_indices(es, all_indices, active_index, active_aliases, active_creation_ms, active_state=None):
+def _collect_retired_indices(
+    es,
+    all_indices,
+    active_index,
+    active_aliases,
+    active_creation_ms,
+    active_state=None,
+    *,
+    just_retired=None,
+    just_retired_at=None,
+    fallback_now=None,
+):
     active_state_dict = active_state if isinstance(active_state, dict) else {}
     active_epoch = active_state_dict.get("epoch") if type(active_state_dict.get("epoch")) is int else -1
     active_diag = active_state_dict.get("diagnostics") if isinstance(active_state_dict.get("diagnostics"), dict) else {}
-    retired = []
+    raw_active_history = active_diag.get("retired_history")
+    active_retired_history = (
+        {item for item in raw_active_history if isinstance(item, str) and item}
+        if isinstance(raw_active_history, (list, tuple))
+        else set()
+    )
+    raw_items = {}
     for idx, entry in all_indices.items():
         if idx == active_index or idx in active_aliases or entry.get("aliases"):
             continue
@@ -1049,28 +1130,125 @@ def _collect_retired_indices(es, all_indices, active_index, active_aliases, acti
             continue
         diag = state.get("diagnostics") if isinstance(state.get("diagnostics"), dict) else {}
         creation_ms = _creation_date_ms(entry)
-        if diag.get("build_kind") == "cli_build" and creation_ms > active_creation_ms and "activated_at" not in diag:
+        in_active_retired = idx == active_diag.get("retired_from") or idx in active_retired_history
+        if (
+            diag.get("build_kind") == "cli_build"
+            and creation_ms > active_creation_ms
+            and "activated_at" not in diag
+            and not in_active_retired
+        ):
             continue
         activated_at = diag.get("activated_at")
         epoch = state.get("epoch") if type(state.get("epoch")) is int else -1
-        if not ("activated_at" in diag or epoch <= active_epoch or idx == active_diag.get("retired_from")):
+        if not ("activated_at" in diag or epoch <= active_epoch or in_active_retired):
             continue
-        effective_activated_sec = (
-            float(activated_at)
-            if isinstance(activated_at, (int, float)) and not isinstance(activated_at, bool)
-            else creation_ms / 1000.0
-        )
+        raw_items[idx] = {
+            "index": idx,
+            "creation_ms": creation_ms,
+            "epoch": epoch,
+            "activated_at": activated_at,
+            "diagnostics": diag,
+            "effective_activated_sec": float(activated_at) if _is_numeric(activated_at) else creation_ms / 1000.0,
+        }
+
+    chain_depth = {}
+    visited = {active_index}
+    visited_diags = [active_diag]
+    depth = 1
+    while True:
+        next_idx = None
+        for source_diag in reversed(visited_diags):
+            direct = source_diag.get("retired_from")
+            if (
+                source_diag is visited_diags[-1]
+                and isinstance(direct, str)
+                and direct in raw_items
+                and direct not in visited
+            ):
+                next_idx = direct
+                break
+            hist = source_diag.get("retired_history")
+            if isinstance(hist, (list, tuple)):
+                for cand in hist:
+                    if isinstance(cand, str) and cand in raw_items and cand not in visited:
+                        next_idx = cand
+                        break
+            if next_idx is not None:
+                break
+        if next_idx is None:
+            break
+        visited.add(next_idx)
+        chain_depth[next_idx] = depth
+        visited_diags.append(raw_items[next_idx]["diagnostics"])
+        depth += 1
+
+    retired_by = {}
+    retired_by_rank = {}
+    active_succ = {
+        "index": active_index,
+        "epoch": active_epoch,
+        "creation_ms": active_creation_ms,
+        "activated_at": active_diag.get("activated_at"),
+        "diagnostics": active_diag,
+    }
+    for succ in (active_succ, *raw_items.values()):
+        target = succ["diagnostics"].get("retired_from")
+        if not isinstance(target, str) or not target or target not in raw_items or target == succ["index"]:
+            continue
+        succ_act = float(succ["activated_at"]) if _is_numeric(succ["activated_at"]) else float("-inf")
+        rank = (1 if succ["index"] == active_index else 0, succ["epoch"], succ["creation_ms"], succ_act)
+        if target not in retired_by_rank or rank > retired_by_rank[target]:
+            retired_by_rank[target] = rank
+            retired_by[target] = succ
+
+    default_now = time() if fallback_now is None else fallback_now
+    retired = []
+    for idx, item in raw_items.items():
+        if idx == just_retired and _is_numeric(just_retired_at):
+            retired_sec = float(just_retired_at)
+            drain_retired_at = retired_sec
+        elif idx in retired_by:
+            succ = retired_by[idx]
+            if _is_numeric(succ.get("activated_at")):
+                retired_sec = float(succ["activated_at"])
+                drain_retired_at = retired_sec
+            elif succ["index"] == active_index:
+                retired_sec = default_now
+                drain_retired_at = default_now
+            elif _is_numeric(item["activated_at"]):
+                retired_sec = float(item["activated_at"])
+                drain_retired_at = retired_sec
+            else:
+                retired_sec = default_now
+                drain_retired_at = default_now
+        elif _is_numeric(item["activated_at"]):
+            retired_sec = float(item["activated_at"])
+            drain_retired_at = retired_sec
+        else:
+            retired_sec = item["creation_ms"] / 1000.0
+            drain_retired_at = default_now
+
         retired.append(
             {
                 "index": idx,
-                "effective_activated_sec": effective_activated_sec,
-                "creation_ms": creation_ms,
-                "epoch": epoch,
-                "activated_at": activated_at,
+                "chain_depth": chain_depth.get(idx, 10**9),
+                "retired_sec": retired_sec,
+                "drain_retired_at": drain_retired_at,
+                "effective_activated_sec": item["effective_activated_sec"],
+                "creation_ms": item["creation_ms"],
+                "epoch": item["epoch"],
+                "activated_at": item["activated_at"],
             }
         )
     retired.sort(
-        key=lambda item: (item["effective_activated_sec"], item["creation_ms"], item["epoch"], item["index"]),
+        key=lambda item: (
+            -item["chain_depth"],
+            item["retired_sec"],
+            item["effective_activated_sec"],
+            item["creation_ms"],
+            item["epoch"],
+            item["index"],
+        ),
         reverse=True,
     )
     return retired
@@ -1095,8 +1273,7 @@ def _compute_delete_targets(
         return []
     active_creation_ms = _creation_date_ms(active_entry)
     active_state_dict = active_state if isinstance(active_state, dict) else {}
-    active_diag = active_state_dict.get("diagnostics") if isinstance(active_state_dict.get("diagnostics"), dict) else {}
-    active_activated_at = active_diag.get("activated_at")
+    default_now = time() if fallback_now is None else fallback_now
 
     retired = _collect_retired_indices(
         es,
@@ -1105,27 +1282,11 @@ def _compute_delete_targets(
         active_aliases,
         active_creation_ms,
         active_state=active_state_dict,
+        just_retired=just_retired,
+        just_retired_at=just_retired_at,
+        fallback_now=default_now,
     )
-    ordered = [{"index": active_index, "activated_at": active_activated_at}, *retired]
-    default_now = time() if fallback_now is None else fallback_now
-    delete_targets = []
-    for pos in range(1 + retain_previous, len(ordered)):
-        candidate = ordered[pos]
-        successor = ordered[pos - 1]
-        if (
-            candidate["index"] == just_retired
-            and isinstance(just_retired_at, (int, float))
-            and not isinstance(just_retired_at, bool)
-        ):
-            retired_at = float(just_retired_at)
-        else:
-            succ_act = successor.get("activated_at")
-            if isinstance(succ_act, (int, float)) and not isinstance(succ_act, bool):
-                retired_at = float(succ_act)
-            else:
-                retired_at = default_now
-        delete_targets.append((candidate["index"], retired_at))
-    return delete_targets
+    return [(candidate["index"], candidate["drain_retired_at"]) for candidate in retired[retain_previous:]]
 
 
 def prune_after_sync(prune_context, *, client=None, engine=None) -> list[str]:
@@ -1343,6 +1504,12 @@ def begin_sync(conn, operation_type, operation_ref):
                 pg_album_count_before=pg_total,
                 source_album_count=green_album_count,
                 source_visible_count=green_visible_count,
+                source_retired_history=_merge_retired_history(
+                    blue_index,
+                    [green],
+                    inherited.get("retired_from"),
+                    inherited.get("retired_history"),
+                ),
             )
         except SearchIndexPending:
             raise

@@ -553,6 +553,7 @@ def do_activate(client, args, *, engine=None):
     from katrain.web.kifu.name_batch import _locked_write
     from katrain.web.kifu.search_sync import (
         _activate_and_confirm,
+        _merge_retired_history,
         _operation_outcome,
         _stamp_activated_at,
         prune_after_sync,
@@ -594,6 +595,7 @@ def do_activate(client, args, *, engine=None):
                 current_watermark = _catalog_watermark(db)
             if diag.get("build_catalog_watermark") != current_watermark:
                 raise RuntimeError("candidate catalog watermark is stale; rebuild candidate before activation")
+        lock_entered_at = time()
         old_index = client.resolve_index() if client.alias_exists() else None
         old_state = {}
         old_diag = {}
@@ -609,6 +611,12 @@ def do_activate(client, args, *, engine=None):
                 old_state.get("epoch") if type(old_state.get("epoch")) is int and old_state["epoch"] >= 0 else -1
             )
             previous = old_index
+        raw_old_history = old_diag.get("retired_history")
+        old_retired_history = (
+            {item for item in raw_old_history if isinstance(item, str) and item}
+            if isinstance(raw_old_history, (list, tuple))
+            else set()
+        )
 
         superseded_candidates = []
         if replace and conn is not None:
@@ -662,12 +670,10 @@ def do_activate(client, args, *, engine=None):
                         or "activated_at" in cand_diag
                         or cand_epoch <= old_epoch
                         or idx == old_diag.get("retired_from")
+                        or idx in old_retired_history
                     ):
                         continue
-                    if old_index is not None and cand_diag.get("source_index") == old_index and cand_epoch > old_epoch:
-                        superseded_candidates.append(idx)
-                        continue
-                    raise RuntimeError("unresolved pending publication exists; resolve before replacing")
+                    superseded_candidates.append(idx)
                 else:
                     raise RuntimeError("unresolved pending publication exists; resolve before replacing")
 
@@ -683,21 +689,30 @@ def do_activate(client, args, *, engine=None):
                 ):
                     raise RuntimeError("unresolved pending publication exists; resolve before replacing")
 
-        if previous is not None:
+        if previous is not None or replace or "activated_at" in diag:
             next_diag = {k: v for k, v in diag.items() if k != "activated_at"}
-            next_diag["retired_from"] = previous
-            state = {
-                **state,
-                "status": "ready",
-                "epoch": max(state["epoch"], old_epoch + 1),
-                "operation_type": None,
-                "operation_ref": None,
-                "diagnostics": next_diag,
-            }
-            client.put_document(STATE_DOCUMENT_ID, state, index=args.index, refresh=True)
-        elif "activated_at" in diag:
-            next_diag = {k: v for k, v in diag.items() if k != "activated_at"}
-            state = {**state, "diagnostics": next_diag}
+            if replace or previous is not None:
+                next_diag["superseded_before_ts"] = lock_entered_at
+            if previous is not None:
+                next_diag["retired_from"] = previous
+                next_diag["retired_history"] = _merge_retired_history(
+                    args.index,
+                    [previous],
+                    old_diag.get("retired_from"),
+                    old_diag.get("retired_history"),
+                    diag.get("retired_from"),
+                    diag.get("retired_history"),
+                )
+                state = {
+                    **state,
+                    "status": "ready",
+                    "epoch": max(state["epoch"], old_epoch + 1),
+                    "operation_type": None,
+                    "operation_ref": None,
+                    "diagnostics": next_diag,
+                }
+            else:
+                state = {**state, "diagnostics": next_diag}
             client.put_document(STATE_DOCUMENT_ID, state, index=args.index, refresh=True)
         _activate_and_confirm(client, args.index, previous=previous)
         if client.resolve_index() != args.index:

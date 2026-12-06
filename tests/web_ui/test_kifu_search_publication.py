@@ -2091,3 +2091,184 @@ def test_prune_aborts_if_reactivated_and_reretired_without_activated_at_via_epoc
     )
     assert g0_idx not in deleted
     assert g0_idx in es.indices
+
+
+def test_prune_contextless_sorts_and_times_by_successor_retirement_chain(setup, monkeypatch):
+    sync, engine, es = setup
+    now = 1_750_000_500.0
+    clock = [now]
+    sleeps = []
+    monkeypatch.setattr(sync, "time", lambda: clock[0])
+
+    def tracked_sleep(secs):
+        sleeps.append(secs)
+        clock[0] += secs
+
+    monkeypatch.setattr(sync, "sleep", tracked_sleep)
+
+    es.indices.clear()
+    # A unstamped (creation=now-300, epoch=6), B (creation=now-60, epoch=5, activated_at=now-30),
+    # C active (creation=now-1, epoch=7, retired_from=A, activated_at=now).
+    es.create_index("kifu-search-a", creation_date_ms=int((now - 300.0) * 1000))
+    es.put_document(
+        "sync-state",
+        {
+            "doc_kind": "sync_state",
+            "status": "ready",
+            "schema_version": "kifu-search-v1",
+            "strict_mode": False,
+            "epoch": 6,
+            "target_index": "kifu-search-a",
+            "operation_type": None,
+            "operation_ref": None,
+            "diagnostics": {},
+        },
+        index="kifu-search-a",
+    )
+    es.create_index("kifu-search-b", creation_date_ms=int((now - 60.0) * 1000))
+    es.put_document(
+        "sync-state",
+        {
+            "doc_kind": "sync_state",
+            "status": "ready",
+            "schema_version": "kifu-search-v1",
+            "strict_mode": False,
+            "epoch": 5,
+            "target_index": "kifu-search-b",
+            "operation_type": None,
+            "operation_ref": None,
+            "diagnostics": {"activated_at": now - 30.0},
+        },
+        index="kifu-search-b",
+    )
+    es.create_index("kifu-search-c", creation_date_ms=int((now - 1.0) * 1000))
+    es.indices["kifu-search-c"]["aliases"][es.alias] = {}
+    es.put_document(
+        "sync-state",
+        {
+            "doc_kind": "sync_state",
+            "status": "ready",
+            "schema_version": "kifu-search-v1",
+            "strict_mode": False,
+            "epoch": 7,
+            "target_index": "kifu-search-c",
+            "operation_type": None,
+            "operation_ref": None,
+            "diagnostics": {"retired_from": "kifu-search-a", "activated_at": now},
+        },
+        index="kifu-search-c",
+    )
+
+    # With retain_previous=1, drain=10: B is deleted without sleep, A is KEPT in rollback slot 1!
+    monkeypatch.setenv("KIFU_ES_RETAIN_PREVIOUS_INDICES", "1")
+    monkeypatch.setenv("KIFU_ES_INDEX_DRAIN_SECONDS", "10.0")
+    deleted = sync.prune_after_sync({"active_index": "kifu-search-c"}, client=es, engine=engine)
+    assert deleted == ["kifu-search-b"]
+    assert "kifu-search-a" in es.indices
+    assert "kifu-search-b" not in es.indices
+    assert sleeps == []
+
+    # With retain_previous=0, drain=10: A drains full 10.0s before deletion!
+    monkeypatch.setenv("KIFU_ES_RETAIN_PREVIOUS_INDICES", "0")
+    deleted_a = sync.prune_after_sync({"active_index": "kifu-search-c"}, client=es, engine=engine)
+    assert deleted_a == ["kifu-search-a"]
+    assert "kifu-search-a" not in es.indices
+    assert sleeps == [10.0]
+
+
+def test_ready_blue_propagates_retired_history_and_strips_on_pending(setup, monkeypatch):
+    sync, engine, es = setup
+    monkeypatch.setenv("KIFU_ES_INDEX_DRAIN_SECONDS", "0")
+    monkeypatch.setenv("KIFU_ES_RETAIN_PREVIOUS_INDICES", "3")
+    monkeypatch.setattr(sync, "_project_actions", lambda conn, scope: [])
+
+    es.state["diagnostics"] = {
+        "retired_from": "kifu-search-prev-1",
+        "retired_history": ["kifu-search-prev-1", "kifu-search-prev-0"],
+        "superseded_before_ts": 1_750_000_000.0,
+    }
+    observed_pending_diag = []
+    orig_project = sync._project_actions
+
+    def inspect_pending(conn, scope):
+        blue = es.blue_state()
+        observed_pending_diag.append(dict(blue["diagnostics"]))
+        return orig_project(conn, scope)
+
+    monkeypatch.setattr(sync, "_project_actions", inspect_pending)
+    sync.sync_ids(engine, [])
+    assert observed_pending_diag
+    assert "retired_from" not in observed_pending_diag[0]
+    assert "retired_history" not in observed_pending_diag[0]
+    assert "superseded_before_ts" not in observed_pending_diag[0]
+    assert es.state["diagnostics"]["retired_from"] == "kifu-search-test-1"
+    assert es.state["diagnostics"]["retired_history"] == [
+        "kifu-search-test-1",
+        "kifu-search-prev-1",
+        "kifu-search-prev-0",
+    ]
+
+    # Also verify _reconcile_unaliased_candidates BFS traces C -> A via C's retired_history even in a B -> C -> B cycle
+    now = 1_750_000_500.0
+    es.indices.clear()
+    es.create_index("kifu-search-a", creation_date_ms=int((now - 100.0) * 1000))
+    es.put_document(
+        "sync-state",
+        {
+            "doc_kind": "sync_state",
+            "status": "ready",
+            "schema_version": "kifu-search-v1",
+            "strict_mode": False,
+            "epoch": 1,
+            "target_index": "kifu-search-a",
+            "operation_type": None,
+            "operation_ref": None,
+            "diagnostics": {},
+        },
+        index="kifu-search-a",
+    )
+    es.create_index("kifu-search-c", creation_date_ms=int((now - 20.0) * 1000))
+    es.put_document(
+        "sync-state",
+        {
+            "doc_kind": "sync_state",
+            "status": "ready",
+            "schema_version": "kifu-search-v1",
+            "strict_mode": False,
+            "epoch": 3,
+            "target_index": "kifu-search-c",
+            "operation_type": None,
+            "operation_ref": None,
+            "diagnostics": {
+                "retired_from": "kifu-search-b",
+                "retired_history": ["kifu-search-b", "kifu-search-a"],
+                "activated_at": now - 20.0,
+            },
+        },
+        index="kifu-search-c",
+    )
+    es.create_index("kifu-search-b", creation_date_ms=int((now - 50.0) * 1000))
+    es.indices["kifu-search-b"]["aliases"][es.alias] = {}
+    es.put_document(
+        "sync-state",
+        {
+            "doc_kind": "sync_state",
+            "status": "ready",
+            "schema_version": "kifu-search-v1",
+            "strict_mode": False,
+            "epoch": 4,
+            "target_index": "kifu-search-b",
+            "operation_type": None,
+            "operation_ref": None,
+            "diagnostics": {
+                "build_kind": "cli_build",
+                "retired_from": "kifu-search-c",
+                "superseded_before_ts": now,
+                "activated_at": now,
+            },
+        },
+        index="kifu-search-b",
+    )
+    assert sync.recover_pending(engine) == {"status": "ready", "epoch": 4}
+    assert "kifu-search-a" in es.indices
+    assert "kifu-search-c" in es.indices

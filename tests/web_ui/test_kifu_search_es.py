@@ -2772,3 +2772,101 @@ def test_cli_do_activate_cycle_preserves_retired_history_when_ancestor_lacks_act
     assert idx_c in es.indices
     assert idx_a not in es.indices
     engine.dispose()
+
+
+def test_cli_do_activate_uncapped_superseded_indices_and_same_index_retry_protects_retired_history(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    from sqlalchemy.orm import Session
+    from katrain.web.kifu import search_sync
+    from tests.web_ui.test_kifu_search_publication import _seed_pending_candidate
+
+    cli = index_cli()
+    engine = _seed_cli_catalog(tmp_path)
+    es = _cli_es_class()()
+    monkeypatch.setenv("KIFU_SEARCH_BACKEND", "legacy")
+    monkeypatch.setenv("KIFU_SEARCH_SYNC_MODE", "bootstrap")
+    monkeypatch.setenv("KIFU_SEARCH_BOOTSTRAP_QUIESCENT", "1")
+    monkeypatch.setenv("KIFU_ES_INDEX_DRAIN_SECONDS", "10.0")
+    monkeypatch.setenv("KIFU_ES_RETAIN_PREVIOUS_INDICES", "1")
+    monkeypatch.delenv("KIFU_STRICT_NAMES", raising=False)
+    now = 1_750_000_000.0
+    monkeypatch.setattr(cli, "time", lambda: now)
+    monkeypatch.setattr(search_sync, "time", lambda: now)
+    monkeypatch.setattr(search_sync, "sleep", lambda secs: None)
+
+    with Session(engine) as db:
+        watermark = cli._catalog_watermark(db)
+
+    target = "kifu-search-cli"
+    previous = es.active_index
+    # Previous lacks activated_at; seed 65 orphaned pending candidates with +205s ES clock skew
+    es.create_index(target, creation_date_ms=int((now - 100.0) * 1000))
+    es.put_document(
+        "sync-state",
+        {
+            "doc_kind": "sync_state",
+            "status": "ready",
+            "schema_version": "kifu-search-v1",
+            "strict_mode": False,
+            "epoch": 4,
+            "target_index": target,
+            "operation_type": None,
+            "operation_ref": None,
+            "diagnostics": {
+                "verification": {"schema_version": "kifu-search-v1", "album_count": 2, "visible_count": 1},
+                "language_probe": {"cn": {"must_hit": True}},
+                "build_kind": "cli_build",
+                "build_catalog_watermark": watermark,
+            },
+        },
+        index=target,
+    )
+    for i in range(65):
+        idx = f"kifu-search-orphan-{i:02d}"
+        _seed_pending_candidate(es, idx, epoch=5, operation_type="sync_ids", operation_ref={"album_ids": [10]})
+        es.indices[idx]["settings"]["index"]["creation_date"] = str(int((now + 205.0) * 1000))
+
+    orig_delete = es.delete_index
+
+    def fail_orphan_delete(idx):
+        if idx.startswith("kifu-search-orphan-"):
+            raise SearchUnavailable("injected cleanup failure", status_code=503)
+        return orig_delete(idx)
+
+    es.delete_index = fail_orphan_delete
+    with pytest.raises(SearchUnavailable):
+        cli.do_activate(es, SimpleNamespace(index=target, replace=True, lock_deadline_epoch=now + 60), engine=engine)
+    assert len(es.state["diagnostics"]["superseded_indices"]) == 65
+    assert previous in es.indices
+    assert previous in es.state["diagnostics"]["retired_history"]
+
+    # Verify recover_pending deletes the 65th +205s clock-skewed orphan via uncapped superseded_indices!
+    es.delete_index = orig_delete
+    monkeypatch.setenv("KIFU_SEARCH_SYNC_MODE", "enabled")
+    monkeypatch.setenv("KIFU_SEARCH_BACKEND", "elasticsearch")
+    monkeypatch.setattr(search_sync, "_writer_client", lambda: es)
+    assert search_sync.recover_pending(engine) == {"status": "ready", "epoch": 5}
+    assert "kifu-search-orphan-64" not in es.indices
+    assert previous in es.indices
+
+    # Re-seed one orphan and retry do_activate on already-active target in bootstrap mode:
+    # previous (lacking activated_at, protected by retired_history) MUST stay intact, and retry deletes orphans!
+    _seed_pending_candidate(
+        es, "kifu-search-orphan-retry", epoch=5, operation_type="sync_ids", operation_ref={"album_ids": [10]}
+    )
+    monkeypatch.setenv("KIFU_SEARCH_BACKEND", "legacy")
+    monkeypatch.setenv("KIFU_SEARCH_SYNC_MODE", "bootstrap")
+    res = cli.do_activate(es, SimpleNamespace(index=target, replace=True, lock_deadline_epoch=now + 60), engine=engine)
+    assert previous not in res["superseded_indices"]
+    assert previous in es.indices
+    assert res["superseded_indices"] == ["kifu-search-orphan-retry"]
+    assert "kifu-search-orphan-retry" not in es.indices
+
+    # A third do_activate retry on already-clean active target keeps previous safe and clears superseded_indices!
+    res2 = cli.do_activate(es, SimpleNamespace(index=target, replace=True, lock_deadline_epoch=now + 60), engine=engine)
+    assert res2["superseded_indices"] == []
+    assert es.state["diagnostics"]["superseded_indices"] == []
+    assert previous in es.indices
+    engine.dispose()

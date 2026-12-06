@@ -500,7 +500,7 @@ def _merge_retired_history(target_index, *sources, limit=32):
             if isinstance(item, str) and item and item != target_index and item not in seen:
                 seen.add(item)
                 history.append(item)
-                if len(history) >= limit:
+                if limit is not None and len(history) >= limit:
                     return history
     return history
 
@@ -1209,6 +1209,14 @@ def _collect_retired_indices(
         target = succ["diagnostics"].get("retired_from")
         if not isinstance(target, str) or not target or target not in raw_items or target == succ["index"]:
             continue
+        target_item = raw_items[target]
+        if succ["index"] != active_index:
+            if (
+                _is_numeric(succ.get("activated_at"))
+                and _is_numeric(target_item.get("activated_at"))
+                and float(succ["activated_at"]) < float(target_item["activated_at"])
+            ) or (target in chain_depth and succ["epoch"] <= target_item["epoch"]):
+                continue
         succ_act = float(succ["activated_at"]) if _is_numeric(succ["activated_at"]) else float("-inf")
         rank = (1 if succ["index"] == active_index else 0, succ["epoch"], succ["creation_ms"], succ_act)
         if target not in retired_by_rank or rank > retired_by_rank[target]:

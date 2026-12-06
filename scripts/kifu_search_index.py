@@ -597,9 +597,9 @@ def do_activate(client, args, *, engine=None):
                 raise RuntimeError("candidate catalog watermark is stale; rebuild candidate before activation")
         lock_entered_at = time()
         old_index = client.resolve_index() if client.alias_exists() else None
-        old_state = {}
-        old_diag = {}
-        old_epoch = -1
+        old_state = state if old_index == args.index else {}
+        old_diag = diag if old_index == args.index else {}
+        old_epoch = state["epoch"] if old_index == args.index else -1
         previous = None
         if old_index is not None and old_index != args.index:
             if not replace:
@@ -617,6 +617,13 @@ def do_activate(client, args, *, engine=None):
             if isinstance(raw_old_history, (list, tuple))
             else set()
         )
+        raw_target_history = diag.get("retired_history")
+        if isinstance(raw_target_history, (list, tuple)):
+            old_retired_history.update(item for item in raw_target_history if isinstance(item, str) and item)
+        if isinstance(diag.get("retired_from"), str) and diag["retired_from"]:
+            old_retired_history.add(diag["retired_from"])
+        if isinstance(old_diag.get("retired_from"), str) and old_diag["retired_from"]:
+            old_retired_history.add(old_diag["retired_from"])
 
         superseded_candidates = []
         if replace and conn is not None:
@@ -705,15 +712,17 @@ def do_activate(client, args, *, engine=None):
                 )
             if replace or previous is not None:
                 blocked = set(next_diag.get("retired_history") or ())
-                if previous is not None:
-                    blocked.add(previous)
+                if isinstance(next_diag.get("retired_from"), str) and next_diag["retired_from"]:
+                    blocked.add(next_diag["retired_from"])
                 merged_superseded = _merge_retired_history(
                     args.index,
                     superseded_candidates,
                     diag.get("superseded_indices"),
                     old_diag.get("superseded_indices"),
-                    limit=64,
+                    limit=None,
                 )
+                if replace and conn is not None:
+                    merged_superseded = [name for name in merged_superseded if name in all_indices]
                 next_diag["superseded_indices"] = [name for name in merged_superseded if name not in blocked]
             if previous is not None:
                 state = {

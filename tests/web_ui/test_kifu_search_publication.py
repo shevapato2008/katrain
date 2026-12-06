@@ -2364,3 +2364,48 @@ def test_prune_contextless_drains_when_successor_lacks_activated_at_and_across_r
     deleted_cycle = sync.prune_after_sync({"active_index": "kifu-search-b"}, client=es, engine=engine)
     assert deleted_cycle == ["kifu-search-a"]
     assert sleeps == [10.0]
+
+    # Scenario 3: A -> B -> A -> C -> D -> C where B's deletion failed earlier and C.retired_from=D
+    # overwrote C.retired_from=A. B (epoch=2, activated_at=now-30) still has retired_from=A, while A
+    # was re-activated at epoch=3, activated_at=now-20 (> B!). A must drain full 10.0s, NOT now-30!
+    clock[0] = now
+    sleeps.clear()
+    es.indices.clear()
+    for idx, created, epoch, diag, active in [
+        ("kifu-search-b", now - 40.0, 2, {"retired_from": "kifu-search-a", "activated_at": now - 30.0}, False),
+        ("kifu-search-a", now - 50.0, 3, {"retired_from": "kifu-search-b", "activated_at": now - 20.0}, False),
+        ("kifu-search-d", now - 5.0, 5, {"retired_from": "kifu-search-c", "activated_at": now - 2.0}, False),
+        (
+            "kifu-search-c",
+            now - 10.0,
+            6,
+            {
+                "retired_from": "kifu-search-d",
+                "retired_history": ["kifu-search-d", "kifu-search-a", "kifu-search-b"],
+                "activated_at": now,
+            },
+            True,
+        ),
+    ]:
+        es.create_index(idx, creation_date_ms=int(created * 1000))
+        if active:
+            es.indices[idx]["aliases"][es.alias] = {}
+        es.put_document(
+            "sync-state",
+            {
+                "doc_kind": "sync_state",
+                "status": "ready",
+                "schema_version": "kifu-search-v1",
+                "strict_mode": False,
+                "epoch": epoch,
+                "target_index": idx,
+                "operation_type": None,
+                "operation_ref": None,
+                "diagnostics": diag,
+            },
+            index=idx,
+        )
+    deleted_s3 = sync.prune_after_sync({"active_index": "kifu-search-c"}, client=es, engine=engine)
+    assert set(deleted_s3) == {"kifu-search-a", "kifu-search-b"}
+    assert "kifu-search-d" in es.indices
+    assert sleeps == [10.0]

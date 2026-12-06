@@ -18,12 +18,14 @@ from katrain.web.kifu.search_es import (
 )
 
 
-def settings(role="read"):
-    return SearchSettings(url="http://127.0.0.1:9200", index_alias="kifu-search", role=role, api_key="private")
+def settings(role="read", **kwargs):
+    return SearchSettings(
+        url="http://127.0.0.1:9200", index_alias="kifu-search", role=role, api_key="private", **kwargs
+    )
 
 
-def client(handler, role="read"):
-    return ElasticsearchClient(settings(role), client=httpx.Client(transport=httpx.MockTransport(handler)))
+def client(handler, role="read", **kwargs):
+    return ElasticsearchClient(settings(role, **kwargs), client=httpx.Client(transport=httpx.MockTransport(handler)))
 
 
 def test_settings_refuses_unverified_remote_http_and_separates_credentials(monkeypatch):
@@ -663,3 +665,495 @@ async def test_pinyin_search_full_cycle_and_regression(tmp_path):
             assert res.preview is not None
             assert res.preview.id == row.id
             assert res.preview.sgf_content == "(;SZ[19];B[qd])"
+
+
+def test_roles_manifest_grants_writer_scoped_index_lifecycle_without_cluster():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    roles = json.loads((root / "deploy" / "elasticsearch" / "roles.json").read_text(encoding="utf-8"))
+    assert roles["kifu_search_read"] == {
+        "cluster": [],
+        "indices": [{"names": ["kifu-search", "kifu-search-*"], "privileges": ["read", "view_index_metadata"]}],
+    }
+    writer = roles["kifu_search_writer"]
+    assert writer["cluster"] == []
+    assert len(writer["indices"]) == 1
+    assert writer["indices"][0]["names"] == ["kifu-search", "kifu-search-*"]
+    assert {"create_index", "delete_index", "manage"}.issubset(set(writer["indices"][0]["privileges"]))
+    assert {"read", "index", "delete", "maintenance", "view_index_metadata"}.issubset(
+        set(writer["indices"][0]["privileges"])
+    )
+    readme = (root / "deploy" / "elasticsearch" / "README.md").read_text(encoding="utf-8")
+    for role_name in ("kifu_search_read", "kifu_search_writer", "kifu_search_admin"):
+        assert f"/_security/role/{role_name}" in readme
+
+
+def test_read_client_remains_blocked_from_index_lifecycle_methods():
+    es = client(lambda req: pytest.fail(f"read client sent disallowed request: {req.method} {req.url}"), "read")
+    for call in (
+        lambda: es.put_document("sync-state", {}),
+        lambda: es.delete_document("album:1"),
+        lambda: es.bulk([]),
+        lambda: es.bulk([{"_id": "album:1", "_source": {"id": 1}}]),
+        lambda: es.refresh(),
+        lambda: es.count_documents({"match_all": {}}),
+        lambda: es.list_indices(),
+        lambda: es.index_settings("kifu-search-1"),
+        lambda: es.ensure_writable("kifu-search-1"),
+        lambda: es.clone_index("kifu-search-1", "kifu-search-2"),
+        lambda: es.create_index("kifu-search-1"),
+        lambda: es.activate("kifu-search-1"),
+        lambda: es.delete_index("kifu-search-1"),
+        lambda: es.update_settings({"refresh_interval": "1s"}, index="kifu-search-1"),
+        lambda: es.request("POST", "/kifu-search/_count", json={"query": {"match_all": {}}}),
+    ):
+        with pytest.raises(SearchUnavailable):
+            call()
+
+
+def test_writer_lifecycle_and_data_methods_reject_foreign_or_invalid_targets():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, dict(req.url.params)))
+        if req.url.path == "/_alias/kifu-search":
+            return httpx.Response(200, json={"smartbox-chess-1": {"aliases": {"kifu-search": {}}}})
+        if req.url.path == "/kifu-search-*" and req.url.params.get("allow_no_indices") == "true":
+            return httpx.Response(404, json={"error": "no matching indices", "status": 404})
+        if req.url.path == "/kifu-search-2026*":
+            return httpx.Response(200, json={"kifu-search-2026-01": {"aliases": {}, "settings": {}}})
+        if req.url.path == "/kifu-search/_doc/sync-state":
+            return httpx.Response(200, json={"result": "updated"})
+        if req.url.path == "/kifu-search/_doc/album:1":
+            return httpx.Response(200, json={"result": "deleted"})
+        if req.url.path == "/kifu-search/_refresh":
+            return httpx.Response(200, json={"_shards": {"failed": 0}})
+        if req.url.path == "/kifu-search/_bulk":
+            return httpx.Response(200, json={"errors": False, "items": [{"index": {"status": 201}}]})
+        if req.url.path == "/kifu-search/_count":
+            return httpx.Response(200, json={"count": 3, "_shards": {"total": 1, "successful": 1, "failed": 0}})
+        pytest.fail(f"unexpected request: {req.method} {req.url}")
+
+    es = client(handler, "writer")
+    for bad_call in (
+        lambda: es.clone_index("kifu-search", "kifu-search-2"),
+        lambda: es.clone_index("kifu-search-1", "kifu-search"),
+        lambda: es.clone_index("kifu-search-1", "smartbox-chess-2"),
+        lambda: es.clone_index("smartbox-chess-1", "kifu-search-2"),
+        lambda: es.create_index("kifu-search"),
+        lambda: es.create_index("smartbox-chess-1"),
+        lambda: es.activate("kifu-search"),
+        lambda: es.activate("smartbox-chess-1"),
+        lambda: es.activate("kifu-search-2"),  # alias resolved to smartbox-chess-1
+        lambda: es.delete_index("kifu-search"),
+        lambda: es.delete_index("smartbox-chess-1"),
+        lambda: es.update_settings({"refresh_interval": "1s"}, index=None),
+        lambda: es.update_settings({"refresh_interval": "1s"}, index="kifu-search"),
+        lambda: es.update_settings({"refresh_interval": "1s"}, index="smartbox-chess-1"),
+        lambda: es.ensure_writable("kifu-search"),
+        lambda: es.ensure_writable("smartbox-chess-1"),
+        lambda: es.index_settings("kifu-search"),
+        lambda: es.index_settings("smartbox-chess-1"),
+        lambda: es.list_indices(prefix="smartbox-chess-"),
+        lambda: es.list_indices(prefix="kifu-search"),
+        lambda: es.list_indices(prefix="*"),
+        lambda: es.list_indices(prefix="kifu-search-**"),
+        lambda: es.put_document("sync-state", {}, index="smartbox-chess-1"),
+        lambda: es.put_document("sync-state", {}, index="kifu-search2"),
+        lambda: es.put_document("sync-state", {}, index=""),
+        lambda: es.delete_document("album:1", index="smartbox-chess-1"),
+        lambda: es.bulk([], index="smartbox-chess-1"),
+        lambda: es.bulk([{"_id": "album:1", "_index": "smartbox-chess-1", "_source": {"id": 1}}]),
+        lambda: es.bulk([{"_id": "album:1", "_index": None, "_source": {"id": 1}}]),
+        lambda: es.refresh(index="smartbox-chess-1"),
+        lambda: es.count_documents({"match_all": {}}, index="smartbox-chess-1"),
+        lambda: es.resolve_aliases("smartbox-chess"),
+    ):
+        with pytest.raises(ValueError):
+            bad_call()
+
+    assert seen == [("GET", "/_alias/kifu-search", {})]
+    assert es.list_indices() == {}
+    assert "kifu-search-2026-01" in es.list_indices(prefix="kifu-search-2026")
+    assert es.put_document("sync-state", {}, index=None)["result"] == "updated"
+    assert es.delete_document("album:1", index=None)["result"] == "deleted"
+    assert es.refresh(index=None)["_shards"]["failed"] == 0
+    assert es.bulk([{"_id": "album:1", "_source": {"id": 1}}], index=None)["errors"] is False
+    assert es.count_documents({"match_all": {}}, index=None) == 3
+    assert seen[1] == ("GET", "/kifu-search-*", {"features": "aliases,settings", "allow_no_indices": "true"})
+    assert seen[2] == ("GET", "/kifu-search-2026*", {"features": "aliases,settings", "allow_no_indices": "true"})
+
+    # count_documents rejects partial/unsuccessful shard responses
+    for bad_shards in ({"total": 1, "successful": 0, "failed": 0}, {"total": 1, "successful": 1, "failed": 1}):
+        es_bad_count = client(
+            lambda req, bs=bad_shards: httpx.Response(200, json={"count": 0, "_shards": bs}), "writer"
+        )
+        with pytest.raises(SearchUnavailable):
+            es_bad_count.count_documents({"match_all": {}})
+
+
+def test_writer_clone_index_sets_preserves_replicas_and_always_clears_write_block():
+    requests = []
+
+    def ok_handler(req):
+        requests.append((req.method, req.url.path, dict(req.url.params), req.content, req.extensions.get("timeout")))
+        assert req.method != "HEAD"
+        if req.method == "GET" and req.url.path == "/kifu-search-blue/_alias":
+            return httpx.Response(404, json={"error": "index_not_found_exception", "status": 404})
+        if req.method == "PUT" and req.url.path == "/kifu-search-green/_settings":
+            return httpx.Response(200, json={"acknowledged": True})
+        if req.method == "POST" and req.url.path == "/kifu-search-green/_clone/kifu-search-blue":
+            return httpx.Response(200, json={"acknowledged": True, "shards_acknowledged": True})
+        pytest.fail(f"unexpected request: {req.method} {req.url}")
+
+    es = client(ok_handler, "writer")
+    res = es.clone_index("kifu-search-green", "kifu-search-blue")
+    assert res["acknowledged"] is True
+    assert [(m, p) for m, p, *_ in requests] == [
+        ("GET", "/kifu-search-blue/_alias"),
+        ("PUT", "/kifu-search-green/_settings"),
+        ("POST", "/kifu-search-green/_clone/kifu-search-blue"),
+        ("PUT", "/kifu-search-green/_settings"),
+    ]
+    assert json.loads(requests[1][3]) == {"index": {"blocks.write": True}}
+    assert requests[2][2] == {"wait_for_active_shards": "1", "timeout": "18s", "master_timeout": "18s"}
+    assert json.loads(requests[2][3]) == {
+        "settings": {
+            "index.number_of_replicas": 0,
+            "index.blocks.write": None,
+            "index.refresh_interval": "-1",
+        }
+    }
+    assert requests[2][4]["read"] == 45.0
+    assert json.loads(requests[3][3]) == {"index": {"blocks.write": None}}
+
+    # Source == target rejected before any HTTP call
+    with pytest.raises(ValueError):
+        client(lambda req: pytest.fail("must not hit transport"), "writer").clone_index(
+            "kifu-search-green", "kifu-search-green"
+        )
+
+    # Existing target aborts BEFORE locking source
+    exists_calls = []
+
+    def exists_handler(req):
+        exists_calls.append((req.method, req.url.path))
+        return httpx.Response(200, json={"kifu-search-blue": {"aliases": {}}})
+
+    with pytest.raises(SearchUnavailable):
+        client(exists_handler, "writer").clone_index("kifu-search-green", "kifu-search-blue")
+    assert exists_calls == [("GET", "/kifu-search-blue/_alias")]
+
+    # shards_acknowledged=False sets error.created_index and still restores source write block
+    partial_calls = []
+
+    def partial_handler(req):
+        partial_calls.append((req.method, req.url.path, json.loads(req.content) if req.content else None))
+        if req.method == "GET":
+            return httpx.Response(404, json={"error": "missing"})
+        if req.method == "PUT":
+            return httpx.Response(200, json={"acknowledged": True})
+        return httpx.Response(200, json={"acknowledged": True, "shards_acknowledged": False})
+
+    with pytest.raises(SearchUnavailable) as partial_err:
+        client(partial_handler, "writer").clone_index("kifu-search-green", "kifu-search-blue")
+    assert getattr(partial_err.value, "created_index", None) == "kifu-search-blue"
+    assert partial_calls[-1] == ("PUT", "/kifu-search-green/_settings", {"index": {"blocks.write": None}})
+
+    # If clone succeeded and finally restore fails, error.created_index is preserved on raised error
+    restore_fail_calls = []
+
+    def restore_fail_handler(req):
+        restore_fail_calls.append((req.method, req.url.path, json.loads(req.content) if req.content else None))
+        if req.method == "GET":
+            return httpx.Response(404, json={"error": "missing"})
+        if req.method == "POST":
+            return httpx.Response(200, json={"acknowledged": True, "shards_acknowledged": True})
+        payload = json.loads(req.content)
+        if payload == {"index": {"blocks.write": None}}:
+            return httpx.Response(503, json={"error": "restore failed"})
+        return httpx.Response(200, json={"acknowledged": True})
+
+    with pytest.raises(SearchUnavailable) as restore_err:
+        client(restore_fail_handler, "writer").clone_index("kifu-search-green", "kifu-search-blue")
+    assert getattr(restore_err.value, "created_index", None) == "kifu-search-blue"
+
+
+def test_writer_ensure_writable_handles_string_and_bool_blocks_and_flood_readonly():
+    # Already writable -> False, no PUT
+    es_clean = client(
+        lambda req: (
+            httpx.Response(200, json={"kifu-search-1": {"settings": {"index": {"blocks": {"write": "false"}}}}})
+            if req.method == "GET"
+            else pytest.fail("should not PUT when already writable")
+        ),
+        "writer",
+    )
+    assert es_clean.ensure_writable("kifu-search-1") is False
+
+    # Both string "true" and bool True clear blocks.write=None and return True
+    for write_val in ("true", True):
+        puts = []
+
+        def clear_handler(req):
+            if req.method == "GET":
+                return httpx.Response(
+                    200, json={"kifu-search-1": {"settings": {"index": {"blocks": {"write": write_val}}}}}
+                )
+            puts.append((req.method, req.url.path, json.loads(req.content)))
+            return httpx.Response(200, json={"acknowledged": True})
+
+        assert client(clear_handler, "writer").ensure_writable("kifu-search-1") is True
+        assert puts == [("PUT", "/kifu-search-1/_settings", {"index": {"blocks.write": None}})]
+
+    # Flood-stage read_only_allow_delete (or read_only) raises SearchUnavailable even if blocks.write is also set
+    for block_payload in (
+        {"blocks": {"read_only_allow_delete": "true", "write": "true"}},
+        {"blocks": {"read_only_allow_delete": True}},
+        {"blocks": {"read_only": "true"}},
+    ):
+        es_ro = client(
+            lambda req, bp=block_payload: (
+                httpx.Response(200, json={"kifu-search-1": {"settings": {"index": bp}}})
+                if req.method == "GET"
+                else pytest.fail("must not clear write block under read-only watermark")
+            ),
+            "writer",
+        )
+        with pytest.raises(SearchUnavailable):
+            es_ro.ensure_writable("kifu-search-1")
+
+
+def test_writer_atomic_activate_and_previous_guard():
+    # Atomic swap with must_exist=True when previous matches
+    sent = []
+
+    def swap_handler(req):
+        if req.method == "GET":
+            return httpx.Response(200, json={"kifu-search-green": {"aliases": {"kifu-search": {}}}})
+        sent.append(json.loads(req.content))
+        return httpx.Response(200, json={"acknowledged": True, "errors": False})
+
+    es = client(swap_handler, "writer")
+    es.activate("kifu-search-blue", previous="kifu-search-green")
+    assert sent == [
+        {
+            "actions": [
+                {"remove": {"index": "kifu-search-green", "alias": "kifu-search", "must_exist": True}},
+                {"add": {"index": "kifu-search-blue", "alias": "kifu-search"}},
+            ]
+        }
+    ]
+
+    # Bootstrap when alias is missing succeeds without remove
+    bootstrap_sent = []
+
+    def bootstrap_handler(req):
+        if req.method == "GET":
+            return httpx.Response(404, json={"error": "alias missing", "status": 404})
+        bootstrap_sent.append(json.loads(req.content))
+        return httpx.Response(200, json={"acknowledged": True})
+
+    client(bootstrap_handler, "writer").activate("kifu-search-blue")
+    assert bootstrap_sent == [{"actions": [{"add": {"index": "kifu-search-blue", "alias": "kifu-search"}}]}]
+
+    # Alias shifted away from previous -> SearchUnavailable without POST /_aliases
+    es_shifted = client(
+        lambda req: (
+            httpx.Response(200, json={"kifu-search-other": {"aliases": {"kifu-search": {}}}})
+            if req.method == "GET"
+            else pytest.fail("must not POST /_aliases when previous drifted")
+        ),
+        "writer",
+    )
+    with pytest.raises(SearchUnavailable):
+        es_shifted.activate("kifu-search-blue", previous="kifu-search-green")
+
+
+def test_writer_delete_index_checks_alias_and_recovery_without_cluster_tasks():
+    # Writer skips /_tasks and permits empty {} or shards: [] orphan recovery
+    for recovery_body in (
+        {},
+        {"kifu-search-old": {"shards": []}},
+        {"kifu-search-old": {"shards": [{"stage": "DONE"}]}},
+    ):
+        calls = []
+
+        def writer_handler(req, rb=recovery_body):
+            calls.append((req.method, req.url.path))
+            if req.url.path == "/_tasks":
+                pytest.fail("writer must not call cluster /_tasks")
+            if req.url.path == "/kifu-search-old/_alias":
+                return httpx.Response(200, json={"kifu-search-old": {"aliases": {}}})
+            if req.url.path == "/kifu-search-old/_recovery":
+                return httpx.Response(200, json=rb)
+            if req.method == "DELETE" and req.url.path == "/kifu-search-old":
+                return httpx.Response(200, json={"acknowledged": True})
+            pytest.fail(f"unexpected request: {req.method} {req.url}")
+
+        assert client(writer_handler, "writer").delete_index("kifu-search-old")["acknowledged"] is True
+        assert calls == [
+            ("GET", "/kifu-search-old/_alias"),
+            ("GET", "/kifu-search-old/_recovery"),
+            ("DELETE", "/kifu-search-old"),
+        ]
+
+    # Admin checks /_tasks as well
+    admin_calls = []
+
+    def admin_handler(req):
+        admin_calls.append((req.method, req.url.path))
+        if req.url.path == "/kifu-search-old/_alias":
+            return httpx.Response(200, json={"kifu-search-old": {"aliases": {}}})
+        if req.url.path == "/kifu-search-old/_recovery":
+            return httpx.Response(200, json={"kifu-search-old": {"shards": [{"stage": "DONE"}]}})
+        if req.url.path == "/_tasks":
+            return httpx.Response(200, json={"nodes": {}})
+        if req.method == "DELETE":
+            return httpx.Response(200, json={"acknowledged": True})
+        pytest.fail(f"unexpected request: {req.method} {req.url}")
+
+    assert client(admin_handler, "admin").delete_index("kifu-search-old")["acknowledged"] is True
+    assert admin_calls == [
+        ("GET", "/kifu-search-old/_alias"),
+        ("GET", "/kifu-search-old/_recovery"),
+        ("GET", "/_tasks"),
+        ("DELETE", "/kifu-search-old"),
+    ]
+
+    # Admin rejects deletion when an active cluster task mentions the index
+    def admin_busy_handler(req):
+        if req.url.path == "/kifu-search-old/_alias":
+            return httpx.Response(200, json={"kifu-search-old": {"aliases": {}}})
+        if req.url.path == "/kifu-search-old/_recovery":
+            return httpx.Response(200, json={"kifu-search-old": {"shards": [{"stage": "DONE"}]}})
+        if req.url.path == "/_tasks":
+            return httpx.Response(200, json={"nodes": {"n1": {"tasks": {"t1": {"description": "kifu-search-old"}}}}})
+        pytest.fail("must not DELETE while active task exists")
+
+    with pytest.raises(SearchUnavailable):
+        client(admin_busy_handler, "admin").delete_index("kifu-search-old")
+
+    # Rejects active recovery (stage != DONE), 404 on _recovery, or non-empty alias
+    for bad_alias, bad_recovery in (
+        (
+            httpx.Response(200, json={"kifu-search-old": {"aliases": {"kifu-search": {}}}}),
+            httpx.Response(200, json={}),
+        ),
+        (
+            httpx.Response(200, json={"kifu-search-old": {"aliases": {}}}),
+            httpx.Response(200, json={"kifu-search-old": {"shards": [{"stage": "TRANSLOG"}]}}),
+        ),
+        (
+            httpx.Response(200, json={"kifu-search-old": {"aliases": {}}}),
+            httpx.Response(404, json={"error": "not found"}),
+        ),
+    ):
+        es_bad = client(
+            lambda req, ba=bad_alias, br=bad_recovery: (
+                ba
+                if req.url.path.endswith("/_alias")
+                else (br if req.url.path.endswith("/_recovery") else pytest.fail("must not DELETE"))
+            ),
+            "writer",
+        )
+        with pytest.raises(SearchUnavailable):
+            es_bad.delete_index("kifu-search-old")
+
+
+def test_writer_timeout_settings_validation_and_propagation(monkeypatch):
+    for bad_timeout in (0, -1, 120.1, float("nan")):
+        with pytest.raises(ValueError):
+            settings(role="writer", writer_timeout_seconds=bad_timeout)
+
+    monkeypatch.setenv("KIFU_ES_URL", "https://es.internal:9200")
+    monkeypatch.setenv("KIFU_ES_WRITER_API_KEY", "writer-key")
+    monkeypatch.delenv("KIFU_ES_WRITER_TIMEOUT_SECONDS", raising=False)
+    assert SearchSettings.from_env(role="writer").writer_timeout_seconds == 45.0
+    monkeypatch.setenv("KIFU_ES_WRITER_TIMEOUT_SECONDS", "60")
+    assert SearchSettings.from_env(role="writer").writer_timeout_seconds == 60.0
+    monkeypatch.setenv("KIFU_ES_WRITER_TIMEOUT_SECONDS", "121")
+    with pytest.raises(ValueError):
+        SearchSettings.from_env(role="writer")
+
+    writer_timeouts = []
+
+    def writer_handler(req):
+        writer_timeouts.append((req.method, req.url.path, req.extensions.get("timeout", {}).get("read")))
+        if req.url.path.endswith("/_bulk"):
+            return httpx.Response(200, json={"errors": False, "items": [{"index": {"status": 201}}]})
+        if req.url.path.endswith("/_count"):
+            return httpx.Response(200, json={"count": 1, "_shards": {"total": 1, "successful": 1, "failed": 0}})
+        if req.url.path == "/kifu-search-blue/_alias":
+            return httpx.Response(404, json={"error": "missing"})
+        if req.url.path == "/kifu-search-old/_alias":
+            return httpx.Response(200, json={"kifu-search-old": {"aliases": {}}})
+        if req.url.path == "/kifu-search-*":
+            return httpx.Response(200, json={"kifu-search-green": {"aliases": {}, "settings": {}}})
+        if req.url.path == "/_alias/kifu-search":
+            return httpx.Response(200, json={"kifu-search-green": {"aliases": {"kifu-search": {}}}})
+        if req.url.path.endswith("/_recovery"):
+            return httpx.Response(200, json={})
+        if req.url.path.endswith("/_settings") and req.method == "GET":
+            return httpx.Response(200, json={"kifu-search-green": {"settings": {"index": {"blocks": {}}}}})
+        return httpx.Response(200, json={"acknowledged": True, "shards_acknowledged": True, "_shards": {"failed": 0}})
+
+    w = client(writer_handler, "writer")
+    w.bulk([{"_id": "album:1", "_source": {"id": 1}}])
+    w.put_document("sync-state", {})
+    w.delete_document("album:1")
+    w.refresh()
+    w.count_documents({"match_all": {}})
+    w.list_indices()
+    w.index_settings("kifu-search-green")
+    w.ensure_writable("kifu-search-green")
+    w.clone_index("kifu-search-green", "kifu-search-blue")
+    w.create_index("kifu-search-cand")
+    w.activate("kifu-search-blue", previous="kifu-search-green")
+    w.delete_index("kifu-search-old")
+    w.update_settings({"refresh_interval": "1s"}, index="kifu-search-blue")
+    assert writer_timeouts and all(t == 45.0 for _, _, t in writer_timeouts)
+
+    # Read client stays at 3.0s
+    read_timeouts = []
+
+    def read_handler(req):
+        read_timeouts.append(req.extensions.get("timeout", {}).get("read"))
+        if req.url.path.endswith("/_search"):
+            return httpx.Response(
+                200,
+                json={
+                    "timed_out": False,
+                    "_shards": {"failed": 0},
+                    "hits": {"total": {"value": 0, "relation": "eq"}, "hits": []},
+                },
+            )
+        return httpx.Response(200, json={"kifu-search-green": {"aliases": {"kifu-search": {}}}})
+
+    r = client(read_handler, "read")
+    r.search({"query": {"match_all": {}}})
+    r.resolve_aliases()
+    assert read_timeouts == [3.0, 3.0]
+
+    # Dynamic clone server timeouts scale safely with custom writer_timeout_seconds
+    clone_params = []
+
+    def custom_clone_handler(req):
+        if req.method == "POST":
+            clone_params.append((dict(req.url.params), req.extensions.get("timeout", {}).get("read")))
+            return httpx.Response(200, json={"acknowledged": True, "shards_acknowledged": True})
+        if req.method == "GET":
+            return httpx.Response(404, json={"error": "missing"})
+        return httpx.Response(200, json={"acknowledged": True})
+
+    client(custom_clone_handler, "writer", writer_timeout_seconds=10.0).clone_index(
+        "kifu-search-green", "kifu-search-blue"
+    )
+    client(custom_clone_handler, "writer", writer_timeout_seconds=120.0).clone_index(
+        "kifu-search-green", "kifu-search-blue"
+    )
+    assert clone_params == [
+        ({"wait_for_active_shards": "1", "timeout": "4s", "master_timeout": "4s"}, 10.0),
+        ({"wait_for_active_shards": "1", "timeout": "20s", "master_timeout": "20s"}, 120.0),
+    ]

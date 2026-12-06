@@ -1,7 +1,8 @@
 """Small, bounded Elasticsearch REST boundary shared by readers and publishers.
 
 Credentials are role-specific. The web reader never receives mutation methods that
-can succeed; writers cannot create/delete indices or change aliases.
+can succeed; writers have scoped blue-green lifecycle permissions limited to the
+configured kifu-search index namespace and zero cluster privileges.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import ipaddress
 import json
+import logging
 import os
 import re
 import ssl
@@ -18,6 +20,8 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from katrain.web.kifu.search_documents import SCHEMA_VERSION
+
+logger = logging.getLogger(__name__)
 
 STATE_DOCUMENT_ID = "sync-state"
 MAX_BULK_ACTIONS = 500
@@ -246,6 +250,17 @@ def _id(value):
     return quote(value, safe="")
 
 
+def _is_truthy_setting(value) -> bool:
+    return value is True or (isinstance(value, str) and value.strip().lower() == "true")
+
+
+def _ensure_shards_acknowledged(value, index, action):
+    if value.get("acknowledged") is not True or value.get("shards_acknowledged") is not True:
+        error = SearchUnavailable(f"Elasticsearch index {action} was not fully acknowledged")
+        error.created_index = index if value.get("acknowledged") is True else None
+        raise error
+
+
 @dataclass(frozen=True)
 class SearchSettings:
     url: str
@@ -256,6 +271,7 @@ class SearchSettings:
     password: str | None = field(default=None, repr=False)
     ca_cert: str | None = None
     timeout_seconds: float = 3.0
+    writer_timeout_seconds: float = 45.0
     max_connections: int = 32
 
     def __post_init__(self):
@@ -272,7 +288,13 @@ class SearchSettings:
         if not parsed.hostname or self.role not in {"read", "writer", "admin"}:
             raise ValueError("invalid Elasticsearch settings")
         _index(self.index_alias)
-        if not 0 < self.timeout_seconds <= 60 or not 1 <= self.max_connections <= 128:
+        if (
+            isinstance(self.timeout_seconds, bool)
+            or isinstance(self.writer_timeout_seconds, bool)
+            or not (0 < self.timeout_seconds <= 60)
+            or not (0 < self.writer_timeout_seconds <= 120)
+            or not (1 <= self.max_connections <= 128)
+        ):
             raise ValueError("Elasticsearch limits must be finite and bounded")
         if not self.api_key and not (self.username and self.password):
             raise ValueError(f"Elasticsearch {self.role} credentials are required")
@@ -291,6 +313,7 @@ class SearchSettings:
             password=os.environ.get(prefix + "PASSWORD"),
             ca_cert=os.environ.get("KIFU_ES_CA_CERT"),
             timeout_seconds=float(os.environ.get("KIFU_ES_TIMEOUT_SECONDS", "3")),
+            writer_timeout_seconds=float(os.environ.get("KIFU_ES_WRITER_TIMEOUT_SECONDS", "45.0")),
             max_connections=int(os.environ.get("KIFU_ES_MAX_CONNECTIONS", "32")),
         )
 
@@ -396,12 +419,50 @@ class ElasticsearchClient:
         self.client = client or httpx.Client(**settings.client_options())
 
     def _target(self, index):
-        return _index(index or self.settings.index_alias)
+        return _index(self.settings.index_alias if index is None else index)
 
-    def request(self, method, path, *, json=None, content=None, params=None, missing=False):
+    def _validate_managed_index(self, index):
+        if (
+            not isinstance(index, str)
+            or index == self.settings.index_alias
+            or not index.startswith(f"{self.settings.index_alias}-")
+        ):
+            raise ValueError("lifecycle operations require a concrete managed index")
+        return _index(index)
+
+    def _validate_managed_target(self, index, *, allow_none=True):
+        if index is None:
+            if not allow_none:
+                raise ValueError("target index cannot be None")
+            target = self.settings.index_alias
+        else:
+            target = index
+        if not isinstance(target, str) or (
+            target != self.settings.index_alias and not target.startswith(f"{self.settings.index_alias}-")
+        ):
+            raise ValueError("target index must be inside the managed index namespace")
+        return _index(target)
+
+    def _validate_managed_prefix(self, prefix):
+        if prefix is None:
+            return _index(f"{self.settings.index_alias}-")
+        if not isinstance(prefix, str):
+            raise ValueError("index prefix must be a string")
+        candidate = prefix[:-1] if prefix.endswith("*") else prefix
+        if not candidate.startswith(f"{self.settings.index_alias}-"):
+            raise ValueError("index prefix must be inside the managed index namespace")
+        return _index(candidate)
+
+    def _lifecycle_timeout(self):
+        if self.settings.role in {"writer", "admin"}:
+            return self.settings.writer_timeout_seconds
+        return self.settings.timeout_seconds
+
+    def request(self, method, path, *, json=None, content=None, params=None, missing=False, timeout=None):
         if self.settings.role == "read" and method.upper() not in {"GET", "HEAD"}:
             if not (method.upper() == "POST" and path.endswith(("/_search", "/_mget"))):
                 raise SearchUnavailable("read credentials cannot mutate Elasticsearch")
+        effective_timeout = self.settings.timeout_seconds if timeout is None else timeout
         try:
             response = self.client.request(
                 method,
@@ -409,7 +470,7 @@ class ElasticsearchClient:
                 json=json,
                 content=content,
                 params=params,
-                timeout=self.settings.timeout_seconds,
+                timeout=effective_timeout,
                 headers={"Content-Type": "application/x-ndjson"} if content is not None else None,
             )
         except httpx.HTTPError as error:
@@ -434,27 +495,41 @@ class ElasticsearchClient:
         )
 
     def put_document(self, id, body, *, index=None, refresh=False):
+        self._writer_or_admin()
         return self.request(
             "PUT",
-            f"/{self._target(index)}/_doc/{_id(id)}",
+            f"/{self._validate_managed_target(index)}/_doc/{_id(id)}",
             json=body,
             params={"refresh": "true" if refresh else "false"},
+            timeout=self._lifecycle_timeout(),
         )
 
     def delete_document(self, id, *, index=None):
-        return self.request("DELETE", f"/{self._target(index)}/_doc/{_id(id)}")
+        self._writer_or_admin()
+        return self.request(
+            "DELETE",
+            f"/{self._validate_managed_target(index)}/_doc/{_id(id)}",
+            timeout=self._lifecycle_timeout(),
+        )
 
     def bulk(self, actions, *, index=None, retry_transient=False):
+        self._writer_or_admin()
+        target = self._validate_managed_target(index)
         pending = list(actions)
+        for action in pending:
+            if "_index" in action:
+                self._validate_managed_target(action["_index"], allow_none=False)
         body = encode_bulk(pending)
         if len(pending) > MAX_BULK_ACTIONS or len(body) > MAX_BULK_BYTES:
             raise ValueError("bulk exceeds 500 operations or 2 MiB")
         if not pending:
             return {"errors": False, "items": []}
+        timeout = self._lifecycle_timeout()
         completed = []
         for attempt in range(3 if retry_transient else 1):
             try:
-                value = self.request("POST", f"/{self._target(index)}/_bulk", content=encode_bulk(pending))
+                payload = body if attempt == 0 else encode_bulk(pending)
+                value = self.request("POST", f"/{target}/_bulk", content=payload, timeout=timeout)
             except SearchUnavailable as error:
                 if retry_transient and error.transient and attempt < 2:
                     sleep(0.1 * (attempt + 1))
@@ -487,66 +562,240 @@ class ElasticsearchClient:
         raise SearchUnavailable("Elasticsearch bulk retry exhausted")
 
     def refresh(self, *, index=None):
-        value = self.request("POST", f"/{self._target(index)}/_refresh")
+        self._writer_or_admin()
+        value = self.request(
+            "POST",
+            f"/{self._validate_managed_target(index)}/_refresh",
+            timeout=self._lifecycle_timeout(),
+        )
         if value.get("_shards", {}).get("failed") != 0:
             raise SearchUnavailable("Elasticsearch refresh failed")
         return value
 
-    def update_settings(self, settings, *, index=None):
-        return self.request("PUT", f"/{self._target(index)}/_settings", json={"index": settings})
+    def count_documents(self, query, *, index=None) -> int:
+        self._writer_or_admin()
+        value = self.request(
+            "POST",
+            f"/{self._validate_managed_target(index)}/_count",
+            json={"query": query},
+            timeout=self._lifecycle_timeout(),
+        )
+        shards = value.get("_shards")
+        count = value.get("count")
+        if (
+            not isinstance(shards, dict)
+            or type(shards.get("failed")) is not int
+            or shards["failed"] != 0
+            or type(shards.get("successful")) is not int
+            or shards["successful"] < 1
+            or type(count) is not int
+            or count < 0
+        ):
+            raise SearchUnavailable("Elasticsearch returned incomplete count results")
+        return count
 
-    def alias_exists(self, alias=None):
+    def update_settings(self, settings, *, index=None):
+        self._writer_or_admin()
+        return self.request(
+            "PUT",
+            f"/{self._validate_managed_index(index)}/_settings",
+            json={"index": settings},
+            timeout=self._lifecycle_timeout(),
+        )
+
+    def resolve_aliases(self, alias=None) -> list[str]:
+        target = self._validate_managed_target(alias)
         try:
-            self.request("GET", f"/_alias/{_index(alias or self.settings.index_alias)}")
+            value = self.request("GET", f"/_alias/{target}", timeout=self._lifecycle_timeout())
         except SearchUnavailable as error:
             if error.status_code == 404:
-                return False
+                return []
             raise
-        return True
+        names = []
+        for name in value:
+            _index(name)
+            names.append(name)
+        return sorted(names)
+
+    def alias_exists(self, alias=None):
+        return bool(self.resolve_aliases(alias))
 
     def resolve_index(self, alias=None):
-        value = self.request("GET", f"/_alias/{_index(alias or self.settings.index_alias)}")
-        if len(value) != 1:
+        targets = self.resolve_aliases(alias)
+        if len(targets) != 1:
             raise SearchUnavailable("Elasticsearch alias must name exactly one concrete index")
-        result = next(iter(value))
-        _index(result)
-        return result
+        return targets[0]
 
-    def create_index(self, index):
-        self._admin()
-        value = self.request("PUT", f"/{_index(index)}", json={"settings": INDEX_SETTINGS, "mappings": INDEX_MAPPING})
-        if value.get("acknowledged") is not True or value.get("shards_acknowledged") is not True:
-            error = SearchUnavailable("Elasticsearch index creation was not fully acknowledged")
-            error.created_index = index if value.get("acknowledged") is True else None
-            raise error
+    def list_indices(self, *, prefix=None) -> dict[str, dict]:
+        self._writer_or_admin()
+        managed_prefix = self._validate_managed_prefix(prefix)
+        try:
+            value = self.request(
+                "GET",
+                f"/{managed_prefix}*",
+                params={"features": "aliases,settings", "allow_no_indices": "true"},
+                timeout=self._lifecycle_timeout(),
+            )
+        except SearchUnavailable as error:
+            if error.status_code == 404:
+                return {}
+            raise
+        for name, entry in value.items():
+            _index(name)
+            if not name.startswith(f"{self.settings.index_alias}-") or not isinstance(entry, dict):
+                raise SearchUnavailable("Elasticsearch returned invalid managed index metadata")
         return value
 
-    def activate(self, index):
-        self._admin()
-        _index(index)
-        actions = []
-        if self.alias_exists():
-            previous = self.resolve_index()
-            actions.append({"remove": {"index": previous, "alias": self.settings.index_alias, "must_exist": True}})
+    def index_settings(self, index) -> dict:
+        self._writer_or_admin()
+        target = self._validate_managed_index(index)
+        value = self.request("GET", f"/{target}/_settings", timeout=self._lifecycle_timeout())
+        entry = value.get(index)
+        if not isinstance(entry, dict) or not isinstance(entry.get("settings"), dict):
+            raise SearchUnavailable("Elasticsearch returned incomplete index settings")
+        index_cfg = entry["settings"].get("index", {})
+        if not isinstance(index_cfg, dict):
+            raise SearchUnavailable("Elasticsearch returned invalid index settings")
+        return index_cfg
+
+    def ensure_writable(self, index) -> bool:
+        self._writer_or_admin()
+        self._validate_managed_index(index)
+        cfg = self.index_settings(index)
+        blocks = cfg.get("blocks") if isinstance(cfg.get("blocks"), dict) else {}
+
+        def _blocked(name):
+            return (
+                _is_truthy_setting(blocks.get(name))
+                or _is_truthy_setting(cfg.get(f"blocks.{name}"))
+                or _is_truthy_setting(cfg.get(f"index.blocks.{name}"))
+            )
+
+        if _blocked("read_only") or _blocked("read_only_allow_delete"):
+            raise SearchUnavailable(f"Elasticsearch index {index} has a read-only block")
+        if not _blocked("write"):
+            return False
+        self.update_settings({"blocks.write": None}, index=index)
+        return True
+
+    def clone_index(self, source, target, *, settings=None) -> dict:
+        self._writer_or_admin()
+        src = self._validate_managed_index(source)
+        dst = self._validate_managed_index(target)
+        if source == target:
+            raise ValueError("clone source and target must be distinct")
+        client_timeout = self._lifecycle_timeout()
+        try:
+            self.request("GET", f"/{dst}/_alias", timeout=client_timeout)
+        except SearchUnavailable as error:
+            if error.status_code != 404:
+                raise
+        else:
+            raise SearchUnavailable(f"clone target {target} already exists")
+
+        wait_s = max(1, int(min(20, client_timeout * 0.4)))
+        clone_settings = {
+            "index.number_of_replicas": 0,
+            "index.blocks.write": None,
+            "index.refresh_interval": "-1",
+            **(settings or {}),
+        }
+        clone_succeeded = False
+        clone_error = None
+        self.update_settings({"blocks.write": True}, index=source)
+        try:
+            value = self.request(
+                "POST",
+                f"/{src}/_clone/{dst}",
+                json={"settings": clone_settings},
+                params={"wait_for_active_shards": "1", "timeout": f"{wait_s}s", "master_timeout": f"{wait_s}s"},
+                timeout=client_timeout,
+            )
+            _ensure_shards_acknowledged(value, target, "clone")
+            clone_succeeded = True
+            return value
+        except BaseException as exc:
+            clone_error = exc
+            raise
+        finally:
+            try:
+                self.update_settings({"blocks.write": None}, index=source)
+            except BaseException as restore_exc:
+                if clone_error is None:
+                    if clone_succeeded:
+                        restore_exc.created_index = target
+                    raise
+                logger.warning("Failed to clear write block on %s after clone error: %s", source, restore_exc)
+
+    def create_index(self, index):
+        self._writer_or_admin()
+        target = self._validate_managed_index(index)
+        value = self.request(
+            "PUT",
+            f"/{target}",
+            json={"settings": INDEX_SETTINGS, "mappings": INDEX_MAPPING},
+            timeout=self._lifecycle_timeout(),
+        )
+        _ensure_shards_acknowledged(value, index, "creation")
+        return value
+
+    def activate(self, index, *, previous=None):
+        self._writer_or_admin()
+        self._validate_managed_index(index)
+        current = self.resolve_aliases()
+        for target in current:
+            self._validate_managed_index(target)
+        if previous is not None and current != [previous]:
+            raise SearchUnavailable("Elasticsearch alias changed before activation")
+        actions = [
+            {"remove": {"index": target, "alias": self.settings.index_alias, "must_exist": True}} for target in current
+        ]
         actions.append({"add": {"index": index, "alias": self.settings.index_alias}})
-        value = self.request("POST", "/_aliases", json={"actions": actions})
+        value = self.request(
+            "POST",
+            "/_aliases",
+            json={"actions": actions},
+            timeout=self._lifecycle_timeout(),
+        )
         if value.get("acknowledged") is not True or value.get("errors"):
             raise SearchUnavailable("Elasticsearch alias activation was not acknowledged")
         return value
 
     def delete_index(self, index):
-        self._admin()
-        value = self.request("GET", f"/{_index(index)}/_alias")
-        if set(value) != {index} or value[index].get("aliases") or index == self.settings.index_alias:
-            raise SearchUnavailable("refusing to delete an aliased/non-concrete index")
-        tasks = self.request("GET", "/_tasks", params={"detailed": "true"})
-        if any(
-            index in json.dumps(task)
-            for node in tasks.get("nodes", {}).values()
-            for task in node.get("tasks", {}).values()
+        self._writer_or_admin()
+        target = self._validate_managed_index(index)
+        timeout = self._lifecycle_timeout()
+        value = self.request("GET", f"/{target}/_alias", timeout=timeout)
+        if (
+            set(value) != {index}
+            or not isinstance(value[index], dict)
+            or value[index].get("aliases")
+            or index == self.settings.index_alias
         ):
-            raise SearchUnavailable("candidate has an active task")
-        return self.request("DELETE", f"/{_index(index)}")
+            raise SearchUnavailable("refusing to delete an aliased/non-concrete index")
+        recovery = self.request("GET", f"/{target}/_recovery", timeout=timeout)
+        if recovery:
+            entry = recovery.get(index)
+            if not isinstance(entry, dict):
+                raise SearchUnavailable("Elasticsearch returned incomplete recovery metadata")
+            shards = entry.get("shards", [])
+            if not isinstance(shards, list) or any(
+                not isinstance(shard, dict) or shard.get("stage") != "DONE" for shard in shards
+            ):
+                raise SearchUnavailable("candidate has an active recovery")
+        if self.settings.role == "admin":
+            tasks = self.request("GET", "/_tasks", params={"detailed": "true"}, timeout=timeout)
+            if any(
+                index in json.dumps(task)
+                for node in tasks.get("nodes", {}).values()
+                for task in node.get("tasks", {}).values()
+            ):
+                raise SearchUnavailable("candidate has an active task")
+        return self.request("DELETE", f"/{target}", timeout=timeout)
+
+    def _writer_or_admin(self):
+        if self.settings.role not in {"writer", "admin"}:
+            raise SearchUnavailable("index lifecycle requires writer or admin credentials")
 
     def _admin(self):
         if self.settings.role != "admin":

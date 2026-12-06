@@ -242,10 +242,10 @@ function KioskTypographyGate({ children }: { children: React.ReactNode }) {
   return children;
 }
 
-const FONT_SCALES: readonly { scale: CompanionFontScale; label: string }[] = [
-  { scale: 20, label: '标准 20px' },
-  { scale: 24, label: '大字 24px' },
-  { scale: 28, label: '特大 28px' },
+const FONT_SCALES: readonly { scale: CompanionFontScale; shortLabel: string; label: string }[] = [
+  { scale: 20, shortLabel: '标准', label: '标准 20px' },
+  { scale: 24, shortLabel: '大字', label: '大字 24px' },
+  { scale: 28, shortLabel: '特大', label: '特大 28px' },
 ];
 
 function CompanionChrome({
@@ -287,26 +287,29 @@ function CompanionChrome({
           <button
             type="button"
             className="companion-toolbar__btn companion-toolbar__btn--primary"
+            aria-label="切换棋类模式"
             aria-expanded={drawerOpen}
             onClick={() => setDrawerOpen(open => !open)}
           >
-            切换棋类模式
+            切换棋类<span className="companion-btn-ext">模式</span>
           </button>
           <span className="companion-toolbar__status">
-            当前：{modes.find(m => m.id === activeMode)?.label ?? (activeMode === 'idle' ? '桌面待机' : activeMode)}
+            <span className="companion-toolbar__status-label">当前：</span>
+            {modes.find(m => m.id === activeMode)?.label ?? (activeMode === 'idle' ? '桌面待机' : activeMode)}
             {wsConnected ? ' · 已同步' : ''}
           </span>
         </div>
         <div className="companion-toolbar__group companion-toolbar__fonts" role="group" aria-label="适老字号">
-          {FONT_SCALES.map(({ scale, label }) => (
+          {FONT_SCALES.map(({ scale, shortLabel, label }) => (
             <button
               key={scale}
               type="button"
               className="companion-toolbar__btn"
+              aria-label={label}
               aria-pressed={fontScale === scale}
               onClick={() => setFontScale(scale)}
             >
-              {label}
+              {shortLabel}<span className="companion-btn-ext"> {scale}px</span>
             </button>
           ))}
         </div>

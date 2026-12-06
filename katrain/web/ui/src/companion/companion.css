@@ -191,7 +191,7 @@
   position: static;
   width: 100%;
   height: auto;
-  min-height: calc(100dvh - 68px);
+  min-height: calc(100dvh - 58px);
   overflow: visible;
   display: flex;
   flex-direction: column;
@@ -199,12 +199,7 @@
 }
 
 :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-topbar {
-  position: static;
-  height: auto;
-  min-height: 60px;
-  padding: 10px 16px;
-  flex-wrap: wrap;
-  gap: 8px;
+  display: none;
 }
 
 :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-topbar__brand-zh {
@@ -884,15 +879,65 @@
   gap: 12px;
 }
 
-/* Phone portrait (390x844) */
+/* Phone portrait (390x844): all primary controls visible in one viewport without scroll */
 @media (max-width: 767px) {
+  :root[data-companion-mode='1'] .companion-toolbar {
+    flex-wrap: nowrap;
+    gap: 6px;
+    padding: 4px 8px;
+    min-height: 56px;
+  }
+
+  :root[data-companion-mode='1'] .companion-toolbar__group {
+    flex-wrap: nowrap;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  :root[data-companion-mode='1'] .companion-toolbar__status,
+  :root[data-companion-mode='1'] .companion-btn-ext {
+    display: none;
+  }
+
+  :root[data-companion-mode='1'] .companion-toolbar__btn {
+    padding: 4px 10px;
+    font-size: 16px;
+    white-space: nowrap;
+  }
+
+  :root[data-companion-mode='1'] .companion-toolbar__fonts,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .companion-toolbar__fonts {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    flex: 1 1 auto;
+    width: auto;
+    gap: 6px;
+  }
+
+  :root[data-companion-mode='1'] .companion-toolbar__fonts .companion-toolbar__btn,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .companion-toolbar__fonts .companion-toolbar__btn {
+    width: 100%;
+    min-width: 48px;
+    padding: 4px;
+    font-size: 16px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-engine-warmup,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-engine-warmup {
+    margin: 4px 8px 0;
+    padding: 3px 10px;
+    font-size: 12px;
+    line-height: 1.25;
+  }
+
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-content {
-    padding: 12px;
+    padding: 6px 8px 12px;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-layout-l1,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-layout-a {
     grid-template-columns: 1fr;
+    gap: 6px;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-cards,
@@ -901,31 +946,41 @@
     gap: 10px;
   }
 
-  :root[data-companion-mode='1'] .companion-toolbar__fonts,
-  :root[data-companion-mode='1'] .kiosk.kiosk--companion .companion-toolbar__fonts {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    width: 100%;
-    gap: 8px;
-  }
-
-  :root[data-companion-mode='1'] .companion-toolbar__fonts .companion-toolbar__btn,
-  :root[data-companion-mode='1'] .kiosk.kiosk--companion .companion-toolbar__fonts .companion-toolbar__btn {
-    width: 100%;
-    min-width: 0;
-    padding: 8px 4px;
-    font-size: 16px;
-  }
-
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-board {
-    --companion-board-ruler: 22px;
-    width: min(100%, calc(100vw - 24px));
-    height: min(100vw - 24px, 680px);
+    --companion-board-ruler: 20px;
+    width: min(100%, calc(100vw - 34px), 356px);
+    height: min(100%, calc(100vw - 34px), 356px);
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-rail {
+    gap: 6px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-rail > .ai-player-cards,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-rail > .kiosk-player-pair {
+    order: 1;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-rail > .kiosk-actions,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-rail > .engine-button-cluster {
+    order: 2;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-rail > .gtoggles {
+    order: 3;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-rail > .kiosk-pagebar {
+    order: 4;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-rail > .kiosk-fold {
+    order: 5;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-player-pair {
-    grid-template-columns: 1fr;
-    gap: 10px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion :is(.ai-setup-redesign, .local-setup-redesign) .su-row {
@@ -936,60 +991,132 @@
     grid-template-columns: 1fr;
   }
 
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-player-pair > .kiosk-player-card,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .ai-player-card,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-player-card:first-child,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-player-card:last-child,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card:first-child,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card:last-child {
-    padding-left: 12px;
-    padding-right: 12px;
+    padding: 6px 8px;
+    gap: 2px;
+    border-radius: 10px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card__name {
+    min-height: 22px;
+    gap: 4px 6px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card .disc {
+    width: 18px;
+    height: 18px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card h4 {
+    font-size: 16px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-player-rank {
+    font-size: 13px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card .clock b,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card .clock--untimed span {
+    font-size: 17px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card .clock span,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card .clock--untimed b,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ai-player-card__foot {
+    font-size: 13px;
+    line-height: 1.2;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-actions,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-actions {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-actions button,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-actions button {
     width: 100%;
     min-width: 0;
-    height: auto;
-    min-height: 52px;
-    padding: 10px 8px;
-    white-space: normal;
-    line-height: 1.25;
+    height: 48px;
+    min-height: 48px;
+    padding: 4px 2px;
+    gap: 3px;
+    font-size: 16px;
+    white-space: nowrap;
+    line-height: 1.1;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-actions .kiosk-icon {
+    width: 16px;
+    height: 16px;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .gtoggles,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .gtoggles {
-    display: grid;
-    grid-auto-flow: row;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    display: flex;
+    flex-wrap: nowrap;
     height: auto;
-    gap: 8px;
+    min-height: 48px;
+    gap: 6px;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .gtoggles button,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .gtoggles button {
-    width: 100%;
-    min-width: 0;
-    height: auto;
+    width: auto;
+    flex: 0 0 auto;
+    min-width: 82px;
+    height: 48px;
     min-height: 48px;
-    padding: 8px 10px;
-    white-space: normal;
-    line-height: 1.25;
+    padding: 4px 10px;
+    gap: 4px;
+    font-size: 16px;
+    white-space: nowrap;
+    line-height: 1.1;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .ghint,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .gtoggles .ghint,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .ghint,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .gtoggles .ghint {
-    grid-column: 1 / -1;
-    width: 100%;
-    justify-content: flex-start;
-    white-space: normal;
-    line-height: 1.35;
+    flex: 1 1 0;
+    width: auto;
+    text-align: right;
+    justify-content: flex-end;
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    line-height: 1.2;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-pagebar {
+    flex-wrap: nowrap;
+    min-height: 48px;
+    gap: 8px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-pagebar__back {
+    min-height: 48px;
+    height: 48px;
+    min-width: 104px;
+    padding: 4px 10px;
+    font-size: 16px;
+    white-space: nowrap;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-pagebar__title {
+    font-size: 18px;
+    line-height: 1.15;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-pagebar__sub {
+    font-size: 12px;
+    line-height: 1.2;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .engine-button-cluster .items {
@@ -997,15 +1124,63 @@
   }
 }
 
-/* iPad landscape (1024x768) */
+/* iPad landscape (1024x768): entire board + right-rail controls visible in one viewport */
 @media (min-width: 768px) and (max-width: 1199px) {
+  :root[data-companion-mode='1'] .companion-toolbar {
+    padding: 6px 14px;
+    min-height: 58px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-engine-warmup,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-engine-warmup {
+    margin: 4px 14px 0;
+    padding: 4px 12px;
+    font-size: 14px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-content {
+    padding: 8px 14px 12px;
+  }
+
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-layout-l1 {
     grid-template-columns: 280px 1fr;
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-layout-a {
-    grid-template-columns: minmax(360px, min(56vw, calc(100dvh - 180px))) 1fr;
+    grid-template-columns: minmax(420px, min(52vw, calc(100dvh - 115px))) 1fr;
+    gap: 14px;
     align-items: start;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-rail {
+    gap: 8px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-pagebar {
+    flex-wrap: nowrap;
+    min-height: 48px;
+    gap: 10px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-pagebar__title {
+    font-size: clamp(20px, 2.4vw, var(--companion-fs-title));
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-player-pair > .kiosk-player-card,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .ai-player-card {
+    padding: 8px 10px;
+    gap: 4px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-fold[data-fold='eval'] {
+    --eval-graph-h: 76px;
+    min-height: 110px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-fold .kiosk-fold__head {
+    min-height: 36px;
+    padding: 4px 10px;
+    font-size: clamp(16px, 1.9vw, var(--companion-fs-base));
   }
 
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-cards,
@@ -1014,9 +1189,33 @@
     gap: 12px;
   }
 
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .gtoggles,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .gtoggles {
+    flex-wrap: nowrap;
+    min-height: 48px;
+    gap: 8px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .gtoggles button,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .gtoggles button {
+    min-width: 92px;
+    padding: 6px 12px;
+    font-size: clamp(18px, 2vw, var(--companion-fs-base));
+    white-space: nowrap;
+  }
+
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-actions,
   :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-actions {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-actions button,
+  :root[data-companion-mode='1'] .kiosk.kiosk--companion .kiosk-screen .kiosk-rail:has(> .ai-player-cards) .kiosk-actions button {
+    min-height: 48px;
+    padding: 6px 4px;
+    font-size: clamp(17px, 1.8vw, var(--companion-fs-base));
+    white-space: nowrap;
   }
 }
 

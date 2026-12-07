@@ -21,6 +21,16 @@ from katrain.vision.camera import (
 )
 from katrain.vision.geometry_lock import save_geometry_lock
 from katrain.vision.calibration_stability import CalibrationStabilityGate, check_grid_lighting
+from katrain.vision.exposure_suppression import (
+    ExposureMetrics,
+    ExposureSuppressionPlanner,
+    SuppressionResult,
+    WHOLE_CLIP_TARGET_MAX,
+    classify_suppression_metrics,
+    hard_gates_pass,
+    is_in_convergence_band,
+    needs_suppression,
+)
 from katrain.vision.led_geometry_calibrator import (
     CalibrationInterrupted,
     FivePointLedGeometryCalibrator,
@@ -114,6 +124,9 @@ class GeometryCalibrationService:
     # control-completion deadline. None means pending, not a failed driver readback.
     EXPOSURE_CONTROL_VERIFY_TIMEOUT_S = 30.0
     EXPOSURE_CONTROL_VERIFY_POLL_S = 0.05
+    EXPOSURE_CLIP_TARGET_MAX = WHOLE_CLIP_TARGET_MAX
+    EXPOSURE_SUPPRESS_SETTLE_MS = 250.0
+    EXPOSURE_SUPPRESS_TIMEOUT_S = 10.0
 
     def __init__(
         self,
@@ -176,6 +189,8 @@ class GeometryCalibrationService:
         self._detected_anchors = []
         self._stability_last_seq = -1
         self._stability_last_ts = 0.0
+        self._suppressed_exposure: float | None = None
+        self._whole_suppression_exhausted: bool = False
         self._drift_monitor = None
         self._drift_stop = threading.Event()
         # 外框重定位(V1)。selector 懒建(_get_selector);_relocating 是「正在重定位」的互斥标志,
@@ -552,7 +567,7 @@ class GeometryCalibrationService:
         else:
             request(auto_exposure=CAMERA_AUTO_EXPOSURE_OFF)
 
-    def _converge_exposure(self, *, force_auto: bool = False) -> None:
+    def _converge_exposure(self, *, force_auto: bool = False, quad=None) -> None:
         """标定开始前把曝光收敛一次。无几何锁时,这是**唯一**会去动曝光的地方。
 
         根因(spec §2.1 + 终审 F1):CameraHub 在 open() 时关掉硬件 AE,而软件 AE 只在
@@ -585,10 +600,57 @@ class GeometryCalibrationService:
         request = getattr(self.capture, "request_controls", None)
         if grab is None or request is None or self._cancel_event.is_set():
             return  # 没有运行时控制的相机(macOS 上 UVC 写入被静默拒绝):没什么可收敛的
-        stats = self._measure_exposure(grab)
+        if force_auto:
+            self._suppressed_exposure = None
+            self._whole_suppression_exhausted = False
+        metrics = self._measure_exposure_metrics(grab, quad=quad)
         if self._cancel_event.is_set():
             raise CalibrationCancelled("calibration cancelled while measuring exposure")
-        if stats is None or (self._in_target_band(stats) and not force_auto):
+
+        if not force_auto and self._suppressed_exposure is not None:
+            if metrics is not None and needs_suppression(metrics):
+                res = self._suppress_overexposure(grab, request, initial_metrics=metrics, quad=quad)
+                if quad is None and not res.succeeded:
+                    self._whole_suppression_exhausted = True
+                return
+            if metrics is not None and hard_gates_pass(metrics):
+                try:
+                    self._verify_manual_exposure_lock()
+                except RuntimeError:
+                    reapplied_metrics, verified_ok = self._apply_manual_exposure_step(
+                        grab, request, self._suppressed_exposure, quad=quad
+                    )
+                    if verified_ok:
+                        metrics = reapplied_metrics
+                        if metrics is None:
+                            self._suppressed_exposure = None
+                        elif needs_suppression(metrics):
+                            res = self._suppress_overexposure(grab, request, initial_metrics=metrics, quad=quad)
+                            if quad is None and not res.succeeded:
+                                self._whole_suppression_exhausted = True
+                            return
+                        elif not hard_gates_pass(metrics):
+                            self._suppressed_exposure = None
+                    else:
+                        self._suppressed_exposure = None
+                        _, recovered_ok, _ = self._recover_clean_manual_controls(grab, request, None, quad=quad)
+                        if not recovered_ok:
+                            raise RuntimeError("manual exposure lock readback failed")
+                if self._suppressed_exposure is not None and metrics is not None and hard_gates_pass(metrics):
+                    logger.info(
+                        "geometry exposure keep-suppressed: exposure=%.1f median=%.0f clip=%.3f "
+                        "board_median=%s board_clip=%s",
+                        self._suppressed_exposure,
+                        metrics.whole_median,
+                        metrics.whole_clip_frac,
+                        None if metrics.board_median is None else round(metrics.board_median),
+                        None if metrics.board_clip_frac is None else f"{metrics.board_clip_frac:.3f}",
+                    )
+                    return
+            else:
+                self._suppressed_exposure = None
+
+        if metrics is None or (self._metrics_in_band(metrics) and not force_auto):
             # 亮度合格不代表曝光已经锁住。标定的 lit-dark 差分要求两帧使用同一曝光，
             # 所以这条短路也必须切到手动并验证驱动读回，而不是直接进入锚点循环。
             self._lock_preconverged_exposure(request)
@@ -596,14 +658,15 @@ class GeometryCalibrationService:
             settled = self._wait_for_manual_exposure_readback(grab, requested_after=requested_after)
             logger.info(
                 "geometry exposure lock: median %s -> manual verified, median now %s",
-                None if stats is None else round(stats["median"]),
+                None if metrics is None else round(metrics.whole_median),
                 None if settled is None else round(settled["median"]),
             )
+            self._suppress_settled_if_needed(grab, request, settled, quad=quad)
             return
         logger.info(
             "geometry exposure converge: start median=%.0f clip=%.3f -> hardware AE",
-            stats["median"],
-            stats["clip_frac"],
+            metrics.whole_median,
+            metrics.whole_clip_frac,
         )
         request(auto_exposure=CAMERA_AUTO_EXPOSURE_ON)
         deadline = time.monotonic() + self.EXPOSURE_CONVERGE_TIMEOUT_S
@@ -611,6 +674,7 @@ class GeometryCalibrationService:
         # 这样日志里那个 outcome 说的就是**真的从哪条路出去的**,不是推出来的。
         outcome = "max_steps"
         steps = 0
+        last_stats = {"median": metrics.whole_median, "clip_frac": metrics.whole_clip_frac}
         try:
             for _step in range(self.EXPOSURE_CONVERGE_MAX_STEPS):
                 if self._cancel_event.wait(self.EXPOSURE_CONVERGE_POLL_S):
@@ -620,13 +684,15 @@ class GeometryCalibrationService:
                     outcome = "timeout"
                     break
                 steps += 1
-                stats = self._measure_exposure(grab)
+                step_metrics = self._measure_exposure_metrics(grab, quad=quad)
                 if self._cancel_event.is_set():
                     raise CalibrationCancelled("calibration cancelled while measuring exposure")
-                if stats is None:
+                if step_metrics is None:
+                    last_stats = None
                     outcome = "no_frame"
                     break
-                if self._in_target_band(stats):
+                last_stats = {"median": step_metrics.whole_median, "clip_frac": step_metrics.whole_clip_frac}
+                if self._metrics_in_band(step_metrics):
                     outcome = "converged"
                     break
         finally:
@@ -656,7 +722,7 @@ class GeometryCalibrationService:
         emit(
             "geometry exposure converge: median %s -> manual, median now %s "
             "(in_band=%s steps=%d/%d outcome=%s capped=%s)",
-            None if stats is None else round(stats["median"]),
+            None if last_stats is None else round(last_stats["median"]),
             None if settled is None else round(settled["median"]),
             None if settled is None else self._in_target_band(settled),
             steps,
@@ -664,14 +730,31 @@ class GeometryCalibrationService:
             outcome,
             capped,
         )
+        self._suppress_settled_if_needed(grab, request, settled, quad=quad)
+
+    def _suppress_settled_if_needed(self, grab, request, settled: dict | None, *, quad=None) -> None:
+        if settled is None:
+            return
+        settled_metrics = (
+            ExposureMetrics(settled["median"], settled["clip_frac"])
+            if quad is None
+            else self._measure_exposure_metrics(grab, quad=quad)
+        )
+        if settled_metrics is not None and needs_suppression(settled_metrics):
+            res = self._suppress_overexposure(grab, request, initial_metrics=settled_metrics, quad=quad)
+            if quad is None and not res.succeeded:
+                self._whole_suppression_exhausted = True
+
+    def _manual_controls_verified(self) -> bool:
+        mode = self._finite_control_readback(getattr(self.capture, "current_auto_exposure", None))
+        return bool(
+            getattr(self.capture, "controls_effective", None) is True
+            and mode is not None
+            and _auto_exposure_readback_matches(CAMERA_AUTO_EXPOSURE_MANUAL, mode)
+        )
 
     def _verify_manual_exposure_lock(self) -> None:
-        mode = self._finite_control_readback(getattr(self.capture, "current_auto_exposure", None))
-        if (
-            getattr(self.capture, "controls_effective", None) is not True
-            or mode is None
-            or not _auto_exposure_readback_matches(CAMERA_AUTO_EXPOSURE_MANUAL, mode)
-        ):
+        if not self._manual_controls_verified():
             raise RuntimeError("manual exposure lock readback failed")
 
     def _wait_for_manual_exposure_readback(self, grab, *, requested_after: float) -> dict | None:
@@ -728,6 +811,36 @@ class GeometryCalibrationService:
         return settled, False
 
     @staticmethod
+    def _grab_frame(grab, *, after_ts: float | None = None, settle_ms: float = 0.0):
+        if after_ts is not None:
+            try:
+                return grab(after_ts=after_ts, settle_ms=settle_ms)
+            except TypeError:
+                return grab(settle_ms=settle_ms)
+        return grab(settle_ms=settle_ms)
+
+    @staticmethod
+    def _metrics_from_frame(frame, *, quad=None) -> ExposureMetrics:
+        whole = check_frame_exposure(frame)[2]
+        if quad is not None:
+            board = check_grid_lighting(frame, quad)[1]
+            return ExposureMetrics(
+                whole_median=whole["median"],
+                whole_clip_frac=whole["clip_frac"],
+                board_median=board["board_median"],
+                board_clip_frac=board["board_clip_frac"],
+            )
+        return ExposureMetrics(whole_median=whole["median"], whole_clip_frac=whole["clip_frac"])
+
+    def _measure_exposure_metrics(
+        self, grab, *, quad=None, after_ts: float | None = None, settle_ms: float = 0.0
+    ) -> ExposureMetrics | None:
+        frame, _seq, _ts = self._grab_frame(grab, after_ts=after_ts, settle_ms=settle_ms)
+        if frame is None:
+            return None
+        return self._metrics_from_frame(frame, quad=quad)
+
+    @staticmethod
     def _measure_exposure(grab) -> dict | None:
         """整帧统计复用曝光闸那一套(check_frame_exposure),不另起炉灶。"""
         frame, _seq, _ts = grab(settle_ms=0.0)
@@ -736,7 +849,239 @@ class GeometryCalibrationService:
         return check_frame_exposure(frame)[2]
 
     def _in_target_band(self, stats: dict) -> bool:
-        return self.EXPOSURE_TARGET_LO <= stats["median"] <= self.EXPOSURE_TARGET_HI
+        return (
+            self.EXPOSURE_TARGET_LO <= stats["median"] <= self.EXPOSURE_TARGET_HI
+            and stats["clip_frac"] < self.EXPOSURE_CLIP_TARGET_MAX
+        )
+
+    def _metrics_in_band(self, metrics: ExposureMetrics) -> bool:
+        if metrics.board_median is not None:
+            return is_in_convergence_band(metrics)
+        return self._in_target_band({"median": metrics.whole_median, "clip_frac": metrics.whole_clip_frac})
+
+    def _apply_manual_exposure_step(
+        self, grab, request, exposure: float, *, quad=None
+    ) -> tuple[ExposureMetrics | None, bool]:
+        if self._cancel_event.is_set():
+            raise CalibrationCancelled("calibration cancelled before applying manual exposure")
+        req_ts = time.monotonic()
+        request(auto_exposure=CAMERA_AUTO_EXPOSURE_MANUAL, exposure=float(exposure))
+        frame, _seq, _ts = self._grab_frame(grab, after_ts=req_ts, settle_ms=self.EXPOSURE_SUPPRESS_SETTLE_MS)
+        if self._cancel_event.is_set():
+            raise CalibrationCancelled("calibration cancelled while applying manual exposure")
+        if getattr(self.capture, "controls_effective", None) is None:
+            deadline = req_ts + min(self.EXPOSURE_CONTROL_VERIFY_TIMEOUT_S, 3.0)
+            while getattr(self.capture, "controls_effective", None) is None and time.monotonic() < deadline:
+                if self._cancel_event.is_set():
+                    raise CalibrationCancelled("calibration cancelled while verifying manual exposure")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if self._cancel_event.wait(min(self.EXPOSURE_CONTROL_VERIFY_POLL_S, remaining)):
+                    raise CalibrationCancelled("calibration cancelled while verifying manual exposure")
+            if self._cancel_event.is_set():
+                raise CalibrationCancelled("calibration cancelled while verifying manual exposure")
+            if getattr(self.capture, "controls_effective", None) is True:
+                frame, _seq, _ts = self._grab_frame(
+                    grab, after_ts=time.monotonic(), settle_ms=self.EXPOSURE_SUPPRESS_SETTLE_MS
+                )
+                if self._cancel_event.is_set():
+                    raise CalibrationCancelled("calibration cancelled after manual exposure settled")
+        verified_ok = self._manual_controls_verified()
+        return (self._metrics_from_frame(frame, quad=quad) if frame is not None else None, verified_ok)
+
+    def _recover_clean_manual_controls(
+        self, grab, request, fallback_exposure: float | None, *, quad=None
+    ) -> tuple[ExposureMetrics | None, bool, float | None]:
+        if fallback_exposure is not None:
+            metrics, verified_ok = self._apply_manual_exposure_step(grab, request, fallback_exposure, quad=quad)
+            if verified_ok:
+                return metrics, True, fallback_exposure
+        self._lock_preconverged_exposure(request)
+        _settled, completed = self._wait_for_exposure_controls(grab, cancellable=True)
+        ok = bool(completed and self._manual_controls_verified())
+        return None, ok, None
+
+    def _abort_rejected_suppression_step(
+        self,
+        grab,
+        request,
+        *,
+        rejected_exposure: float,
+        fallback_exposure: float | None,
+        steps: int,
+        initial_metrics: ExposureMetrics,
+        last_metrics: ExposureMetrics | None,
+        quad=None,
+    ) -> SuppressionResult:
+        restored_metrics, recovered_ok, restored_exp = self._recover_clean_manual_controls(
+            grab, request, fallback_exposure, quad=quad
+        )
+        if not recovered_ok:
+            self._suppressed_exposure = None
+            raise RuntimeError("manual exposure lock readback failed")
+        self._suppressed_exposure = (
+            restored_exp
+            if (restored_exp is not None and restored_metrics is not None and hard_gates_pass(restored_metrics))
+            else None
+        )
+        logger.warning(
+            "geometry exposure suppress aborted: step exposure=%.1f rejected; restored=%s",
+            rejected_exposure,
+            restored_exp,
+        )
+        return SuppressionResult(
+            False,
+            "controls_rejected",
+            restored_exp,
+            steps,
+            initial_metrics,
+            restored_metrics or last_metrics,
+        )
+
+    def _suppress_overexposure(
+        self, grab, request, *, initial_metrics: ExposureMetrics, quad=None
+    ) -> SuppressionResult:
+        if self._cancel_event.is_set():
+            raise CalibrationCancelled("calibration cancelled before exposure suppression")
+        if not needs_suppression(initial_metrics):
+            ok = hard_gates_pass(initial_metrics)
+            return SuppressionResult(
+                ok,
+                "already_ok" if ok else "not_overexposed",
+                self._suppressed_exposure,
+                0,
+                initial_metrics,
+                initial_metrics,
+            )
+
+        planner = ExposureSuppressionPlanner()
+        deadline = time.monotonic() + self.EXPOSURE_SUPPRESS_TIMEOUT_S
+        steps = 0
+        current_applied = self._suppressed_exposure
+        last_verified = self._suppressed_exposure
+        last_over_verified: float | None = None
+        last_metrics: ExposureMetrics | None = None
+        reason = "exhausted"
+
+        while True:
+            if self._cancel_event.is_set():
+                raise CalibrationCancelled("calibration cancelled during exposure suppression")
+            candidate = planner.next_exposure()
+            if candidate is None:
+                break
+            if time.monotonic() >= deadline:
+                reason = "timeout"
+                break
+            steps += 1
+            metrics, verified_ok = self._apply_manual_exposure_step(grab, request, candidate, quad=quad)
+            if not verified_ok:
+                fallback = (
+                    planner.best_exposure
+                    if (planner.best_exposure is not None and planner.best_exposure != candidate)
+                    else (last_verified if last_verified != candidate else None)
+                )
+                return self._abort_rejected_suppression_step(
+                    grab,
+                    request,
+                    rejected_exposure=candidate,
+                    fallback_exposure=fallback,
+                    steps=steps,
+                    initial_metrics=initial_metrics,
+                    last_metrics=last_metrics,
+                    quad=quad,
+                )
+            current_applied = candidate
+            last_verified = candidate
+            if metrics is None:
+                reason = "no_frames"
+                break
+            last_metrics = metrics
+            if classify_suppression_metrics(metrics) == "over":
+                last_over_verified = candidate
+            status = planner.observe(candidate, metrics)
+            if status in ("accepted", "exhausted"):
+                break
+
+        if planner.best_exposure is not None:
+            target_best = planner.best_exposure
+            if current_applied != target_best:
+                final_metrics, final_ok = self._apply_manual_exposure_step(grab, request, target_best, quad=quad)
+                if not final_ok:
+                    fallback = last_verified if last_verified != target_best else None
+                    return self._abort_rejected_suppression_step(
+                        grab,
+                        request,
+                        rejected_exposure=target_best,
+                        fallback_exposure=fallback,
+                        steps=steps,
+                        initial_metrics=initial_metrics,
+                        last_metrics=last_metrics,
+                        quad=quad,
+                    )
+            else:
+                final_metrics = last_metrics
+            valid = final_metrics is not None and hard_gates_pass(final_metrics)
+            applied = target_best if valid else None
+            self._suppressed_exposure = applied
+            final_reason = (
+                "accepted"
+                if planner.accepted and valid
+                else ("best_valid" if valid else ("no_frames" if final_metrics is None else reason))
+            )
+        else:
+            if (
+                last_metrics is not None
+                and classify_suppression_metrics(last_metrics) == "under"
+                and last_over_verified is not None
+                and current_applied != last_over_verified
+            ):
+                restored_metrics, ok = self._apply_manual_exposure_step(grab, request, last_over_verified, quad=quad)
+                if not ok:
+                    return self._abort_rejected_suppression_step(
+                        grab,
+                        request,
+                        rejected_exposure=last_over_verified,
+                        fallback_exposure=None,
+                        steps=steps,
+                        initial_metrics=initial_metrics,
+                        last_metrics=last_metrics,
+                        quad=quad,
+                    )
+                last_metrics = restored_metrics or last_metrics
+            self._suppressed_exposure = None
+            valid = False
+            final_metrics = last_metrics
+            final_reason = reason
+            applied = None
+
+        emit = logger.info if valid else logger.warning
+        emit(
+            "geometry exposure suppress: quad=%s start=(%.0f,%.3f,%s,%s) -> exposure=%s final=(%s,%s,%s,%s) "
+            "(ok=%s steps=%d reason=%s)",
+            quad is not None,
+            initial_metrics.whole_median,
+            initial_metrics.whole_clip_frac,
+            None if initial_metrics.board_median is None else round(initial_metrics.board_median),
+            None if initial_metrics.board_clip_frac is None else f"{initial_metrics.board_clip_frac:.3f}",
+            None if applied is None else f"{applied:.1f}",
+            None if final_metrics is None else round(final_metrics.whole_median),
+            None if final_metrics is None else f"{final_metrics.whole_clip_frac:.3f}",
+            (
+                None
+                if (final_metrics is None or final_metrics.board_median is None)
+                else round(final_metrics.board_median)
+            ),
+            (
+                None
+                if (final_metrics is None or final_metrics.board_clip_frac is None)
+                else f"{final_metrics.board_clip_frac:.3f}"
+            ),
+            valid,
+            steps,
+            final_reason,
+        )
+        return SuppressionResult(valid, final_reason, applied, steps, initial_metrics, final_metrics)
 
     @staticmethod
     def _finite_control_readback(value) -> float | None:
@@ -868,13 +1213,60 @@ class GeometryCalibrationService:
         self._stability_last_seq, self._stability_last_ts = seq, ts
         return frame
 
-    def _wait_lighting(self, reason: str, gate: CalibrationStabilityGate) -> None:
+    def _wait_lighting(self, reason: str, gate: CalibrationStabilityGate, *, allow_auto_suppress: bool = False) -> None:
         gate.reset()
         if self._cancel_event.is_set():
             raise CalibrationCancelled("calibration cancelled before lighting recheck")
         cleared = self.led.clear(strict=True)
         if not cleared.get("ok"):
             raise RuntimeError("led_clear_failed")
+        if (
+            allow_auto_suppress
+            and reason == "frame_overexposed"
+            and callable(getattr(self.capture, "request_controls", None))
+            and callable(getattr(self.capture, "grab_fresh", None))
+        ):
+            frame = self._grab_stability_frame(
+                gate,
+                after_ts=max(time.monotonic(), cleared["shown_at"]),
+                settle_ms=0.0,
+            )
+            gate.observe(frame)
+            quad = gate.quad if gate.grid_visible else None
+            metrics = self._metrics_from_frame(frame, quad=quad)
+            ran_suppress = False
+            res = None
+            if needs_suppression(metrics):
+                ran_suppress = True
+                res = self._suppress_overexposure(
+                    self.capture.grab_fresh,
+                    self.capture.request_controls,
+                    initial_metrics=metrics,
+                    quad=quad,
+                )
+                if quad is None and not res.succeeded:
+                    self._whole_suppression_exhausted = True
+                if res.reason == "no_frames":
+                    raise RuntimeError("no_frames")
+            if not ran_suppress or res.succeeded:
+                verify = self._grab_stability_frame(
+                    gate,
+                    after_ts=max(time.monotonic(), self._stability_last_ts),
+                    settle_ms=0.0,
+                )
+                whole_ok, whole_reason, _ = check_frame_exposure(verify)
+                gate.observe(verify)
+                issue, _stats = check_grid_lighting(verify, gate.quad) if gate.grid_visible else (None, {})
+                if whole_ok and gate.grid_visible and issue is None:
+                    logger.info(
+                        "geometry lighting auto-recovered via suppression (ran=%s exposure=%s)",
+                        ran_suppress,
+                        None if res is None else res.applied_exposure,
+                    )
+                    gate.reset()
+                    return
+                reason = (whole_reason if not whole_ok else issue) or reason
+            gate.reset()
         while not self._cancel_event.is_set():
             with self._lock:
                 self._status["phase"] = "lighting_paused"
@@ -883,7 +1275,7 @@ class GeometryCalibrationService:
             if not self._lighting_recheck.is_set() or self._cancel_event.is_set():
                 continue
             self._lighting_recheck.clear()
-            self._converge_exposure(force_auto=True)
+            self._converge_exposure(force_auto=True, quad=gate.quad if gate.grid_visible else None)
             gate.reset()
             frame = self._grab_stability_frame(
                 gate,
@@ -920,13 +1312,34 @@ class GeometryCalibrationService:
             gate.reset()
         last_logged = 0.0
         cutoff = max(time.monotonic(), cleared["shown_at"])
+        tried_whole = self._whole_suppression_exhausted
+        tried_board = False
         while not self._cancel_event.is_set():
             frame = self._grab_stability_frame(gate, after_ts=cutoff, settle_ms=120.0)
             cutoff = self._stability_last_ts
             whole_ok, whole_reason, _ = check_frame_exposure(frame)
             if not whole_ok:
+                if (
+                    whole_reason == "frame_overexposed"
+                    and not tried_whole
+                    and callable(getattr(self.capture, "request_controls", None))
+                ):
+                    tried_whole = True
+                    res = self._suppress_overexposure(
+                        self.capture.grab_fresh,
+                        self.capture.request_controls,
+                        initial_metrics=self._metrics_from_frame(frame),
+                    )
+                    if res.succeeded:
+                        gate.reset()
+                        cutoff = max(cutoff, self._stability_last_ts, time.monotonic())
+                        continue
+                    self._whole_suppression_exhausted = True
                 self._wait_lighting(whole_reason, gate)
                 gate.reset()
+                tried_whole = self._whole_suppression_exhausted
+                tried_board = False
+                cutoff = max(cutoff, self._stability_last_ts, time.monotonic())
                 continue
             ready, reason = gate.observe(frame)
             with self._lock:
@@ -949,8 +1362,27 @@ class GeometryCalibrationService:
                 continue
             issue, _stats = check_grid_lighting(frame, gate.quad) if gate.grid_visible else (None, {})
             if issue is not None:
+                if (
+                    issue == "frame_overexposed"
+                    and not tried_board
+                    and callable(getattr(self.capture, "request_controls", None))
+                ):
+                    tried_board = True
+                    res = self._suppress_overexposure(
+                        self.capture.grab_fresh,
+                        self.capture.request_controls,
+                        initial_metrics=self._metrics_from_frame(frame, quad=gate.quad),
+                        quad=gate.quad,
+                    )
+                    if res.succeeded:
+                        gate.reset()
+                        cutoff = max(cutoff, self._stability_last_ts, time.monotonic())
+                        continue
                 self._wait_lighting(issue, gate)
                 gate.reset()
+                tried_whole = self._whole_suppression_exhausted
+                tried_board = False
+                cutoff = max(cutoff, self._stability_last_ts, time.monotonic())
                 continue
             if gate.anchors_displaced():
                 # A stable new position cannot share LED points fitted at the old position.
@@ -997,6 +1429,8 @@ class GeometryCalibrationService:
                 raise LightingInterrupted(issue)
 
     def _run(self) -> None:
+        self._suppressed_exposure = None
+        self._whole_suppression_exhausted = False
         exposure_snapshot = self._snapshot_exposure_controls()
         committed = False
         try:
@@ -1039,7 +1473,7 @@ class GeometryCalibrationService:
                     before_capture=lambda phase, current, _total: self._wait_stable(gate, phase, current, reset=False),
                     frame_guard=lambda frame, dark: self._guard_live_frame(gate, frame, dark),
                     anchor_roi=lambda row, col: gate.anchor_roi(row, col),
-                    on_lighting=lambda reason: self._wait_lighting(reason, gate),
+                    on_lighting=lambda reason: self._wait_lighting(reason, gate, allow_auto_suppress=True),
                 )
                 if hasattr(calibrator, "configure_batch"):
                     calibrator.configure_batch(
@@ -1055,7 +1489,7 @@ class GeometryCalibrationService:
                 # A hand could have biased the first AE pass; meter once more on
                 # the now-visible empty board, then discard the exposure transition.
                 self._progress("converging_exposure", 0, 5)
-                self._converge_exposure()
+                self._converge_exposure(quad=gate.quad if gate is not None and gate.grid_visible else None)
                 self._wait_stable(gate, "dark_reference", 0)
             if self._cancel_if_requested():
                 return
@@ -1185,6 +1619,7 @@ class GeometryCalibrationService:
                     self._status["phase"] = "failed"
                     self._status["error"] = str(exc)
         finally:
+            self._suppressed_exposure = None
             if committed and self.restore_auto_exposure_on_success:
                 try:
                     self._restore_exposure_controls(CAMERA_AUTO_EXPOSURE_ON)

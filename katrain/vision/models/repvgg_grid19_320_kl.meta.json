@@ -1,0 +1,28 @@
+{
+  "format": "rknn_grid19",
+  "source": "go5_strat10g_repvgg_grid19_320",
+  "target_platform": "rk3562",
+  "imgsz": 320,
+  "input_format": "nhwc_uint8",
+  "input_channel_order": "RGB",
+  "grid_size": 19,
+  "margin_cells": 1.0,
+  "stone_side_norm": 0.05018939393939394,
+  "led_side_norm": 0.022462121212121213,
+  "output_names": [
+    "stone_logits",
+    "led_logits",
+    "stone_offset",
+    "hand_logits"
+  ],
+  "classes": [
+    "black",
+    "white",
+    "led_red",
+    "led_green"
+  ],
+  "includes_nms": false,
+  "decode": "host_grid19_softmax_offset",
+  "quantized": true,
+  "quantized_algorithm": "kl_divergence"
+}

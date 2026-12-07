@@ -18,6 +18,12 @@ import cv2
 import numpy as np
 
 from katrain.vision.inference.base import letterbox_preprocess
+from katrain.vision.inference.grid19_decode import (
+    DEFAULT_LED_SIDE_NORM,
+    DEFAULT_STONE_SIDE_NORM,
+    decode_grid19_heads,
+    is_grid19_meta,
+)
 from katrain.vision.inference.split_decode import decode_split_heads, is_split_meta
 from katrain.vision.stone_detector import Detection
 
@@ -39,6 +45,7 @@ class RknnBackend:
         self._last_scale: float = 1.0
         self._last_x_off: int = 0
         self._last_y_off: int = 0
+        self.last_hand_prob: float = 0.0
 
     # ------------------------------------------------------------------
     # Protocol implementation
@@ -135,6 +142,8 @@ class RknnBackend:
         if is_split_meta(self._meta):
             # Split-head model: 6 raw conv tensors decoded on the host.
             result = self._postprocess_split(outputs, confidence_threshold, iou_threshold)
+        elif is_grid19_meta(self._meta):
+            result = self._postprocess_grid19(outputs, orig_w, orig_h, confidence_threshold)
         else:
             result = self._postprocess(outputs[0], orig_w, orig_h, confidence_threshold, iou_threshold)
         # (pre, npu, post) ms of the last call, for the worker's per-frame trace (TRACE_FLAG).
@@ -147,6 +156,7 @@ class RknnBackend:
             self._rknn.release()
             self._rknn = None
         self._meta = {}
+        self.last_hand_prob = 0.0
 
     @property
     def is_loaded(self) -> bool:
@@ -170,10 +180,16 @@ class RknnBackend:
         in the metadata sidecar (default: ``nhwc_uint8``).
         """
         size = self.imgsz
-        resized, scale, x_off, y_off = letterbox_preprocess(image, size)
-        self._last_scale = scale
-        self._last_x_off = x_off
-        self._last_y_off = y_off
+        if is_grid19_meta(self._meta) and image.shape[0] == image.shape[1]:
+            resized = cv2.resize(image, (size, size), interpolation=cv2.INTER_LINEAR)
+            self._last_scale = size / image.shape[1]
+            self._last_x_off = 0
+            self._last_y_off = 0
+        else:
+            resized, scale, x_off, y_off = letterbox_preprocess(image, size)
+            self._last_scale = scale
+            self._last_x_off = x_off
+            self._last_y_off = y_off
 
         # BGR -> RGB when required by the model
         if self._meta.get("input_channel_order", "RGB") == "RGB":
@@ -221,6 +237,29 @@ class RknnBackend:
             x_off=self._last_x_off,
             y_off=self._last_y_off,
         )
+
+    def _postprocess_grid19(
+        self,
+        outputs: list[np.ndarray],
+        orig_w: int,
+        orig_h: int,
+        confidence_threshold: float,
+    ) -> list[Detection]:
+        """Decode Grid19 4-head outputs on the host."""
+        led_thr_raw = self._meta.get("led_confidence_threshold")
+        detections, hand_prob = decode_grid19_heads(
+            outputs,
+            orig_w=orig_w,
+            orig_h=orig_h,
+            confidence_threshold=confidence_threshold,
+            grid_size=int(self._meta.get("grid_size", 19)),
+            margin_cells=float(self._meta.get("margin_cells", 1.0)),
+            stone_side_norm=float(self._meta.get("stone_side_norm", DEFAULT_STONE_SIDE_NORM)),
+            led_side_norm=float(self._meta.get("led_side_norm", DEFAULT_LED_SIDE_NORM)),
+            led_confidence_threshold=(float(led_thr_raw) if led_thr_raw is not None else None),
+        )
+        self.last_hand_prob = hand_prob
+        return detections
 
     def _postprocess(
         self,

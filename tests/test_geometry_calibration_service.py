@@ -2988,8 +2988,9 @@ def test_exposure_convergence_is_bounded_when_the_camera_never_comes_back(caplog
     assert "calibrate" in events, "收敛失败之后必须继续跑标定,不能就地返回失败"
     assert service.status()["phase"] == "failed"
     # 字面上限(**故意**不拿被测常量当期望值,否则把上限改大这条断言会跟着变松,
-    # 就抓不到「压根没有上限」了)。当前预算是 1 次初测 + 20 次轮询 + 1 次交接后复测
-    # = 22;取 30 留点余量。抬 MAX_STEPS 时这个数要跟着人工确认一次,这是刻意的摩擦。
+    # 就抓不到「压根没有上限」了)。当前预算是 1 次初测 + 20 次硬件 AE 轮询 + 1 次交接后复测
+    # + 5 次向下曝光抑制阶梯探测 + 1 次 finally 恢复控制 = 28 <= 30。抬 MAX_STEPS 时
+    # 这个数要跟着人工确认一次,这是刻意的摩擦。
     assert capture.grab_calls <= 30, f"取帧次数没有封顶: {capture.grab_calls}"
 
     # 撞上限退出 = 带着**没收敛完的曝光**继续往下跑。这条路不该静默:级别必须是
@@ -3899,7 +3900,7 @@ class _SuppressibleOverexposureCapture(FakeCapture):
             frame = self.ae_frame_fn()
         else:
             frame = self.manual_frame_fn(self.current_exposure)
-        return frame.copy(), self.seq, self.ts
+        return (None if frame is None else frame.copy()), self.seq, self.ts
 
 
 def test_converge_triggers_software_suppression_when_hardware_ae_stays_overexposed(tmp_path, caplog):
@@ -4291,6 +4292,7 @@ def test_suppression_overshoot_restores_best_valid_step(tmp_path):
     assert cap_c.current_exposure == 100.0
     assert res_c.final_metrics is not None
     assert res_c.final_metrics.whole_median == pytest.approx(252.0)
+    svc_c.stop()
     # Subcase (d): fail_best_reapply=True cleanly restores verified manual mode via fallback
     cap_d = _SuppressibleOverexposureCapture(
         ae_frame_fn=lambda: np.full((64, 64, 3), 252, np.uint8),
@@ -4442,3 +4444,52 @@ def test_suppression_respects_cancel_event(tmp_path):
     assert capture.controls_effective is True
     assert not (tmp_path / "geometry.npz").exists()
     service.stop()
+
+
+@pytest.mark.parametrize("scope", ["whole", "board"])
+def test_wait_stable_suppression_no_frames_fails_without_lighting_pause(tmp_path, scope):
+    class LiveCalibrator:
+        def __init__(self, **_kwargs):
+            pass
+
+        def configure_live(self, **_kwargs):
+            pass
+
+        def calibrate(self):
+            raise AssertionError("must fail with no_frames before calibrate()")
+
+    ok_150 = np.full((360, 640, 3), 150, np.uint8)
+    over_254 = np.full((360, 640, 3), 254, np.uint8)
+    glare = _render_grid_frame(125, 242, 205, glare_patch=True)
+    ae_calls = [0]
+
+    def ae_frame():
+        ae_calls[0] += 1
+        if scope == "whole":
+            return ok_150 if ae_calls[0] <= 2 else over_254
+        return glare
+
+    capture = _SuppressibleOverexposureCapture(
+        ae_frame_fn=ae_frame,
+        manual_frame_fn=lambda _exp: None,
+    )
+    service = GeometryCalibrationService(
+        led=FakeLed(),
+        capture=capture,
+        save_path=tmp_path / "geometry.npz",
+        calibrator_factory=LiveCalibrator,
+    )
+    service.EXPOSURE_CONVERGE_POLL_S = 0.0
+
+    try:
+        service.start(trigger="manual", empty_confirmed=True)
+        deadline = time.monotonic() + 3.0
+        while service.status()["phase"] not in ("failed", "lighting_paused") and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if service.status()["phase"] == "failed":
+            assert service.wait(timeout=2) is True
+        status = service.status()
+        assert status["phase"] == "failed", status
+        assert status["error"] == "no_frames"
+    finally:
+        service.stop()

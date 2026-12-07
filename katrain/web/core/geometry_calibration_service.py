@@ -1330,6 +1330,8 @@ class GeometryCalibrationService:
                         self.capture.request_controls,
                         initial_metrics=self._metrics_from_frame(frame),
                     )
+                    if res.reason == "no_frames":
+                        raise RuntimeError("no_frames")
                     if res.succeeded:
                         gate.reset()
                         cutoff = max(cutoff, self._stability_last_ts, time.monotonic())
@@ -1374,6 +1376,8 @@ class GeometryCalibrationService:
                         initial_metrics=self._metrics_from_frame(frame, quad=gate.quad),
                         quad=gate.quad,
                     )
+                    if res.reason == "no_frames":
+                        raise RuntimeError("no_frames")
                     if res.succeeded:
                         gate.reset()
                         cutoff = max(cutoff, self._stability_last_ts, time.monotonic())

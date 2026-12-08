@@ -1,6 +1,8 @@
 {
   "format": "rknn_grid19",
-  "source": "go5_strat10g_repvgg_grid19_320",
+  "source": "go5_19g_repvgg_grid19_320",
+  "train_dataset": "go5_stratified_19g_20261208",
+  "calib_count": 60,
   "target_platform": "rk3562",
   "imgsz": 320,
   "input_format": "nhwc_uint8",

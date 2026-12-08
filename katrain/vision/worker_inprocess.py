@@ -742,7 +742,7 @@ class InProcessAdapter:
         logger.info("not-a-stone suppresses %s", ", ".join(f"({r},{c})" for r, c in hits))
         return effective
 
-    def _reference_check(self, board, gray, *, raw_observed=None, confidences=None):
+    def _reference_check(self, board, gray, *, raw_observed=None, confidences=None, raw_detections: list | None = None):
         """Historical evidence only applies where its label still matches authority.
 
         Repeated confidence-backed contradictions withdraw empty-label permission. An
@@ -793,7 +793,9 @@ class InProcessAdapter:
                     self._reference_conflict_attempted.update(conflict_cells)
                     source = self._reference_source
                     with self._time_reference_witness("conflict"):
-                        result = self._witness_reference(source, self._reference_target)
+                        result = self._call_witness_reference(
+                            source, self._reference_target, raw_detections=raw_detections
+                        )
                         if result is not None:
                             accepted = [False]
                             if self._commit_reference(source, lambda: accepted.__setitem__(0, True)) and accepted[0]:
@@ -988,6 +990,19 @@ class InProcessAdapter:
                 # and final owner gate. Always outside the LED lock; cooldown has no sleep.
                 logger.info("reference witness %s elapsed_ms=%.1f", kind, (time.perf_counter() - started) * 1000)
 
+    def _call_witness_reference(self, source, target, on_start=None, *, raw_detections: list | None = None):
+        """Invoke `_witness_reference` with cached unaveraged detections only if unpatched."""
+        if (
+            raw_detections is not None
+            and getattr(self._witness_reference, "__func__", None) is InProcessAdapter._witness_reference
+        ):
+            if on_start is None:
+                return self._witness_reference(source, target, detections=raw_detections)
+            return self._witness_reference(source, target, on_start, detections=raw_detections)
+        if on_start is None:
+            return self._witness_reference(source, target)
+        return self._witness_reference(source, target, on_start)
+
     def _witness_reference(self, source, target, on_start=None, *, detections: list | None = None):
         if source is None or not self._origin_current(source.metadata, source.lighting, source.geometry):
             return None
@@ -1062,7 +1077,7 @@ class InProcessAdapter:
         ok, conf, _ = self._witness_cell_unaveraged_detections(raw_warped, row, col, color, min_conf=min_conf)
         return ok, conf
 
-    def _maybe_capture_reference(self, board, observed, gray):
+    def _maybe_capture_reference(self, board, observed, gray, *, raw_detections: list | None = None):
         expected, target, source = self._expected_np, self._reference_target, self._reference_source
         if (
             self._ref_mode == "off"
@@ -1086,7 +1101,7 @@ class InProcessAdapter:
         now = time.monotonic()
         if self._reference is not None and self._reference_position == target and self._reference_live():
             if now - max(self._ref_taken_at, self._reference_refresh_attempt_at) >= REFERENCE_REFRESH_S:
-                self._refresh_reference(gray, now)
+                self._refresh_reference(gray, now, raw_detections=raw_detections)
             return
         attempt = self._reference_attempt
         if attempt is None or attempt.target != target or attempt.spent >= 2 or now < attempt.not_before:
@@ -1105,7 +1120,7 @@ class InProcessAdapter:
         adopted = False
         try:
             with self._time_reference_witness("ordinary"):
-                witnessed = self._witness_reference(source, target, started)
+                witnessed = self._call_witness_reference(source, target, started, raw_detections=raw_detections)
                 if witnessed is None or not np.array_equal(witnessed, expected):
                     self._reference_reason = "unaveraged witness mismatch"
                     return
@@ -1122,7 +1137,7 @@ class InProcessAdapter:
             if not adopted and attempt.spent > spent_before:
                 attempt.not_before = max(attempt.not_before, time.monotonic() + 1.0)
 
-    def _refresh_reference(self, gray, now):
+    def _refresh_reference(self, gray, now, *, raw_detections: list | None = None):
         source, target = self._reference_source, self._reference_target
         if (
             source is None
@@ -1138,7 +1153,7 @@ class InProcessAdapter:
 
         try:
             with self._time_reference_witness("refresh"):
-                witnessed = self._witness_reference(source, target, started)
+                witnessed = self._call_witness_reference(source, target, started, raw_detections=raw_detections)
                 if witnessed is None or not np.array_equal(witnessed, self._reference.board):
                     self._reference_reason = "refresh witness mismatch"
                     return
@@ -1178,13 +1193,7 @@ class InProcessAdapter:
 
         try:
             with self._time_reference_witness("candidate"):
-                if (
-                    raw_detections is not None
-                    and getattr(self._witness_reference, "__func__", None) is InProcessAdapter._witness_reference
-                ):
-                    witnessed = self._witness_reference(source, target, started, detections=raw_detections)
-                else:
-                    witnessed = self._witness_reference(source, target, started)
+                witnessed = self._call_witness_reference(source, target, started, raw_detections=raw_detections)
                 if witnessed is None or not np.array_equal(witnessed, board):
                     return
                 reference = ReferenceFrame(self._sampler_for(source.gray), source.gray, board)
@@ -1922,15 +1931,17 @@ class InProcessAdapter:
                     if ref_gray is not None:
                         self._last_ref_gray = ref_gray
                         self._consume_pending_denials(ref_gray)
-                    raw_warped = warped.copy()
+                    single_frame_unaveraged = isinstance(self._averager, FrameAverager) and self._averager.n <= 1
+                    raw_warped = warped if single_frame_unaveraged else warped.copy()
                     pure_warped = raw_warped if emit else None
                     exposure_ok = check_frame_exposure(raw_warped)[0] if self._geometry is not None else True
                     _t_enh = time.monotonic()
-                    warped = (
-                        self._averager.add(warped, ident=camera_seq)
-                        if observer is not None or self._local_confirmation_mode
-                        else self._averager.add(warped)
-                    )
+                    if not single_frame_unaveraged:
+                        warped = (
+                            self._averager.add(warped, ident=camera_seq)
+                            if observer is not None or self._local_confirmation_mode
+                            else self._averager.add(warped)
+                        )
                     if tr:
                         tr.mark("avg")
                     warped = enhance_for_inference(warped, self._enhance_mode)
@@ -1943,6 +1954,7 @@ class InProcessAdapter:
                         nms_detections, all_detections = self._detector.detect_observed(warped)
                     else:
                         all_detections = self._detector.detect(warped)
+                    raw_frame_detections = list(all_detections)
                     _infer_ms = (time.monotonic() - _t_inf) * 1000
                     # A stone's shadow boxed a second time (side light) is dropped before the keep/sustain split,
                     # so no consumer -- board assignment, the sustain tier, the ambiguous-move promoter -- sees it.
@@ -2051,14 +2063,30 @@ class InProcessAdapter:
                     denied_stable = self._mask_denied(stable_board, denied_cells)
                     denied_observation = self._mask_denied(raw_observation, denied_cells)
                     self._observe_candidate_board(denied_stable, denied_observation)
+                    current_raw_detections = (
+                        raw_frame_detections
+                        if (
+                            single_frame_unaveraged
+                            and self._reference_source is not None
+                            and ref_gray is not None
+                            and np.array_equal(ref_gray, self._reference_source.gray)
+                        )
+                        else None
+                    )
                     observed_board = self._reference_check(
                         denied_stable,
                         ref_gray,
                         raw_observed=raw_observation,
                         confidences=conf_map,
+                        raw_detections=current_raw_detections,
                     )
                     self._prune_suppressed_pending_illegal(observed_board)
-                    self._maybe_capture_reference(denied_stable, denied_observation, ref_gray)
+                    self._maybe_capture_reference(
+                        denied_stable,
+                        denied_observation,
+                        ref_gray,
+                        raw_detections=current_raw_detections,
+                    )
                     if self._local_confirmation_mode and self._local_bootstrap_state == "bootstrap":
                         if self._reference is not None:
                             self._local_bootstrap_state = "ready"
@@ -2090,7 +2118,11 @@ class InProcessAdapter:
                                 "raw": frame.copy(),
                                 "pure_warped": pure_warped,
                                 "input": warped.copy(),
-                                "contributors": tuple(getattr(self._averager, "contributors", ())),
+                                "contributors": (
+                                    (camera_seq,)
+                                    if single_frame_unaveraged
+                                    else tuple(getattr(self._averager, "contributors", ()))
+                                ),
                                 "nms": nms_detections,
                                 "filtered": [
                                     (d, "keep" if id(d) in kept else "sustain" if id(d) in held else "below")
@@ -2466,7 +2498,9 @@ class InProcessAdapter:
                                                 denied_stable,
                                                 denied_observation,
                                                 ref_gray,
-                                                raw_detections=raw_witness_detections,
+                                                raw_detections=(
+                                                    raw_witness_detections if should_witness else current_raw_detections
+                                                ),
                                             )
                                             if local_window.candidate is None:
                                                 local_window.candidate = confirmed
@@ -2489,7 +2523,11 @@ class InProcessAdapter:
                                                     denied_stable,
                                                     denied_observation,
                                                     ref_gray,
-                                                    raw_detections=raw_witness_detections,
+                                                    raw_detections=(
+                                                        raw_witness_detections
+                                                        if should_witness
+                                                        else current_raw_detections
+                                                    ),
                                                 )
                                                 self._emit_event(confirmed)
                                                 self._move_detector.force_sync(observed_board)

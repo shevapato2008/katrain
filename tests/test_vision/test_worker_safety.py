@@ -1906,3 +1906,266 @@ def test_session_backed_bind_keeps_claim_confirmed_move_gate(kind: str, caplog) 
 
     assert "claim_confirmed_move rejected (3,3)" in caplog.text
     assert svc.get_confirmed_move() is None
+
+
+def test_frame_average_one_bypasses_averager_add_and_skips_all_redundant_witnesses() -> None:
+    from katrain.vision.temporal import FrameAverager
+
+    cfg = VisionServiceConfig(
+        model_path="repvgg_grid19_320_kl.rknn",
+        reference_check="on",
+        auto_exposure="off",
+        capture_fps=100000,
+    ).to_worker_config()
+    assert cfg["frame_average"] == 1
+    assert cfg["move_confirm_fast_frames"] == 2
+    assert cfg["move_confirm_fast_confidence"] == 0.85
+    assert cfg["move_confirm_frames"] == 4
+    assert cfg["enhance"] == "off"
+
+    empty_frame = _board_frame()
+    stone_frame = _board_frame([(3, 3, BLACK)])
+    entries = [
+        (empty_frame, 1, 1, 1.0),
+        (empty_frame, 1, 2, 2.0),
+        (stone_frame, 1, 3, 3.0),
+        (stone_frame, 1, 4, 4.0),
+        (stone_frame, 1, 5, 5.0),
+    ]
+    cam = _DuplicateMetadataCamera(entries)
+    with patch("katrain.vision.worker_inprocess.StoneDetector"):
+        worker = InProcessAdapter(cfg, camera=cam, lighting_disabled=True)
+    cam.worker = worker
+    worker.needs_frames = lambda: True
+    worker._geometry = SimpleNamespace(points=None)
+    worker._active_extractor = lambda: BoardStateExtractor(CONFIG)
+    worker._motion_is_stable = MagicMock(return_value=True)
+    worker._maybe_send_preview = MagicMock()
+    worker._warp_frame = lambda img: (img, True)
+
+    x, y = _cell_centre(3, 3)
+
+    def detect(image):
+        return [_det(3, 3, 0, conf=0.92)] if float(image[y - 10 : y + 10, x - 10 : x + 10, 0].mean()) < 60 else []
+
+    worker._detector.detect.side_effect = detect
+
+    empty = _empty()
+    digest = hashlib.sha256(np.asarray(empty, dtype=np.int8, order="C").tobytes()).hexdigest()
+    worker.send_command(
+        WorkerCommand(
+            CommandType.BIND,
+            {
+                "binding_epoch": 1,
+                "source_nonce": "src",
+                "worker_generation": "wg",
+                "reference_candidate_enabled": True,
+            },
+        )
+    )
+    worker.send_command(
+        WorkerCommand(
+            CommandType.SET_EXPECTED_BOARD,
+            {
+                "board": empty.tolist(),
+                "binding_epoch": 1,
+                "expected_revision": 1,
+                "expected_node_id": 10,
+                "source_nonce": "src",
+                "worker_generation": "wg",
+                "board_digest": digest,
+            },
+        )
+    )
+    worker._drain_commands()
+    worker._sync.confirm_pose_lock()
+
+    orig_add = FrameAverager.add
+    with patch.object(FrameAverager, "add", autospec=True, side_effect=orig_add) as add_spy:
+        worker._running = True
+        worker._loop()
+
+    assert add_spy.call_count == 0
+    assert worker._detector.detect.call_count == 5
+    assert worker._reference is not None
+    assert worker._reference_candidate is not None
+    confirmed = [e for e in _events(worker) if isinstance(e, ConfirmedMove)]
+    assert len(confirmed) == 1
+    assert (confirmed[0].row, confirmed[0].col, confirmed[0].color) == (3, 3, BLACK)
+    assert confirmed[0].observation_seq == 5
+
+    # Subprocess _VisionWorkerLoop with frame_average=1 + fast confirmation
+    sub_cam = _DuplicateIdentifiedCamera([(stone_frame, i + 1, float(i + 2)) for i in range(3)])
+    sub = _make_subprocess(sub_cam, consistency_frames=4)
+    sub._averager = FrameAverager(1)
+    sub._fast_confirm_frames = 2
+    sub._fast_confirm_confidence = 0.85
+    sub._board_finder.find_focus.return_value = (stone_frame, True)
+    sub._detector.detect.return_value = [_det(3, 3, 0, conf=0.92)]
+
+    with patch.object(FrameAverager, "add", autospec=True, side_effect=orig_add) as sub_add_spy:
+        sub._running = True
+        sub._processing_loop()
+
+    assert sub_add_spy.call_count == 0
+    assert sub._detector.detect.call_count == 3
+    sub_confirmed = [e for e in _events(sub) if isinstance(e, ConfirmedMove)]
+    assert len(sub_confirmed) == 1
+    assert (sub_confirmed[0].row, sub_confirmed[0].col, sub_confirmed[0].color) == (3, 3, BLACK)
+
+
+def test_frame_average_one_bypasses_refresh_and_conflict_witness_and_preserves_monkeypatch() -> None:
+    from katrain.vision.temporal import FrameAverager
+    from katrain.vision.worker_inprocess import REFERENCE_REFRESH_S
+
+    cfg = VisionServiceConfig(
+        model_path="repvgg_grid19_320_kl.rknn",
+        reference_check="on",
+        auto_exposure="off",
+        capture_fps=100000,
+    ).to_worker_config()
+    empty_frame = _board_frame()
+    empty = _empty()
+    digest = hashlib.sha256(np.asarray(empty, dtype=np.int8, order="C").tobytes()).hexdigest()
+
+    def _setup_worker(entries):
+        cam = _DuplicateMetadataCamera(entries)
+        with patch("katrain.vision.worker_inprocess.StoneDetector"):
+            w = InProcessAdapter(cfg, camera=cam, lighting_disabled=True)
+        cam.worker = w
+        w.needs_frames = lambda: True
+        w._geometry = SimpleNamespace(points=None)
+        w._active_extractor = lambda: BoardStateExtractor(CONFIG)
+        w._motion_is_stable = MagicMock(return_value=True)
+        w._maybe_send_preview = MagicMock()
+        w._warp_frame = lambda img: (img, True)
+        w.send_command(
+            WorkerCommand(
+                CommandType.BIND,
+                {
+                    "binding_epoch": 1,
+                    "source_nonce": "src",
+                    "worker_generation": "wg",
+                    "reference_candidate_enabled": True,
+                },
+            )
+        )
+        w.send_command(
+            WorkerCommand(
+                CommandType.SET_EXPECTED_BOARD,
+                {
+                    "board": empty.tolist(),
+                    "binding_epoch": 1,
+                    "expected_revision": 1,
+                    "expected_node_id": 10,
+                    "source_nonce": "src",
+                    "worker_generation": "wg",
+                    "board_digest": digest,
+                },
+            )
+        )
+        w._drain_commands()
+        w._sync.confirm_pose_lock()
+        return w, cam
+
+    orig_add = FrameAverager.add
+
+    # 1) _refresh_reference reuses current_raw_detections -> 0 extra detect() calls
+    w_ref, cam_ref = _setup_worker([(empty_frame, 1, 1, 1.0), (empty_frame, 1, 2, 2.0)])
+    w_ref._detector.detect.return_value = []
+    with patch.object(FrameAverager, "add", autospec=True, side_effect=orig_add) as add_spy:
+        w_ref._running = True
+        w_ref._loop()
+        assert w_ref._reference is not None
+        assert w_ref._detector.detect.call_count == 2
+        prev_taken_at = w_ref._ref_taken_at
+        w_ref._ref_taken_at -= REFERENCE_REFRESH_S + 5.0
+        w_ref._reference_refresh_attempt_at = 0.0
+        cam_ref._entries = [(empty_frame, 1, 3, 3.0)]
+        w_ref._running = True
+        w_ref._loop()
+    assert add_spy.call_count == 0
+    assert w_ref._detector.detect.call_count == 3
+    assert w_ref._ref_taken_at > prev_taken_at
+
+    # 2) _reference_check conflict witness reuses current_raw_detections -> 0 extra detect() calls
+    w_conf, _ = _setup_worker([(empty_frame, 1, i + 1, float(i + 1)) for i in range(5)])
+    w_conf._reference = ReferenceFrame(build_sampler(SIZE, SIZE, CONFIG), to_gray(empty_frame), empty)
+    w_conf._reference_position = w_conf._reference_target
+    w_conf._reference_origin = (FrameMetadata(1, 1, 1.0, 1, 1, True, 0.0, True), None, w_conf._geometry)
+    w_conf._detector.detect.return_value = [_det(9, 9, 0, conf=0.92)]
+    with patch.object(FrameAverager, "add", autospec=True, side_effect=orig_add) as add_spy_conf:
+        with patch.object(
+            ReferenceFrame,
+            "unchanged",
+            return_value=(np.ones((19, 19), dtype=bool), np.ones((19, 19), dtype=float)),
+        ):
+            w_conf._running = True
+            w_conf._loop()
+    assert add_spy_conf.call_count == 0
+    assert w_conf._detector.detect.call_count == 5
+    assert (9, 9) in w_conf._reference_conflict_attempted
+    assert not w_conf._ref_disputed[9, 9]
+
+    # 3) Monkeypatched _witness_reference (without detections kwarg) stays compatible across all 4 callsites
+    w_mp, cam_mp = _setup_worker([(empty_frame, 1, 1, 1.0), (empty_frame, 1, 2, 2.0)])
+    monkey_calls = []
+    expected_after = empty.copy()
+    expected_after[3, 3] = BLACK
+
+    def witness_three_arg(src, tgt, on_start=None):
+        monkey_calls.append("three_arg")
+        if on_start is not None:
+            on_start()
+        return expected_after.copy() if len(monkey_calls) == 3 else empty.copy()
+
+    w_mp._witness_reference = witness_three_arg
+    w_mp._detector.detect.return_value = []
+    w_mp._running = True
+    w_mp._loop()  # triggers _maybe_capture_reference
+    assert monkey_calls == ["three_arg"]
+
+    w_mp._ref_taken_at -= REFERENCE_REFRESH_S + 5.0
+    w_mp._reference_refresh_attempt_at = 0.0
+    cam_mp._entries = [(empty_frame, 1, 3, 3.0)]
+    w_mp._running = True
+    w_mp._loop()  # triggers _refresh_reference
+    assert monkey_calls == ["three_arg", "three_arg"]
+
+    stone_frame = _board_frame([(3, 3, BLACK)])
+    w_mp._detector.detect.return_value = [_det(3, 3, 0, conf=0.92)]
+    cam_mp._entries = [(stone_frame, 1, 4, 4.0), (stone_frame, 1, 5, 5.0), (stone_frame, 1, 6, 6.0)]
+    w_mp._running = True
+    w_mp._loop()  # triggers _stage_reference_candidate
+    assert len(monkey_calls) == 3
+    assert w_mp._reference_candidate is not None
+
+    w_mp2, _ = _setup_worker([(empty_frame, 1, i + 1, float(i + 1)) for i in range(5)])
+    w_mp2._reference = ReferenceFrame(build_sampler(SIZE, SIZE, CONFIG), to_gray(empty_frame), empty)
+    w_mp2._reference_position = w_mp2._reference_target
+    w_mp2._reference_origin = (FrameMetadata(1, 1, 1.0, 1, 1, True, 0.0, True), None, w_mp2._geometry)
+    two_arg_calls = []
+    raw_99 = empty.copy()
+    raw_99[9, 9] = BLACK
+    w_mp2._witness_reference = lambda src, tgt: (two_arg_calls.append("two_arg"), raw_99.copy())[1]
+    w_mp2._detector.detect.return_value = [_det(9, 9, 0, conf=0.92)]
+    with patch.object(
+        ReferenceFrame,
+        "unchanged",
+        return_value=(np.ones((19, 19), dtype=bool), np.ones((19, 19), dtype=float)),
+    ):
+        w_mp2._running = True
+        w_mp2._loop()
+    assert two_arg_calls == ["two_arg"]
+
+    # 4) Observer snapshot still reports contributors == (camera_seq,) when frame_average == 1
+    w_obs, _ = _setup_worker([(empty_frame, 1, 7, 7.0)])
+    w_obs._detector.detect_observed.return_value = ([], [])
+    snaps = []
+    w_obs.set_observer(snaps.append, interval=0.0)
+    with patch.object(FrameAverager, "add", autospec=True, side_effect=orig_add) as add_spy_obs:
+        w_obs._running = True
+        w_obs._loop()
+    assert add_spy_obs.call_count == 0
+    assert len(snaps) == 1
+    assert snaps[0]["contributors"] == (7,)

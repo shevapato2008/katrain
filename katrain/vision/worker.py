@@ -370,8 +370,12 @@ class _VisionWorkerLoop:
                     self._consecutive_failures = 0
                     # Meter the raw warped frame (pre-average, pre-CLAHE) for diagnostic logging.
                     self._last_bstats = meter_brightness(warped)
-                    raw_warped = warped.copy()
-                    warped = self._averager.add(warped)
+                    single_frame_unaveraged = isinstance(self._averager, FrameAverager) and self._averager.n <= 1
+                    if single_frame_unaveraged:
+                        raw_warped = None
+                    else:
+                        raw_warped = warped.copy()
+                        warped = self._averager.add(warped)
                     # Pre-inference enhancement (CLAHE: validated weak-light confidence lift)
                     warped = enhance_for_inference(warped, self._enhance_mode)
                     h, w = warped.shape[:2]

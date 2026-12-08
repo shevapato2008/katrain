@@ -448,4 +448,254 @@ describe('usePhysicalTsumego', () => {
     expect(API.visionPause).toHaveBeenLastCalledWith(false);
     expect(API.visionMoveDetection).toHaveBeenLastCalledWith(false);
   });
+
+  it('lights flash LED immediately on physical wrong move_confirmed and AI reply BOARD_SETTLED before setup_progress arrives (while screen wrong move does not flash)', async () => {
+    const opts = makeOpts();
+    const placeStone = vi.mocked(opts.placeStone);
+    const { result, rerender } = renderHook((props: PhysicalTsumegoOptions) => usePhysicalTsumego(props), {
+      initialProps: opts,
+    });
+    await flush();
+
+    // clearing -> setup -> ready
+    rerender({ ...opts, syncEvents: [setupCompleteEvent(0)] });
+    await flush();
+    rerender({ ...opts, syncEvents: [setupCompleteEvent(1)] });
+    await flush();
+    expect(result.current.phase).toBe('ready');
+
+    // 1. Screen-click wrong move must NOT emit a physical flash LED
+    vi.mocked(LedAPI.points).mockClear();
+    const preBoard = stonesToVisionBoard(opts.stones, BOARD_SIZE);
+    act(() => {
+      result.current.onScreenMove({ type: 'incorrect' }, preBoard);
+    });
+    expect(result.current.phase).toBe('removing');
+    expect(LedAPI.points).not.toHaveBeenCalled();
+    await flush();
+
+    // Converge back to ready
+    rerender({ ...opts, syncEvents: [setupCompleteEvent(0), setupCompleteEvent(1), setupCompleteEvent(2)] });
+    await flush();
+    expect(result.current.phase).toBe('ready');
+
+    // 2. Physical wrong move_confirmed emits flash LED synchronously before any setup_progress!
+    vi.mocked(LedAPI.points).mockClear();
+    placeStone.mockReturnValueOnce({ type: 'incorrect', sound: 'incorrect' });
+    rerender({
+      ...opts,
+      syncEvents: [setupCompleteEvent(0), setupCompleteEvent(1), setupCompleteEvent(2), moveConfirmedEvent(3, 6, 7)],
+    });
+    expect(result.current.phase).toBe('removing');
+    expect(LedAPI.points).toHaveBeenCalledTimes(1);
+    expect(LedAPI.points).toHaveBeenCalledWith([{ row: 6, col: 7, color: 'flash' }]);
+    await flush();
+
+    // Converge back to ready
+    rerender({
+      ...opts,
+      syncEvents: [
+        setupCompleteEvent(0),
+        setupCompleteEvent(1),
+        setupCompleteEvent(2),
+        moveConfirmedEvent(3, 6, 7),
+        setupCompleteEvent(4),
+      ],
+    });
+    await flush();
+    expect(result.current.phase).toBe('ready');
+
+    // 3. Physical correct move with scheduledReply -> BOARD_SETTLED lights AI reply LED immediately before setup_progress!
+    vi.mocked(LedAPI.points).mockClear();
+    placeStone.mockReturnValueOnce({
+      type: 'correct',
+      sound: 'stone',
+      scheduledReply: { player: 'W', coords: [3, 14] },
+    });
+    rerender({
+      ...opts,
+      syncEvents: [
+        setupCompleteEvent(0),
+        setupCompleteEvent(1),
+        setupCompleteEvent(2),
+        moveConfirmedEvent(3, 6, 7),
+        setupCompleteEvent(4),
+        moveConfirmedEvent(5, 5, 5),
+      ],
+    });
+    await flush();
+    expect(result.current.phase).toBe('replying');
+    expect(LedAPI.points).not.toHaveBeenCalled();
+
+    // Screen settles with AI reply at [x=3, y=14] -> vision row = 19 - 1 - 14 = 4, col = 3
+    rerender({
+      ...opts,
+      stones: [
+        { player: 'B', coords: [5, 13] },
+        { player: 'W', coords: [3, 14] },
+      ],
+      syncEvents: [
+        setupCompleteEvent(0),
+        setupCompleteEvent(1),
+        setupCompleteEvent(2),
+        moveConfirmedEvent(3, 6, 7),
+        setupCompleteEvent(4),
+        moveConfirmedEvent(5, 5, 5),
+      ],
+    });
+    expect(LedAPI.points).toHaveBeenCalledTimes(1);
+    expect(LedAPI.points).toHaveBeenCalledWith([{ row: 4, col: 3, color: 'white' }]);
+    await flush();
+  });
+
+  it('serializes delayed flash interval LED calls behind/against LedAPI.clear and skips stale queued flash ticks within the same runId', async () => {
+    vi.useFakeTimers();
+    try {
+      const opts = makeOpts();
+      const placeStone = vi.mocked(opts.placeStone);
+      const { result, rerender } = renderHook((props: PhysicalTsumegoOptions) => usePhysicalTsumego(props), {
+        initialProps: opts,
+      });
+      await flush();
+
+      // clearing -> setup -> ready
+      rerender({ ...opts, syncEvents: [setupCompleteEvent(0)] });
+      await flush();
+      rerender({ ...opts, syncEvents: [setupCompleteEvent(1)] });
+      await flush();
+
+      // Enter removing with physical wrong move at [5, 5] -> flash LED immediately on
+      placeStone.mockReturnValueOnce({ type: 'incorrect', sound: 'incorrect' });
+      rerender({
+        ...opts,
+        syncEvents: [setupCompleteEvent(0), setupCompleteEvent(1), moveConfirmedEvent(2, 5, 5)],
+      });
+      await flush();
+      expect(result.current.phase).toBe('removing');
+
+      // Make the next 450ms flash tick slow/pending!
+      let resolveSlowTick!: (v: { connected: boolean }) => void;
+      vi.mocked(LedAPI.points).mockClear();
+      vi.mocked(LedAPI.clear).mockClear();
+      vi.mocked(LedAPI.points).mockImplementationOnce(
+        () => new Promise((resolve) => { resolveSlowTick = resolve; }),
+      );
+
+      // Tick 1 (450ms): toggles flash OFF -> calls LedAPI.points([]) synchronously (idle -> 0 extra microtasks), now in flight!
+      act(() => {
+        vi.advanceTimersByTime(450);
+      });
+      expect(LedAPI.points).toHaveBeenCalledTimes(1);
+      expect(LedAPI.points).toHaveBeenLastCalledWith([]);
+
+      // Tick 2 (another 450ms while Tick 1 is STILL in flight): must queue, NOT overtake Tick 1
+      act(() => {
+        vi.advanceTimersByTime(450);
+      });
+      expect(LedAPI.points).toHaveBeenCalledTimes(1);
+
+      // Now setup_complete arrives (removing -> ready) within the SAME runId while Tick 1 is still in flight!
+      // ledClear() must wait for Tick 1, skip stale Tick 2, and THEN call LedAPI.clear() once.
+      rerender({
+        ...opts,
+        syncEvents: [setupCompleteEvent(0), setupCompleteEvent(1), moveConfirmedEvent(2, 5, 5), setupCompleteEvent(3)],
+      });
+      expect(result.current.phase).toBe('ready');
+      expect(LedAPI.clear).not.toHaveBeenCalled();
+
+      // Finish slow Tick 1 -> stale Tick 2 must be skipped, LedAPI.clear runs!
+      await act(async () => {
+        resolveSlowTick({ connected: true });
+        await Promise.resolve();
+      });
+      await flush();
+
+      expect(LedAPI.points).toHaveBeenCalledTimes(1); // Tick 2 never fired!
+      expect(LedAPI.clear).toHaveBeenCalledTimes(1);
+
+      // Verify lastLedKeyRef wasn't corrupted: another wrong move at [5, 5] still fires LedAPI.points([{5,5,'flash'}])!
+      vi.mocked(LedAPI.points).mockClear();
+      placeStone.mockReturnValueOnce({ type: 'incorrect', sound: 'incorrect' });
+      rerender({
+        ...opts,
+        syncEvents: [
+          setupCompleteEvent(0),
+          setupCompleteEvent(1),
+          moveConfirmedEvent(2, 5, 5),
+          setupCompleteEvent(3),
+          moveConfirmedEvent(4, 5, 5),
+        ],
+      });
+      expect(LedAPI.points).toHaveBeenCalledTimes(1);
+      expect(LedAPI.points).toHaveBeenCalledWith([{ row: 5, col: 5, color: 'flash' }]);
+      await flush();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('serializes unmount LedAPI.clear() behind an in-flight LedAPI.points call', async () => {
+    vi.useFakeTimers();
+    try {
+      const opts = makeOpts();
+      const { rerender, unmount } = renderHook((props: PhysicalTsumegoOptions) => usePhysicalTsumego(props), {
+        initialProps: opts,
+      });
+      await flush();
+
+      let resolveSlow!: (v: { connected: boolean }) => void;
+      vi.mocked(LedAPI.points).mockImplementationOnce(
+        () => new Promise((resolve) => { resolveSlow = resolve; }),
+      );
+      vi.mocked(LedAPI.clear).mockClear();
+
+      rerender({ ...opts, syncEvents: [setupProgressEvent(0, [], [[4, 4, 1]])] });
+      expect(LedAPI.points).toHaveBeenCalledTimes(1);
+
+      // Unmount while LedAPI.points is still in flight -> clear must wait, then still execute!
+      act(() => {
+        unmount();
+      });
+      expect(LedAPI.clear).not.toHaveBeenCalled();
+
+      await act(async () => {
+        resolveSlow({ connected: true });
+      });
+      await flush();
+
+      expect(LedAPI.clear).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('supersedes stale cleanup LedAPI.clear() when problemKey switches to a new run in the same commit', async () => {
+    const opts = makeOpts();
+    const { rerender } = renderHook((props: PhysicalTsumegoOptions) => usePhysicalTsumego(props), {
+      initialProps: opts,
+    });
+    await flush();
+
+    let resolveSlow!: (v: { connected: boolean }) => void;
+    vi.mocked(LedAPI.points).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveSlow = resolve; }),
+    );
+    vi.mocked(LedAPI.clear).mockClear();
+
+    rerender({ ...opts, syncEvents: [setupProgressEvent(0, [], [[4, 4, 1]])] });
+    expect(LedAPI.points).toHaveBeenCalledTimes(1);
+
+    // Switch problemKey while LedAPI.points is still in flight:
+    // cleanup's clear is queued with cleanupLedGen, then new run's ENABLE bumps ledGenRef
+    // so only the new run's LedAPI.clear executes once!
+    rerender({ ...opts, problemKey: 'p2', syncEvents: [setupProgressEvent(0, [], [[4, 4, 1]])] });
+    expect(LedAPI.clear).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveSlow({ connected: true });
+    });
+    await flush();
+
+    expect(LedAPI.clear).toHaveBeenCalledTimes(1);
+  });
 });

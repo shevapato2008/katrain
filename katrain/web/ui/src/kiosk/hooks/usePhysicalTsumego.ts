@@ -113,6 +113,9 @@ export function usePhysicalTsumego(opts: PhysicalTsumegoOptions): PhysicalTsumeg
     }).catch(() => {});
   }, []);
   const lastLedKeyRef = useRef('');
+  const ledChainRef = useRef<Promise<void>>(Promise.resolve());
+  const ledInFlightRef = useRef(0);
+  const ledGenRef = useRef(0);
   const processedSeqRef = useRef(-1);
   const prevTryRef = useRef(false); // last-seen isTryMode; drives try-exit edge detection
 
@@ -126,15 +129,73 @@ export function usePhysicalTsumego(opts: PhysicalTsumegoOptions): PhysicalTsumeg
   const flashOnRef = useRef(true);
   const flashKeyRef = useRef('');
 
+  const enqueueLed = useCallback(
+    (
+      runId: number | null,
+      ledGen: number,
+      fn: () => Promise<{ connected?: boolean }> | void,
+      syncConnected = false,
+    ) => {
+      const done = () => {
+        ledInFlightRef.current = Math.max(0, ledInFlightRef.current - 1);
+      };
+      const runStep = (): Promise<void> | undefined => {
+        if (ledGenRef.current !== ledGen || (runId !== null && runIdRef.current !== runId)) {
+          done();
+          return undefined;
+        }
+        let p: Promise<{ connected?: boolean }> | void;
+        try {
+          p = fn();
+        } catch {
+          done();
+          setLedOk(false);
+          return undefined;
+        }
+        if (p && typeof p.then === 'function') {
+          return p.then(
+            (r) => {
+              done();
+              if (syncConnected && typeof r?.connected === 'boolean') setLedOk(r.connected);
+            },
+            () => {
+              done();
+              setLedOk(false);
+            },
+          );
+        }
+        done();
+        return undefined;
+      };
+
+      const wasIdle = ledInFlightRef.current === 0;
+      ledInFlightRef.current += 1;
+      if (wasIdle) {
+        const next = runStep();
+        if (next) ledChainRef.current = next;
+        return;
+      }
+      ledChainRef.current = ledChainRef.current.then(runStep);
+    },
+    [],
+  );
+
   const renderLeds = useCallback(() => {
-    const pts = flashOnRef.current ? [...steadyPtsRef.current, ...flashPtsRef.current] : steadyPtsRef.current;
-    const key = JSON.stringify(pts);
-    if (key === lastLedKeyRef.current) return;
-    lastLedKeyRef.current = key;
-    LedAPI.points(pts)
-      .then((r) => setLedOk(r.connected))
-      .catch(() => setLedOk(false));
-  }, []);
+    const runId = runIdRef.current;
+    const ledGen = ++ledGenRef.current;
+    enqueueLed(
+      runId,
+      ledGen,
+      () => {
+        const pts = flashOnRef.current ? [...steadyPtsRef.current, ...flashPtsRef.current] : steadyPtsRef.current;
+        const key = JSON.stringify(pts);
+        if (key === lastLedKeyRef.current) return;
+        lastLedKeyRef.current = key;
+        return LedAPI.points(pts);
+      },
+      true,
+    );
+  }, [enqueueLed]);
 
   const ledPoints = useCallback((pts: LedPoint[]) => {
     steadyPtsRef.current = pts.filter((p) => p.color !== 'flash');
@@ -148,13 +209,17 @@ export function usePhysicalTsumego(opts: PhysicalTsumegoOptions): PhysicalTsumeg
     renderLeds();
   }, [renderLeds]);
 
-  const ledClear = useCallback(() => {
+  const ledClear = useCallback((forTeardown = false) => {
     steadyPtsRef.current = [];
     flashPtsRef.current = [];
     flashKeyRef.current = '';
-    lastLedKeyRef.current = '';
-    LedAPI.clear().catch(() => setLedOk(false));
-  }, []);
+    const runId = forTeardown ? null : runIdRef.current;
+    const cleanupLedGen = ++ledGenRef.current;
+    enqueueLed(runId, cleanupLedGen, () => {
+      lastLedKeyRef.current = '';
+      return LedAPI.clear();
+    });
+  }, [enqueueLed]);
 
   // Blink the 'flash' (wrong-stone) LEDs ~2Hz while enabled; no LED traffic when none are active.
   useEffect(() => {
@@ -278,7 +343,7 @@ export function usePhysicalTsumego(opts: PhysicalTsumegoOptions): PhysicalTsumeg
       control(() => API.visionMoveDetection(false));
       control(() => API.visionPause(false));
       control(() => API.visionMonitor(false));
-      ledClear();
+      ledClear(true);
     };
     // Lifecycle intentionally ignores stones: they change with each answer.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -312,7 +377,7 @@ export function usePhysicalTsumego(opts: PhysicalTsumegoOptions): PhysicalTsumeg
         const preBoard = stonesToVisionBoard(stonesRef.current, boardSize);
         const result = optsRef.current.placeStone(d.col, boardSize - 1 - d.row);
         if (result?.sound) optsRef.current.playMoveSound(result.sound); // 三通道：物理落子也播既有音效
-        dispatch({ type: 'MOVE_APPLIED', result, preBoard });
+        dispatch({ type: 'MOVE_APPLIED', result, preBoard, wrongPoint: [d.row, d.col] });
       }
     }
   }, [enabled, visionConnected, syncEvents, boardSize, dispatch]);

@@ -54,7 +54,7 @@ export type MachineEvent =
   | { type: 'ENABLE'; emptyBoard: number[][] }
   | { type: 'SETUP_PROGRESS'; missing: Array<[number, number]>; extra: Array<[number, number, number]> }
   | { type: 'SETUP_COMPLETE'; screenBoard: number[][] }
-  | { type: 'MOVE_APPLIED'; result: MoveResult | null; preBoard: number[][] }
+  | { type: 'MOVE_APPLIED'; result: MoveResult | null; preBoard: number[][]; wrongPoint?: [number, number] }
   | { type: 'BOARD_SETTLED'; board: number[][] }
   | { type: 'SOLVED' }
   | { type: 'CELEBRATION_DONE'; autoAdvance: boolean; emptyBoard: number[][] }
@@ -208,15 +208,30 @@ export function reduce(state: MachineState, evt: MachineEvent): { state: Machine
 
     case 'MOVE_APPLIED': {
       if (state.phase !== 'ready' || !evt.result) return { state, commands: [] };
-      const { result, preBoard } = evt;
+      const { result, preBoard, wrongPoint } = evt;
       if (result.type === 'incorrect') {
+        const commands: Command[] = [
+          { kind: 'armMoves', armed: false },
+          { kind: 'speak', name: 'wrong_remove' },
+          { kind: 'setupMode', board: preBoard },
+        ];
+        if (wrongPoint) {
+          const [row, col] = wrongPoint;
+          const boardSize = preBoard.length;
+          if (
+            Number.isInteger(row)
+            && Number.isInteger(col)
+            && row >= 0
+            && row < boardSize
+            && col >= 0
+            && col < (preBoard[row]?.length ?? boardSize)
+          ) {
+            commands.push({ kind: 'ledPoints', points: [{ row, col, color: 'flash' }] });
+          }
+        }
         return {
           state: { ...state, phase: 'removing', preMoveBoard: preBoard, targetBoard: preBoard },
-          commands: [
-            { kind: 'armMoves', armed: false },
-            { kind: 'speak', name: 'wrong_remove' },
-            { kind: 'setupMode', board: preBoard },
-          ],
+          commands,
         };
       }
       if (result.type === 'solved') {
@@ -239,12 +254,25 @@ export function reduce(state: MachineState, evt: MachineEvent): { state: Machine
       };
     }
 
-    case 'BOARD_SETTLED':
+    case 'BOARD_SETTLED': {
       if (state.phase !== 'replying') return { state, commands: [] };
+      const commands: Command[] = [{ kind: 'setupMode', board: evt.board }];
+      const reply = state.pendingReply;
+      if (reply) {
+        const [x, y] = reply.coords;
+        const boardSize = evt.board.length;
+        if (Number.isInteger(x) && Number.isInteger(y) && x >= 0 && x < boardSize && y >= 0 && y < boardSize) {
+          commands.push({
+            kind: 'ledPoints',
+            points: [{ row: boardSize - 1 - y, col: x, color: reply.player === 'B' ? 'black' : 'white' }],
+          });
+        }
+      }
       return {
         state: { ...state, targetBoard: evt.board, pendingReply: null },
-        commands: [{ kind: 'setupMode', board: evt.board }],
+        commands,
       };
+    }
 
     case 'SOLVED':
       if (state.phase === 'off' || state.phase === 'solved') return { state, commands: [] };

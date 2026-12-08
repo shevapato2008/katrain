@@ -18,7 +18,7 @@ import asyncio
 import logging
 import time
 import uuid
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from typing import Callable, Dict, Hashable, List, Optional, Tuple
 
@@ -124,6 +124,7 @@ class PhysicalPlayOrchestrator:
         self._latest_state: Optional[Dict] = None
         self._scoped_restore_state: Optional[Dict] = None
         self._task: Optional[asyncio.Task] = None
+        self._stopping = False
         self._last_points: Optional[List[Dict]] = None
         self._caught_up = True
         self._pause_reasons: set[str] = set()  # {"lag", "hint", ...} -- see _sync_pause_state
@@ -202,6 +203,7 @@ class PhysicalPlayOrchestrator:
         session.katrain.update_state_callback = wrapped
         self.on_game_state(None, source=source)
         if event is not None and (self._task is None or self._task.done() or prev_loop is not self._loop):
+            self._stopping = False
             self._task = self._loop.create_task(self._run())
         self._wake()
 
@@ -232,15 +234,18 @@ class PhysicalPlayOrchestrator:
         self._apply_points([])
 
     async def shutdown(self) -> None:
+        self._stopping = True
         self.on_unbind()
         if self._ranked_hint is not None:
             await self.dismiss_ranked_hint(owner=self._ranked_hint.lighting.owner)
         if self._task is not None:
-            self._task.cancel()
+            task = self._task
+            task.cancel()
             try:
-                await self._task
+                await task
             except asyncio.CancelledError:
-                pass
+                if not task.cancelled():
+                    raise
             self._task = None
         self._wake_event = None
         self._loop = None
@@ -268,18 +273,17 @@ class PhysicalPlayOrchestrator:
         """Apply captured sources on the loop, rereading current digital authority."""
         if self._session_id is None or not self.source_is_current(source):
             return
-        if self._loop is not None:
-            if self._loop.is_closed():
+        loop = self._loop
+        if loop is not None:
+            if loop.is_closed():
                 return
             try:
-                on_loop = asyncio.get_running_loop() is self._loop
+                on_loop = asyncio.get_running_loop() is loop
             except RuntimeError:
                 on_loop = False
             if not on_loop:
                 try:
-                    self._loop.call_soon_threadsafe(
-                        lambda: self.on_game_state(state, source=source, force_rearm=force_rearm)
-                    )
+                    loop.call_soon_threadsafe(lambda: self.on_game_state(state, source=source, force_rearm=force_rearm))
                 except RuntimeError:
                     pass
                 return
@@ -335,17 +339,12 @@ class PhysicalPlayOrchestrator:
         prev_state = self._latest_state
         prev_identity = self._game_position_identity(prev_state)
         next_identity = self._game_position_identity(state)
-        if prev_identity != (None, None) and next_identity != prev_identity:
-            board_changed = True
-        elif (
-            prev_state is not None
-            and prev_identity == (None, None)
-            and next_identity == (None, None)
-            and prev_state.get("stones") != state.get("stones")
-        ):
-            board_changed = True
-        else:
+        if prev_state is None:
             board_changed = False
+        elif prev_identity == (None, None) or next_identity == (None, None):
+            board_changed = prev_state.get("stones") != state.get("stones")
+        else:
+            board_changed = next_identity != prev_identity
         prev_ended = bool(prev_state and self._game_is_over(prev_state))
         self._latest_state = state
         hint = self._ranked_hint
@@ -373,7 +372,10 @@ class PhysicalPlayOrchestrator:
             self._add_pause_reason(self.PAUSE_REASON_GAME_OVER)
             # 一局已经结束就不再欠任何落子/提子 ⇒ lag 没有意义了。而且清它的是 `_tick_once`,
             # 那一步被 `_suspended`(game_over 就会置真)挡住 ⇒ 不在这里清掉,lag 会永远留着。
-            self._remove_pause_reason(self.PAUSE_REASON_LAG)
+            if self.PAUSE_REASON_REMOTE_DISCONNECTED not in self._pause_reasons:
+                self._set_caught_up(True)
+            else:
+                self._remove_pause_reason(self.PAUSE_REASON_LAG)
         else:
             self._remove_pause_reason(self.PAUSE_REASON_GAME_OVER)
         if local_confirm:
@@ -640,6 +642,16 @@ class PhysicalPlayOrchestrator:
 
     # -- tick loop ---------------------------------------------------------------
 
+    def _can_clear_terminal_lamps(self) -> bool:
+        """Allow `_tick_once` to clear lamps when only GAME_OVER suspends the loop."""
+        state = self._latest_state
+        return (
+            self._pause_reasons == {self.PAUSE_REASON_GAME_OVER}
+            and self._ranked_hint is None
+            and state is not None
+            and bool(state.get("end_result") or self._game_is_over(state))
+        )
+
     def _run_iteration(self) -> None:
         if self._session_id is None:
             return
@@ -663,7 +675,7 @@ class PhysicalPlayOrchestrator:
             return
         if self._attention_task is not None:
             return
-        if self._suspended:
+        if self._suspended and not self._can_clear_terminal_lamps():
             return
         try:
             self._tick_once()
@@ -673,17 +685,25 @@ class PhysicalPlayOrchestrator:
     async def _run(self) -> None:
         event = self._ensure_wake_event()
         try:
-            while True:
+            while not self._stopping:
                 if event is not None:
                     event.clear()
                 self._run_iteration()
+                if self._stopping:
+                    break
                 if event is None:
                     await asyncio.sleep(self.config.tick_interval_s)
                     continue
+                wait_task = asyncio.create_task(event.wait())
                 try:
-                    await asyncio.wait_for(event.wait(), timeout=self.config.tick_interval_s)
-                except asyncio.TimeoutError:
-                    pass
+                    done, _ = await asyncio.wait({wait_task}, timeout=self.config.tick_interval_s)
+                    if not done:
+                        wait_task.cancel()
+                finally:
+                    if not wait_task.done():
+                        wait_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await wait_task
         except asyncio.CancelledError:
             pass
 
@@ -704,13 +724,13 @@ class PhysicalPlayOrchestrator:
         state = self._latest_state
         if not state:
             return
+        if state.get("end_result") or self._game_is_over(state):
+            self._set_caught_up(True)
+            self._apply_points([])
+            return
         if state.get("game_type") == "pvp_local" and not state.get("end_result") and not state.get("awaiting_count"):
             # No continuous inference/LED reconciliation between confirmations.
             # The local controller validates placement and all captures before commit.
-            return
-        if state.get("end_result"):
-            self._set_caught_up(True)
-            self._apply_points([])
             return
         if self._suspended:
             return

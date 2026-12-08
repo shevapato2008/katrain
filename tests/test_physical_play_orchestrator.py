@@ -1267,6 +1267,32 @@ class TestEventDrivenWakeupAndObservedNone:
         # Calling _wake after the loop is closed must be a safe no-op.
         orch._wake()
 
+    def test_same_turn_wake_and_shutdown_cancels_promptly(self):
+        async def run():
+            for idx in range(20):
+                orch = PhysicalPlayOrchestrator(
+                    config=PhysicalPlayConfig(tick_interval_s=10.0),
+                    led=FakeLed(),
+                    vision=FakeVision(),
+                    session_manager=FakeManager(),
+                    touch_led_activity=lambda: None,
+                    clock=time.monotonic,
+                )
+                st0 = state([])
+                sess = FakeSessionForBind(st0)
+                orch.on_bind(f"s-{idx}", sess)
+                await asyncio.sleep(0.005)
+                st1 = state([["B", [3, 15], None, 1]], current_node_id=1002 + idx)
+                sess.katrain._state = st1
+                orch.on_game_state(st1, source=orch.binding_source)
+                # Shut down in the same loop turn without yielding first (Python 3.11 wait_for race).
+                t0 = time.monotonic()
+                async with asyncio.timeout(0.1):
+                    await orch.shutdown()
+                assert time.monotonic() - t0 < 0.08
+
+        asyncio.run(run())
+
     def test_reusing_orchestrator_across_separate_asyncio_runs_resets_wake_event(self):
         led, vision, mgr = FakeLed(), FakeVision(), FakeManager()
         orch = PhysicalPlayOrchestrator(
@@ -1477,6 +1503,202 @@ class TestEventDrivenWakeupAndObservedNone:
         assert led.calls[-1] == ("clear",)
         assert orch.board_caught_up is True
 
+    def test_run_loop_clears_active_leds_on_normal_game_end_with_observed_none(self):
+        led, vision, mgr = FakeLed(), FakeVision(), FakeManager()
+        vision.detected = None
+        orch = PhysicalPlayOrchestrator(
+            config=PhysicalPlayConfig(tick_interval_s=10.0),
+            led=led,
+            vision=vision,
+            session_manager=mgr,
+            touch_led_activity=lambda: None,
+            clock=time.monotonic,
+        )
+
+        async def run():
+            st1 = {
+                **state([["B", [3, 15], None, 1]], current_node_id=1001),
+                "players_info": {
+                    "B": {"player_type": "player:ai"},
+                    "W": {"player_type": "player:human"},
+                },
+            }
+            sess = FakeSessionForBind(st1)
+            orch.on_bind("s1", sess)
+            t0 = time.monotonic()
+            while ("set_points", [{"row": 3, "col": 3, "color": "black"}]) not in led.calls:
+                assert time.monotonic() - t0 < 0.25
+                await asyncio.sleep(0.005)
+            assert orch.board_caught_up is False
+
+            led.calls.clear()
+            st2 = {
+                **st1,
+                "end_result": "W+R",
+                "awaiting_count": False,
+                "current_node_id": 1002,
+            }
+            sess.katrain._state = st2
+            t1 = time.monotonic()
+            orch.on_game_state(st2, source=orch.binding_source)
+            while ("clear",) not in led.calls:
+                assert time.monotonic() - t1 < 0.25
+                await asyncio.sleep(0.005)
+            assert led.calls[-1] == ("clear",)
+            assert orch.board_caught_up is True
+            assert orch._pause_reasons == {PhysicalPlayOrchestrator.PAUSE_REASON_GAME_OVER}
+            assert vision.lit == []
+            await orch.shutdown()
+
+        asyncio.run(run())
+
+    def test_run_iteration_preserves_other_pause_and_lamp_owners_on_game_over(self):
+        from types import SimpleNamespace
+
+        # 1) Legacy HINT owns LEDs until dismissed; once dismissed, _run_iteration clears and marks caught_up.
+        orch, led, _, _ = _orch(hint_timeout_s=10.0)
+        orch.on_game_state(state([["B", [3, 15], None, 1]], current_node_id=1001))
+        orch._tick_once()
+        assert led.calls[-1] == ("set_points", [{"row": 3, "col": 3, "color": "black"}])
+
+        async def run_hint_case():
+            orch.show_hint([(10, 10)])
+            await asyncio.sleep(0.01)
+            led.calls.clear()
+            orch.on_game_state(
+                {**state([["B", [3, 15], None, 1]], end_result="W+R", current_node_id=1002), "awaiting_count": False}
+            )
+            orch._run_iteration()
+            assert PhysicalPlayOrchestrator.PAUSE_REASON_HINT in orch._pause_reasons
+            assert PhysicalPlayOrchestrator.PAUSE_REASON_GAME_OVER in orch._pause_reasons
+            assert ("clear",) not in led.calls
+
+            orch.dismiss_hint()
+            orch._run_iteration()
+            assert orch._pause_reasons == {PhysicalPlayOrchestrator.PAUSE_REASON_GAME_OVER}
+            assert led.calls[-1] == ("clear",)
+            assert orch.board_caught_up is True
+            await orch.shutdown()
+
+        asyncio.run(run_hint_case())
+
+        # 2) Post-game-over attention task keeps ownership in _run_iteration.
+        orch2, led2, _, _ = _orch()
+        orch2.on_game_state({**state([], end_result="W+R", current_node_id=1002), "awaiting_count": False})
+        orch2._run_iteration()
+        led2.calls.clear()
+
+        async def run_attention_case():
+            orch2.show_attention([(4, 5)], source="judge")
+            assert orch2._attention_task is not None
+            orch2._run_iteration()
+            assert ("clear",) not in led2.calls
+            assert orch2._attention_task is not None
+            await orch2.shutdown()
+
+        asyncio.run(run_attention_case())
+
+        # 3) REMOTE_DISCONNECTED is preserved if active during game over.
+        orch3, led3, _, _ = _orch()
+        orch3.enter_remote_disconnected()
+        led3.calls.clear()
+        orch3.on_game_state({**state([], end_result="W+R", current_node_id=1002), "awaiting_count": False})
+        orch3._run_iteration()
+        assert orch3.remote_disconnected is True
+        assert orch3.board_caught_up is False
+        assert led3.calls == []
+
+        # 4) Active _ranked_hint keeps ownership until closed.
+        orch4, led4, _, _ = _orch()
+        orch4._ranked_hint = SimpleNamespace(
+            revoked=False,
+            report=False,
+            binding="s1",
+            source=None,
+            lighting=object(),
+            position_is_current=lambda: True,
+            state_identity=(None, 1001),
+        )
+        led4.freeze_hint = lambda _h: None
+        orch4.on_game_state({**state([], end_result="W+R", current_node_id=1002), "awaiting_count": False})
+        orch4._run_iteration()
+        assert led4.calls == []
+
+    def test_on_game_state_captures_loop_reference_against_concurrent_clear(self):
+        import threading
+
+        orch, _, _, _ = _orch()
+        scheduled = []
+
+        class RaceLoop:
+            def is_closed(self):
+                # Simulate shutdown() clearing orch._loop right after `is not None`.
+                orch._loop = None
+                return False
+
+            def call_soon_threadsafe(self, fn):
+                scheduled.append(fn)
+
+        orch._loop = RaceLoop()
+        errors = []
+
+        def worker():
+            try:
+                orch.on_game_state(state([]))
+            except Exception as exc:  # pragma: no cover - captured for assertion
+                errors.append(exc)
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+        assert errors == []
+        assert len(scheduled) == 1
+
+    def test_on_game_state_cross_thread_concurrent_with_shutdown_never_raises(self):
+        import threading
+
+        orch = PhysicalPlayOrchestrator(
+            config=PhysicalPlayConfig(tick_interval_s=10.0),
+            led=FakeLed(),
+            vision=FakeVision(),
+            session_manager=FakeManager(),
+            touch_led_activity=lambda: None,
+            clock=time.monotonic,
+        )
+
+        async def run():
+            errors = []
+            for idx in range(30):
+                sess = FakeSessionForBind(state([]))
+                orch.on_bind(f"s-{idx}", sess)
+                source = orch.binding_source
+                start_gate = threading.Event()
+                stop = threading.Event()
+
+                def hammer():
+                    if not start_gate.wait(timeout=1.0):
+                        return
+                    for _ in range(50):
+                        if stop.is_set():
+                            break
+                        try:
+                            orch.on_game_state(state([], current_node_id=idx + 1), source=source)
+                        except Exception as exc:  # pragma: no cover
+                            errors.append(exc)
+                        time.sleep(0.0001)
+
+                t = threading.Thread(target=hammer)
+                t.start()
+                await asyncio.sleep(0.001)
+                start_gate.set()
+                await orch.shutdown()
+                stop.set()
+                t.join(timeout=2.0)
+                assert not t.is_alive()
+            assert errors == []
+
+        asyncio.run(run())
+
     def test_pvp_local_keeps_leds_off_even_on_digital_advance_and_observed_none(self):
         orch, led, vision, _ = _orch()
         vision.detected = None
@@ -1579,6 +1801,71 @@ class TestAttentionPreemption:
             assert PhysicalPlayOrchestrator.PAUSE_REASON_GAME_OVER in orch._pause_reasons
             assert not any(call[0] == "set_points" for call in led.calls[before:])
             assert led.calls[-1] == ("clear",)
+            await orch.shutdown()
+
+        asyncio.run(run())
+
+    def test_stone_change_across_missing_identity_to_identified_state_preempts_attention(self):
+        led, vision, mgr = FakeLed(), FakeVision(), FakeManager()
+        orch = PhysicalPlayOrchestrator(
+            config=PhysicalPlayConfig(tick_interval_s=10.0, attention_timeout_s=3.0, hint_blink_period_s=0.02),
+            led=led,
+            vision=vision,
+            session_manager=mgr,
+            touch_led_activity=lambda: None,
+            clock=time.monotonic,
+        )
+
+        async def run():
+            st1 = {
+                "stones": [],
+                "board_size": [19, 19],
+                "end_result": None,
+                "players_info": {
+                    "B": {"player_type": "player:ai"},
+                    "W": {"player_type": "player:human"},
+                },
+            }
+            sess = FakeSessionForBind(st1)
+            orch.on_bind("s1", sess)
+            await asyncio.sleep(0.02)
+
+            # 1) Direct (None, None) -> ("g1", 1002) with stone change preempts attention and emits lamp.
+            orch.show_attention([(4, 5)], source="vision")
+            await asyncio.sleep(0.02)
+            assert orch._attention_task is not None
+
+            led.calls.clear()
+            st2 = {
+                **st1,
+                "stones": [["B", [3, 15], None, 1]],
+                "game_id": "g1",
+                "current_node_id": 1002,
+            }
+            sess.katrain._state = st2
+            t0 = time.monotonic()
+            orch.on_game_state(st2, source=orch.binding_source)
+            assert orch._attention_task is None
+            while ("set_points", [{"row": 3, "col": 3, "color": "black"}]) not in led.calls:
+                assert time.monotonic() - t0 < 0.15
+                await asyncio.sleep(0.005)
+
+            # 2) Metadata-only transitions across missing identity do not spuriously preempt.
+            sess.katrain._state = st1
+            orch.on_game_state(st1, source=orch.binding_source)
+            orch.clear_attention("vision")
+            orch.show_attention([(4, 5)], source="vision")
+            await asyncio.sleep(0.02)
+            assert orch._attention_task is not None
+
+            st_same = {**st1, "game_id": "g1", "current_node_id": 1001}
+            sess.katrain._state = st_same
+            orch.on_game_state(st_same, source=orch.binding_source)
+            assert orch._attention_task is not None
+
+            sess.katrain._state = st1
+            orch.on_game_state(st1, source=orch.binding_source)
+            assert orch._attention_task is not None
             await orch.shutdown()
 
         asyncio.run(run())

@@ -33,6 +33,7 @@ export type MachineEvent =
   | { type: 'SETUP_COMPLETE'; setupId: string }
   | { type: 'MOVE_CONFIRMED'; row: number; col: number; color: number }
   | { type: 'MOVE_PENDING'; row: number; col: number }
+  | { type: 'AMBIGUOUS_STONE'; row: number; col: number }
   | { type: 'RECHECK' } | { type: 'RELIGHT' }
   | { type: 'PAUSE'; leds: LedPoint[]; blink?: boolean } | { type: 'RESUME' } | { type: 'STOP' };
 export const initialState: BaipuMachineState = {
@@ -43,6 +44,7 @@ const OFF: Command = { kind: 'leds', steady: [], blink: [] };
 const none = (state: BaipuMachineState) => ({ state, commands: [] as Command[] });
 const stoneLed = (v: number): LedColor => v === 2 ? 'white' : 'black';
 const isNext = (n: NextStone | null, r: number, c: number, v: number) => !!n && n.row === r && n.col === c && n.color === v;
+const samePoint = (p: NextStone | null | undefined, row: number, col: number) => !!p && p.row === row && p.col === col;
 const canWitness = (s: BaipuMachineState) => s.stage !== 'post' && !!s.transaction?.requiresPlacement;
 export function setupLeds(s: BaipuMachineState): { steady: LedPoint[]; blink: LedPoint[] } {
   return {
@@ -63,7 +65,7 @@ function setup(s: BaipuMachineState, stage: TransactionStage, board: Board, reas
 }
 function finish(s: BaipuMachineState) {
   return { state: { ...s, phase: 'advancing' as const, setupId: null },
-    commands: [{ kind: 'armMoves', armed: false }, OFF, { kind: 'matched' }] as Command[] };
+    commands: [{ kind: 'matched' }] as Command[] };
 }
 function placed(s: BaipuMachineState) {
   const tx = s.transaction!;
@@ -116,7 +118,8 @@ export function reduce(s: BaipuMachineState, e: MachineEvent): { state: BaipuMac
       if (isNext(s.next, e.row, e.col, e.color)) return placed(s);
       return setup({ ...s, wrong: [e.row, e.col] }, 'place', s.transaction.cleared, 'wrong');
     case 'MOVE_PENDING':
-      return s.phase === 'await' && s.next?.row === e.row && s.next.col === e.col
+    case 'AMBIGUOUS_STONE':
+      return s.phase === 'await' && samePoint(s.next, e.row, e.col)
         ? { state: s, commands: [OFF, { kind: 'relightLater', ms: 3000 }] } : none(s);
     case 'RELIGHT':
       if (s.phase === 'setup') return { state: s, commands: [{ kind: 'leds', ...setupLeds(s) }] };

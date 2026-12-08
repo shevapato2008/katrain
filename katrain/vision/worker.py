@@ -683,6 +683,10 @@ class _VisionWorkerLoop:
                                     logger.info("monitor move confirmed: (%d,%d) color=%d", row, col, color)
                                     self._emit_event(move_event(self._game_active, row, col, color))
                                     self._move_detector.force_sync(observed_board)
+                                    claimed_this_frame = (int(row), int(col), int(color))
+                                    accept_fn = getattr(self._sync, "accept_monitor_move", None)
+                                    if callable(accept_fn):
+                                        accept_fn(int(row), int(col), int(color))
                             else:
                                 if isinstance(extractor, BoardStateExtractor):
                                     assignment = assignments.get((row, col))

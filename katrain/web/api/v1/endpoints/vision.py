@@ -8,7 +8,7 @@ import httpx
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from katrain.web.api.v1.endpoints.auth import get_current_user_optional
 from katrain.web.core.ranked_session_guard import (
     RankedVisionBinding,
@@ -514,6 +514,24 @@ class ExpectedBoardRequest(BaseModel):
     board: list[list[int]]  # vision coords, row 0 = top
 
 
+class MonitorStepRequest(BaseModel):
+    monitor: bool | None = None
+    paused: bool | None = None
+    armed: bool | None = None
+    expected_board: list[list[int]] | None = None
+    setup_target: list[list[int]] | None = None
+    setup_id: str | None = None
+
+    @field_validator("expected_board", "setup_target")
+    @classmethod
+    def _validate_board_shape(cls, value: list[list[int]] | None) -> list[list[int]] | None:
+        if value is None:
+            return None
+        if len(value) != 19 or any(not isinstance(row, list) or len(row) != 19 for row in value):
+            raise ValueError("Board must be a 19x19 matrix")
+        return value
+
+
 class EngineMoveRecoveryRequest(BaseModel):
     session_id: str
     recovery_token: str
@@ -556,6 +574,42 @@ async def set_expected_board(request: Request, body: ExpectedBoardRequest):
     if getattr(vision, "bound_session_id", None):
         raise HTTPException(status_code=409, detail="Bound games use digital authority; use vision resync")
     vision.set_expected_board(np.array(body.board, dtype=int))
+    return {"ok": True}
+
+
+@router.post("/monitor-step")
+async def monitor_step(request: Request, body: MonitorStepRequest):
+    """Atomically apply monitor-mode state/board transitions in one HTTP call."""
+    vision = _get_vision(request)
+    if body.expected_board is not None and getattr(vision, "bound_session_id", None):
+        raise HTTPException(status_code=409, detail="Bound games use digital authority; use vision resync")
+    import numpy as np
+
+    expected_arr = np.array(body.expected_board, dtype=int) if body.expected_board is not None else None
+    setup_arr = np.array(body.setup_target, dtype=int) if body.setup_target is not None else None
+    apply_fn = getattr(vision, "apply_monitor_step", None)
+    if callable(apply_fn):
+        apply_fn(
+            monitor=body.monitor,
+            paused=body.paused,
+            armed=body.armed,
+            expected_board=expected_arr,
+            setup_target=setup_arr,
+            setup_id=body.setup_id,
+        )
+    else:
+        if body.monitor is not None:
+            vision.set_monitor(body.monitor)
+        if body.paused is not None:
+            vision.set_paused(body.paused)
+        if body.armed is False or (body.armed is True and (expected_arr is not None or setup_arr is not None)):
+            vision.set_move_armed(False)
+        if setup_arr is not None:
+            vision.enter_setup_mode(setup_arr, **({"setup_id": body.setup_id} if body.setup_id is not None else {}))
+        if expected_arr is not None:
+            vision.set_expected_board(expected_arr)
+        if body.armed is True:
+            vision.set_move_armed(True)
     return {"ok": True}
 
 

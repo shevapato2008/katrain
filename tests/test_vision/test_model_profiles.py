@@ -37,11 +37,11 @@ def test_builtin_profiles_match_json_file():
         "enhance": "clahe",
     }
     assert disk_data["profiles"]["repvgg_grid19"]["params"] == {
-        "confidence_threshold": 0.65,
-        "confidence_keep": 0.45,
-        "confidence_sustain": 0.25,
-        "ambiguous_confidence": 0.75,
-        "move_confirm_fast_confidence": 0.85,
+        "confidence_threshold": 0.50,
+        "confidence_keep": 0.35,
+        "confidence_sustain": 0.20,
+        "ambiguous_confidence": 0.60,
+        "move_confirm_fast_confidence": 0.80,
         "move_confirm_fast_frames": 2,
         "move_confirm_frames": 4,
         "frame_average": 1,
@@ -149,11 +149,11 @@ def test_checked_in_model_sidecars_resolve_expected_profiles():
     repvgg_name, repvgg_params = resolve_vision_profile(models_dir / "repvgg_grid19_320_kl.rknn")
     assert repvgg_name == "repvgg_grid19"
     assert repvgg_params == {
-        "confidence_threshold": 0.65,
-        "confidence_keep": 0.45,
-        "confidence_sustain": 0.25,
-        "ambiguous_confidence": 0.75,
-        "move_confirm_fast_confidence": 0.85,
+        "confidence_threshold": 0.50,
+        "confidence_keep": 0.35,
+        "confidence_sustain": 0.20,
+        "ambiguous_confidence": 0.60,
+        "move_confirm_fast_confidence": 0.80,
         "move_confirm_fast_frames": 2,
         "move_confirm_frames": 4,
         "frame_average": 1,
@@ -165,15 +165,19 @@ def test_resolve_vision_profile_overrides_and_non_profile_keys():
     name, params = resolve_vision_profile(
         "repvgg_grid19_320_kl.rknn",
         overrides={
-            "confidence_threshold": 0.5,
+            "confidence_threshold": 0.42,
             "confidence_keep": None,
+            "ambiguous_confidence": 0.65,
+            "move_confirm_fast_confidence": 0.70,
             "move_confirm_fast_frames": 3,
             "unrelated_key": 123,
         },
     )
     assert name == "repvgg_grid19"
-    assert params["confidence_threshold"] == 0.5
+    assert params["confidence_threshold"] == 0.42
     assert params["confidence_keep"] is None
+    assert params["ambiguous_confidence"] == 0.65
+    assert params["move_confirm_fast_confidence"] == 0.70
     assert params["move_confirm_fast_frames"] == 3
     assert params["frame_average"] == 1
     assert params["enhance"] == "off"
@@ -201,30 +205,34 @@ def test_vision_service_config_profile_precedence_and_cli_integration(monkeypatc
     # 2) repvgg_grid19_320_kl.rknn gets exact calibrated values without CLI overrides
     repvgg_cfg = VisionServiceConfig(model_path="/opt/smartbox/share/katrain-vision/repvgg_grid19_320_kl.rknn")
     assert repvgg_cfg.resolved_profile == "repvgg_grid19"
-    assert repvgg_cfg.confidence_threshold == 0.65
-    assert repvgg_cfg.confidence_keep == 0.45
-    assert repvgg_cfg.confidence_sustain == 0.25
-    assert repvgg_cfg.ambiguous_confidence == 0.75
-    assert repvgg_cfg.move_confirm_fast_confidence == 0.85
+    assert repvgg_cfg.confidence_threshold == 0.50
+    assert repvgg_cfg.confidence_keep == 0.35
+    assert repvgg_cfg.confidence_sustain == 0.20
+    assert repvgg_cfg.ambiguous_confidence == 0.60
+    assert repvgg_cfg.move_confirm_fast_confidence == 0.80
     assert repvgg_cfg.move_confirm_fast_frames == 2
     assert repvgg_cfg.move_confirm_frames == 4
     assert repvgg_cfg.frame_average == 1
     assert repvgg_cfg.enhance == "off"
     worker_cfg = repvgg_cfg.to_worker_config()
-    assert worker_cfg["confidence_keep"] == 0.45
-    assert worker_cfg["confidence_sustain"] == 0.25
+    assert worker_cfg["confidence_keep"] == 0.35
+    assert worker_cfg["confidence_sustain"] == 0.20
     assert worker_cfg["frame_average"] == 1
     assert worker_cfg["enhance"] == "off"
 
-    # 3) Explicit overrides matching default literals win over matched repvgg_grid19 profile
+    # 3) Explicit overrides (including default literals & non-default values) win over matched repvgg_grid19 profile
     override_cfg = VisionServiceConfig(
         model_path="repvgg_grid19_320_kl.rknn",
-        confidence_threshold=0.5,
+        confidence_threshold=0.42,
+        ambiguous_confidence=0.65,
+        move_confirm_fast_confidence=0.70,
         move_confirm_fast_frames=3,
         confidence_keep=None,
     )
     assert override_cfg.resolved_profile == "repvgg_grid19"
-    assert override_cfg.confidence_threshold == 0.5
+    assert override_cfg.confidence_threshold == 0.42
+    assert override_cfg.ambiguous_confidence == 0.65
+    assert override_cfg.move_confirm_fast_confidence == 0.70
     assert override_cfg.move_confirm_fast_frames == 3
     assert override_cfg.confidence_keep is None
     assert override_cfg.frame_average == 1
@@ -278,11 +286,11 @@ def test_vision_service_config_profile_precedence_and_cli_integration(monkeypatc
     cfg_cli = server.settings._vision_config
     assert cfg_cli is not None
     assert cfg_cli.resolved_profile == "repvgg_grid19"
-    assert cfg_cli.confidence_threshold == 0.65
-    assert cfg_cli.confidence_keep == 0.45
-    assert cfg_cli.confidence_sustain == 0.25
-    assert cfg_cli.ambiguous_confidence == 0.75
-    assert cfg_cli.move_confirm_fast_confidence == 0.85
+    assert cfg_cli.confidence_threshold == 0.50
+    assert cfg_cli.confidence_keep == 0.35
+    assert cfg_cli.confidence_sustain == 0.20
+    assert cfg_cli.ambiguous_confidence == 0.60
+    assert cfg_cli.move_confirm_fast_confidence == 0.80
     assert cfg_cli.move_confirm_fast_frames == 2
     assert cfg_cli.move_confirm_frames == 4
     assert cfg_cli.frame_average == 1
@@ -302,7 +310,7 @@ def test_vision_service_config_profile_precedence_and_cli_integration(monkeypatc
     assert cfg_override_cli.move_confirm_frames == 4
     assert cfg_override_cli.frame_average == 1
     assert cfg_override_cli.enhance == "off"
-    assert cfg_override_cli.confidence_threshold == 0.65
+    assert cfg_override_cli.confidence_threshold == 0.50
 
     _reset_settings()
     monkeypatch.setattr(sys, "argv", ["katrain", "--vision-model", "/opt/models/go4_s.rknn"])

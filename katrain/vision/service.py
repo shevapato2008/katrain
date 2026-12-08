@@ -866,6 +866,30 @@ class VisionService:
         if self._worker:
             self._worker.send_command(WorkerCommand(action=CommandType.SET_MOVE_ARMED, data={"armed": armed}))
 
+    def apply_monitor_step(
+        self,
+        *,
+        monitor: bool | None = None,
+        paused: bool | None = None,
+        armed: bool | None = None,
+        expected_board: np.ndarray | None = None,
+        setup_target: np.ndarray | None = None,
+        setup_id: str | None = None,
+    ) -> None:
+        """Apply monitor-mode state/board transitions cleanly in deterministic worker FIFO order."""
+        if monitor is not None:
+            self.set_monitor(monitor)
+        if paused is not None:
+            self.set_paused(paused)
+        if armed is False or (armed is True and (expected_board is not None or setup_target is not None)):
+            self.set_move_armed(False)
+        if setup_target is not None:
+            self.enter_setup_mode(setup_target, **({"setup_id": setup_id} if setup_id is not None else {}))
+        if expected_board is not None:
+            self.set_expected_board(expected_board)
+        if armed is True:
+            self.set_move_armed(True)
+
     def set_game_over(self, ended: bool, *, source=None) -> None:
         """Retire only this binding's processing demand, not the shared camera."""
         with self._metadata_lock:

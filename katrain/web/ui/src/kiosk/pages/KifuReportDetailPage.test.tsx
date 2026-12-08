@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   visionSetupMode: vi.fn().mockResolvedValue(undefined),
   visionMoveDetection: vi.fn().mockResolvedValue(undefined),
   visionExpectedBoard: vi.fn().mockResolvedValue(undefined),
+  visionMonitorStep: vi.fn().mockResolvedValue(undefined),
   visionPause: vi.fn().mockResolvedValue(undefined),
   visionBind: vi.fn().mockResolvedValue(undefined),
   visionUnbind: vi.fn().mockResolvedValue(undefined),
@@ -46,6 +47,7 @@ vi.mock('../../api', async (original) => {
       visionSetupMode: (...args: unknown[]) => mocks.visionSetupMode(...args),
       visionMoveDetection: (...args: unknown[]) => mocks.visionMoveDetection(...args),
       visionExpectedBoard: (...args: unknown[]) => mocks.visionExpectedBoard(...args),
+      visionMonitorStep: (...args: unknown[]) => mocks.visionMonitorStep(...args),
       visionPause: (...args: unknown[]) => mocks.visionPause(...args),
       visionBind: (...args: unknown[]) => mocks.visionBind(...args),
       visionUnbind: (...args: unknown[]) => mocks.visionUnbind(...args),
@@ -336,6 +338,7 @@ describe('职业报告内联实体盘', () => {
     mocks.visionSetupMode.mockClear().mockResolvedValue(undefined);
     mocks.visionMoveDetection.mockClear().mockResolvedValue(undefined);
     mocks.visionExpectedBoard.mockClear().mockResolvedValue(undefined);
+    mocks.visionMonitorStep.mockClear().mockResolvedValue(undefined);
     mocks.visionPause.mockClear().mockResolvedValue(undefined);
     mocks.visionStatus.mockResolvedValue({
       enabled: true,

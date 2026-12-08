@@ -46,6 +46,9 @@ export function usePhysicalBaipu(opts: PhysicalBaipuOptions): PhysicalBaipuState
   const sessionRef = useRef(crypto.randomUUID()), serialRef = useRef(0);
   const activeRef = useRef(false), genRef = useRef(0), processedRef = useRef(-1);
   const queueRef = useRef<Promise<void>>(Promise.resolve());
+  const ledTailRef = useRef<Promise<void>>(Promise.resolve());
+  const ledGenRef = useRef(0);
+  const blinkLedGenRef = useRef(0);
   const previousRef = useRef<{ key: string; k: number } | null>(null);
   const prevPaused = useRef(paused);
   const relightTimer = useRef<number | undefined>(undefined);
@@ -53,17 +56,43 @@ export function usePhysicalBaipu(opts: PhysicalBaipuOptions): PhysicalBaipuState
   const blinkOn = useRef(true), lastLedKey = useRef('');
   const dispatchRef = useRef<(e: MachineEvent) => void>(() => {});
 
-  const renderLeds = useCallback(() => {
-    const pts = blinkOn.current ? [...steadyRef.current, ...blinkRef.current] : steadyRef.current;
-    const key = JSON.stringify(pts);
-    if (key === lastLedKey.current) return Promise.resolve();
-    lastLedKey.current = key;
-    return (pts.length ? LedAPI.points(pts) : LedAPI.clear()).then(r => setLedOk(r.connected)).catch(() => setLedOk(false));
+  const enqueueLed = useCallback((ledGen: number, fn: () => Promise<void>, requireActive = true) => {
+    const gen = genRef.current;
+    const next = ledTailRef.current.then(async () => {
+      if (ledGen !== ledGenRef.current) return;
+      if (requireActive && (!activeRef.current || gen !== genRef.current)) return;
+      await fn();
+    });
+    ledTailRef.current = next.catch(() => {});
+    return next;
   }, []);
+  const renderLeds = useCallback((ledGen: number) => {
+    const gen = genRef.current;
+    return enqueueLed(ledGen, async () => {
+      const pts = blinkOn.current ? [...steadyRef.current, ...blinkRef.current] : steadyRef.current;
+      const key = JSON.stringify(pts);
+      if (key === lastLedKey.current) return;
+      lastLedKey.current = key;
+      try {
+        const r = await (pts.length ? LedAPI.points(pts) : LedAPI.clear());
+        if (activeRef.current && gen === genRef.current && ledGen === ledGenRef.current) {
+          setLedOk(r.connected);
+        }
+      } catch {
+        if (activeRef.current && gen === genRef.current && ledGen === ledGenRef.current) {
+          setLedOk(false);
+        }
+      }
+    });
+  }, [enqueueLed]);
   const setLeds = useCallback((steady: LedPoint[], blink: LedPoint[]) => {
+    ledGenRef.current += 1;
+    const ledGen = ledGenRef.current;
+    blinkLedGenRef.current = blink.length ? ledGen : 0;
     steadyRef.current = steady;
     if (JSON.stringify(blinkRef.current) !== JSON.stringify(blink)) blinkOn.current = true;
-    blinkRef.current = blink; return renderLeds();
+    blinkRef.current = blink;
+    return renderLeds(ledGen);
   }, [renderLeds]);
   const run = useCallback(async (cmd: Command) => {
     switch (cmd.kind) {
@@ -71,7 +100,7 @@ export function usePhysicalBaipu(opts: PhysicalBaipuOptions): PhysicalBaipuState
       case 'expectedBoard': await API.visionExpectedBoard(cmd.board); break;
       case 'armMoves': await API.visionMoveDetection(cmd.armed); break;
       case 'pause': await API.visionPause(cmd.paused); break;
-      case 'leds': await setLeds(cmd.steady, cmd.blink); break;
+      case 'leds': return setLeds(cmd.steady, cmd.blink);
       case 'relightLater': {
         window.clearTimeout(relightTimer.current);
         const gen = genRef.current;
@@ -83,13 +112,36 @@ export function usePhysicalBaipu(opts: PhysicalBaipuOptions): PhysicalBaipuState
   }, [setLeds]);
   const enqueue = useCallback((commands: Command[]) => {
     const gen = genRef.current;
+    if (commands.some(c => c.kind === 'leds')) {
+      ledGenRef.current += 1;
+    }
     queueRef.current = queueRef.current.then(async () => {
-      for (const cmd of commands) {
+      for (let i = 0; i < commands.length; i += 1) {
         if (!activeRef.current || gen !== genRef.current) return;
+        const cmd = commands[i];
+        const next1 = commands[i + 1];
+        const next2 = commands[i + 2];
+        const next3 = commands[i + 3];
+        if (
+          typeof API.visionMonitorStep === 'function' &&
+          cmd.kind === 'armMoves' && !cmd.armed &&
+          next1?.kind === 'expectedBoard' &&
+          next2?.kind === 'armMoves' && next2.armed &&
+          next3?.kind === 'leds'
+        ) {
+          try {
+            await Promise.all([
+              API.visionMonitorStep({ armed: true, expected_board: next1.board }),
+              setLeds(next3.steady, next3.blink),
+            ]);
+          } catch { return; }
+          i += 3;
+          continue;
+        }
         try { await run(cmd); } catch { return; } // Do not arm or light guidance after a failed target update.
       }
     });
-  }, [run]);
+  }, [run, setLeds]);
   const dispatch = useCallback((e: MachineEvent) => {
     const previous = machineRef.current;
     const result = reduce(previous, e);
@@ -107,7 +159,7 @@ export function usePhysicalBaipu(opts: PhysicalBaipuOptions): PhysicalBaipuState
 
   useEffect(() => {
     if (!enabled || !visionConnected) return;
-    genRef.current += 1; activeRef.current = true;
+    genRef.current += 1; ledGenRef.current += 1; activeRef.current = true;
     const o = optsRef.current;
     processedRef.current = o.syncEvents.at(-1)?.seq ?? processedRef.current;
     previousRef.current = { key, k: o.k }; prevPaused.current = o.paused;
@@ -120,7 +172,8 @@ export function usePhysicalBaipu(opts: PhysicalBaipuOptions): PhysicalBaipuState
       if (o.paused) dispatch({ type: 'PAUSE', leds: o.hintLeds, blink: o.hintBlink });
     }
     return () => {
-      activeRef.current = false; genRef.current += 1;
+      activeRef.current = false; genRef.current += 1; ledGenRef.current += 1;
+      const cleanupLedGen = ledGenRef.current;
       window.clearTimeout(relightTimer.current);
       machineRef.current = initialState; setUi(initialState); setStuck(false);
       steadyRef.current = []; blinkRef.current = []; lastLedKey.current = '';
@@ -128,8 +181,10 @@ export function usePhysicalBaipu(opts: PhysicalBaipuOptions): PhysicalBaipuState
         await API.visionMoveDetection(false).catch(() => {});
         await API.visionPause(false).catch(() => {});
         await API.visionMonitor(false).catch(() => {});
-        await LedAPI.clear().catch(() => {});
       });
+      void enqueueLed(cleanupLedGen, async () => {
+        await LedAPI.clear().catch(() => {});
+      }, false);
     };
     // Other values start a transaction below, without replacing the monitor lifecycle.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -174,12 +229,18 @@ export function usePhysicalBaipu(opts: PhysicalBaipuOptions): PhysicalBaipuState
         case 'setup_complete': if (d.setup_id) dispatch({ type: 'SETUP_COMPLETE', setupId: d.setup_id }); break;
         case 'move_confirmed': if (d.row != null && d.col != null && d.color != null) dispatch({ type: 'MOVE_CONFIRMED', row: d.row, col: d.col, color: d.color }); break;
         case 'move_pending': if (d.row != null && d.col != null) dispatch({ type: 'MOVE_PENDING', row: d.row, col: d.col }); break;
+        case 'ambiguous_stone': if (d.row != null && d.col != null) dispatch({ type: 'AMBIGUOUS_STONE', row: d.row, col: d.col }); break;
       }
     }
   }, [enabled, syncEvents, dispatch]);
   useEffect(() => {
     if (!enabled) return;
-    const id = window.setInterval(() => { if (blinkRef.current.length) { blinkOn.current = !blinkOn.current; void renderLeds(); } }, BLINK_MS);
+    const id = window.setInterval(() => {
+      if (blinkRef.current.length && blinkLedGenRef.current === ledGenRef.current) {
+        blinkOn.current = !blinkOn.current;
+        void renderLeds(ledGenRef.current);
+      }
+    }, BLINK_MS);
     return () => window.clearInterval(id);
   }, [enabled, renderLeds]);
   const hintKey = JSON.stringify([hintLeds, hintBlink ?? true]);

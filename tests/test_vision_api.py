@@ -113,6 +113,104 @@ class TestMonitorPauseArmExpectedBoard:
         assert fake.expected_boards[-1][3][3] == 1
 
 
+class TestMonitorStepEndpoint:
+    def test_monitor_step_atomic_disarm_expected_rearm_and_setup_fields(self):
+        from unittest.mock import MagicMock
+        from katrain.vision.config_service import VisionServiceConfig
+        from katrain.vision.ipc import CommandType
+        from katrain.vision.service import VisionService
+
+        svc = VisionService(VisionServiceConfig())
+        svc._worker = MagicMock()
+        app = FastAPI()
+        app.include_router(vision.router, prefix="/api/v1/vision")
+        app.state.vision = svc
+        client = TestClient(app)
+
+        board = [[0] * 19 for _ in range(19)]
+        board[3][3] = 1
+        r = client.post("/api/v1/vision/monitor-step", json={"armed": True, "expected_board": board})
+        assert r.status_code == 200 and r.json() == {"ok": True}
+
+        cmds = [call.args[0] for call in svc._worker.send_command.call_args_list]
+        assert [c.action for c in cmds] == [
+            CommandType.SET_MOVE_ARMED,
+            CommandType.SET_EXPECTED_BOARD,
+            CommandType.SET_MOVE_ARMED,
+        ]
+        assert cmds[0].data == {"armed": False}
+        assert cmds[1].data["board"] == board
+        assert cmds[2].data == {"armed": True}
+
+        svc._worker.send_command.reset_mock()
+        setup_board = [[0] * 19 for _ in range(19)]
+        setup_board[4][4] = 2
+        r2 = client.post(
+            "/api/v1/vision/monitor-step",
+            json={
+                "monitor": True,
+                "paused": False,
+                "armed": False,
+                "setup_target": setup_board,
+                "setup_id": "s:entry:1",
+            },
+        )
+        assert r2.status_code == 200 and r2.json() == {"ok": True}
+        cmds2 = [call.args[0] for call in svc._worker.send_command.call_args_list]
+        assert [c.action for c in cmds2] == [
+            CommandType.SET_MONITOR,
+            CommandType.SET_PAUSED,
+            CommandType.SET_MOVE_ARMED,
+            CommandType.ENTER_SETUP_MODE,
+        ]
+        assert cmds2[0].data == {"active": True}
+        assert cmds2[1].data == {"paused": False}
+        assert cmds2[2].data == {"armed": False}
+        assert cmds2[3].data == {"target_board": setup_board, "setup_id": "s:entry:1"}
+
+    def test_monitor_step_rejects_expected_board_when_bound_with_409(self):
+        from unittest.mock import MagicMock
+        from katrain.vision.config_service import VisionServiceConfig
+        from katrain.vision.service import VisionService
+
+        svc = VisionService(VisionServiceConfig())
+        svc._worker = MagicMock()
+        svc._bound_session_id = "sess-1"
+        app = FastAPI()
+        app.include_router(vision.router, prefix="/api/v1/vision")
+        app.state.vision = svc
+
+        board = [[0] * 19 for _ in range(19)]
+        r = TestClient(app).post("/api/v1/vision/monitor-step", json={"armed": True, "expected_board": board})
+        assert r.status_code == 409
+        svc._worker.send_command.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"expected_board": [[0]]},
+            {"expected_board": [[0] * 19 for _ in range(18)]},
+            {"expected_board": [[0] * 18] + [[0] * 19 for _ in range(18)]},
+            {"setup_target": [[0] * 19 for _ in range(20)]},
+            {"setup_target": []},
+        ],
+    )
+    def test_monitor_step_rejects_non_19x19_boards_with_422(self, payload):
+        from unittest.mock import MagicMock
+        from katrain.vision.config_service import VisionServiceConfig
+        from katrain.vision.service import VisionService
+
+        svc = VisionService(VisionServiceConfig())
+        svc._worker = MagicMock()
+        app = FastAPI()
+        app.include_router(vision.router, prefix="/api/v1/vision")
+        app.state.vision = svc
+
+        r = TestClient(app).post("/api/v1/vision/monitor-step", json=payload)
+        assert r.status_code == 422
+        svc._worker.send_command.assert_not_called()
+
+
 class _FakeOrch:
     def __init__(self):
         self.resynced = 0

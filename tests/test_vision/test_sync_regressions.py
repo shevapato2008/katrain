@@ -303,3 +303,64 @@ class TestSetExpectedBoardExitsSetupMode:
         events = sync.update(target.copy(), board_detected=True)
         assert sync.state == SyncState.SYNCED
         assert [e.type for e in events] == [SyncEventType.BOARD_REACQUIRED, SyncEventType.SYNCED]
+
+
+class TestMonitorAcceptedSuppression:
+    def test_accept_monitor_move_suppresses_illegal_change_without_owning_or_masking_diff_count(self):
+        sync = _synced_machine(illegal_change_frames=3)
+        sync.set_expected_board(empty_board(), expected_node_id=99)
+        sync.accept_monitor_move(3, 3, BLACK)
+        assert sync.has_confirmed_move is False
+
+        observed = board_with({(3, 3): BLACK})
+        for _ in range(6):
+            events = sync.update(observed)
+            assert all(e.type != SyncEventType.ILLEGAL_CHANGE for e in events)
+            # diff_count remains unmasked (1 != 0), so versioned expected_node_id SYNCED ack never fires.
+            assert not any(e.type == SyncEventType.SYNCED and e.data.get("expected_node_id") == 99 for e in events)
+            assert sync.state == SyncState.SYNCED
+
+        # Real unexpected stone at another cell still reports ILLEGAL_CHANGE without blaming (3, 3).
+        observed_extra = board_with({(3, 3): BLACK, (4, 4): WHITE})
+        illegal_events = []
+        for _ in range(3):
+            illegal_events = [e for e in sync.update(observed_extra) if e.type == SyncEventType.ILLEGAL_CHANGE]
+        assert len(illegal_events) == 1
+        assert illegal_events[0].data["positions"] == [(4, 4, WHITE)]
+
+    def test_monitor_accepted_clears_on_removal_color_change_expected_setup_and_reset(self):
+        sync = _synced_machine(illegal_change_frames=2)
+        sync.accept_monitor_move(3, 3, BLACK)
+        assert sync.update(board_with({(3, 3): BLACK})) == []
+
+        # Removing the accepted stone prunes it so re-appearing without re-accept triggers ILLEGAL_CHANGE.
+        assert sync.update(empty_board()) == []
+        assert (3, 3) not in sync._monitor_accepted
+        reappeared = board_with({(3, 3): BLACK})
+        events = []
+        for _ in range(2):
+            events = sync.update(reappeared)
+        assert [e.type for e in events] == [SyncEventType.ILLEGAL_CHANGE]
+
+        # Color swap at (3, 3) prunes the old accepted stone and triggers ILLEGAL_CHANGE.
+        sync.reset(empty_board())
+        sync.accept_monitor_move(3, 3, BLACK)
+        swapped = board_with({(3, 3): WHITE})
+        events = []
+        for _ in range(2):
+            events = sync.update(swapped)
+        assert [e.type for e in events] == [SyncEventType.ILLEGAL_CHANGE]
+        assert events[0].data["positions"] == [(3, 3, WHITE)]
+
+        # set_expected_board, enter_setup_mode, and reset all clear _monitor_accepted.
+        sync.accept_monitor_move(5, 5, BLACK)
+        sync.set_expected_board(empty_board())
+        assert sync._monitor_accepted == {}
+
+        sync.accept_monitor_move(5, 5, BLACK)
+        sync.enter_setup_mode(empty_board(), setup_id="s:1")
+        assert sync._monitor_accepted == {}
+
+        sync.accept_monitor_move(5, 5, BLACK)
+        sync.reset(empty_board())
+        assert sync._monitor_accepted == {}

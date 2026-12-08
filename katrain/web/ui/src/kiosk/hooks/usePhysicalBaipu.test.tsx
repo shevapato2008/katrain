@@ -20,6 +20,7 @@ vi.mock('../../api/ledApi', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../api/ledApi')>();
   return { ...actual, LedAPI: { points: ledPoints, clear: ledClear } };
 });
+import { API } from '../../api';
 import { usePhysicalBaipu, type PhysicalBaipuOptions } from './usePhysicalBaipu';
 const empty = () => Array.from({ length: 3 }, () => Array(3).fill(0));
 const step: BaipuStep = { kind: 'move', move_index: 0, property: 'B', row: 1, col: 1, color: 'B', removed: [], board_hash: 'h' };
@@ -202,5 +203,150 @@ describe('physical transaction IO', () => {
       vi.unstubAllGlobals();
       vi.restoreAllMocks();
     }
+  });
+  it('coalesces awaitPlacement into parallel visionMonitorStep + setLeds and avoids OFF flicker on finish', async () => {
+    let finishStep!: () => void;
+    const monitorStep = vi.fn().mockImplementation(
+      () => new Promise<void>((r) => { finishStep = r; }),
+    );
+    (API as Record<string, unknown>).visionMonitorStep = monitorStep;
+    try {
+      const step0: BaipuStep = { kind: 'move', move_index: 0, property: 'B', row: 1, col: 1, color: 'B', removed: [], board_hash: 'h0' };
+      const step1: BaipuStep = { kind: 'move', move_index: 1, property: 'W', row: 0, col: 2, color: 'W', removed: [], board_hash: 'h1' };
+      const board1 = empty();
+      board1[1][1] = 1;
+      const onMatched = vi.fn();
+      const opts0: PhysicalBaipuOptions = {
+        ...base(), k: 0, board: empty(), step: step0, next: { row: 1, col: 1, color: 1 }, onMatched,
+      };
+      const { rerender } = renderHook((p) => usePhysicalBaipu(p), { initialProps: opts0 });
+      await settle();
+      const id = setupId();
+
+      // Complete entry setup -> coalesces into monitorStep + ledPoints (no visionMoveDetection / visionExpectedBoard)
+      arm.mockClear();
+      (API.visionExpectedBoard as ReturnType<typeof vi.fn>).mockClear();
+      ledPoints.mockClear();
+      ledClear.mockClear();
+      rerender({ ...opts0, syncEvents: [ev(0, 'setup_complete', { setup_id: id })] });
+      await act(async () => { await slow(10); });
+
+      expect(monitorStep).toHaveBeenCalledTimes(1);
+      expect(monitorStep).toHaveBeenLastCalledWith({ armed: true, expected_board: empty() });
+      // Parallel: LedAPI.points already fired before monitorStep resolved!
+      expect(ledPoints).toHaveBeenCalledWith([{ row: 1, col: 1, color: 'black' }]);
+      expect(arm).not.toHaveBeenCalled();
+      expect(API.visionExpectedBoard).not.toHaveBeenCalled();
+
+      await act(async () => { finishStep(); });
+      await settle();
+
+      // Confirm move 0 -> finish emits matched() without LedAPI.clear() or visionMoveDetection(false)
+      ledClear.mockClear();
+      ledPoints.mockClear();
+      monitorStep.mockClear().mockResolvedValue(undefined);
+      rerender({ ...opts0, syncEvents: [ev(0, 'setup_complete', { setup_id: id }), ev(1, 'move_confirmed', { row: 1, col: 1, color: 1 })] });
+      await act(async () => { await slow(10); });
+      expect(onMatched).toHaveBeenCalledTimes(1);
+
+      // Cursor advances k: 0 -> 1 (verified): coalesced monitorStep + direct ledPoints transition without intermediate ledClear
+      rerender({ ...opts0, k: 1, board: board1, step: step1, next: { row: 0, col: 2, color: 2 }, syncEvents: [ev(0, 'setup_complete', { setup_id: id }), ev(1, 'move_confirmed', { row: 1, col: 1, color: 1 })] });
+      await settle();
+      expect(monitorStep).toHaveBeenLastCalledWith({ armed: true, expected_board: board1 });
+      expect(ledPoints).toHaveBeenCalledWith([{ row: 0, col: 2, color: 'white' }]);
+      expect(ledClear).not.toHaveBeenCalled();
+      expect(arm).not.toHaveBeenCalled();
+    } finally {
+      delete (API as Record<string, unknown>).visionMonitorStep;
+    }
+  });
+  it('handles ambiguous_stone on s.next by clearing glare immediately and relighting after 3000ms', async () => {
+    vi.useFakeTimers();
+    const opts = base();
+    const { rerender } = renderHook((p) => usePhysicalBaipu(p), { initialProps: opts });
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+    const id = setupId();
+
+    rerender({ ...opts, syncEvents: [ev(0, 'setup_complete', { setup_id: id })] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    expect(ledPoints).toHaveBeenLastCalledWith([{ row: 1, col: 1, color: 'black' }]);
+
+    ledClear.mockClear();
+    ledPoints.mockClear();
+    // Other intersection is ignored
+    rerender({ ...opts, syncEvents: [ev(0, 'setup_complete', { setup_id: id }), ev(1, 'ambiguous_stone', { row: 2, col: 2, color: 2 })] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    expect(ledClear).not.toHaveBeenCalled();
+
+    // s.next intersection clears glare immediately and relights after 3000ms
+    rerender({ ...opts, syncEvents: [ev(0, 'setup_complete', { setup_id: id }), ev(1, 'ambiguous_stone', { row: 2, col: 2, color: 2 }), ev(2, 'ambiguous_stone', { row: 1, col: 1, color: 2 })] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    expect(ledClear).toHaveBeenCalledTimes(1);
+    expect(ledPoints).not.toHaveBeenCalled();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(ledPoints).toHaveBeenLastCalledWith([{ row: 1, col: 1, color: 'black' }]);
+  });
+  it('serializes BLINK_MS ticks behind slow LedAPI calls and aborts stale blink ticks on transition', async () => {
+    vi.useFakeTimers();
+    const opts = base();
+    const { rerender } = renderHook((p) => usePhysicalBaipu(p), { initialProps: opts });
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+    const id = setupId();
+
+    let finishFirstBlink!: (v: { connected: boolean }) => void;
+    ledPoints.mockImplementationOnce(() => new Promise((r) => { finishFirstBlink = r; }));
+    ledPoints.mockClear();
+    ledClear.mockClear();
+
+    // Trigger setup_progress with an extra stone (starts slow LedAPI.points and BLINK_MS interval)
+    rerender({ ...opts, syncEvents: [ev(0, 'setup_progress', { setup_id: id, missing: [], extra: [[0, 0, 2]] })] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    expect(ledPoints).toHaveBeenCalledTimes(1);
+    expect(ledClear).not.toHaveBeenCalled();
+
+    // Advance past BLINK_MS (450ms) while first LedAPI.points is still unresolved -> blink tick is queued behind it
+    await act(async () => { await vi.advanceTimersByTimeAsync(460); });
+    expect(ledClear).not.toHaveBeenCalled();
+
+    // Now setup completes before the slow LedAPI.points finishes -> transitions to await ([1,1])
+    ledPoints.mockResolvedValue({ connected: true });
+    rerender({ ...opts, syncEvents: [ev(0, 'setup_progress', { setup_id: id, missing: [], extra: [[0, 0, 2]] }), ev(1, 'setup_complete', { setup_id: id })] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+
+    // Resolve the slow first LedAPI.points: queued stale blink tick MUST be skipped (no ledClear), and [1,1] lights!
+    ledClear.mockClear();
+    await act(async () => { finishFirstBlink({ connected: true }); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    expect(ledClear).not.toHaveBeenCalled();
+    expect(ledPoints).toHaveBeenLastCalledWith([{ row: 1, col: 1, color: 'black' }]);
+  });
+  it('serializes unmount LedAPI.clear behind slow BLINK_MS LedAPI.points even when activeRef is false', async () => {
+    vi.useFakeTimers();
+    const opts = base();
+    const { rerender, unmount } = renderHook((p) => usePhysicalBaipu(p), { initialProps: opts });
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+    const id = setupId();
+
+    // Enter blinking state (setup_progress with extra stone) -> initial blink on -> interval off -> slow interval on
+    rerender({ ...opts, syncEvents: [ev(0, 'setup_progress', { setup_id: id, missing: [], extra: [[0, 0, 2]] })] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    // 450ms -> blink off (ledClear)
+    await act(async () => { await vi.advanceTimersByTimeAsync(450); });
+    let finishBlinkPoints!: (v: { connected: boolean }) => void;
+    ledPoints.mockImplementationOnce(() => new Promise((r) => { finishBlinkPoints = r; }));
+    // 900ms -> blink on (slow LedAPI.points from setInterval)
+    await act(async () => { await vi.advanceTimersByTimeAsync(450); });
+    expect(ledPoints).toHaveBeenLastCalledWith([{ row: 0, col: 0, color: 'remove' }]);
+
+    ledClear.mockClear();
+    unmount();
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    // Unmount clear must wait on ledTailRef until the in-flight blink LedAPI.points resolves!
+    expect(ledClear).not.toHaveBeenCalled();
+
+    await act(async () => { finishBlinkPoints({ connected: true }); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    expect(ledClear).toHaveBeenCalledTimes(1);
   });
 });

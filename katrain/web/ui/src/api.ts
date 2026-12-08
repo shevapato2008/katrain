@@ -965,6 +965,15 @@ export const API = {
     apiPost("/api/v1/vision/move-detection", { armed }),
   visionExpectedBoard: (board: number[][]): Promise<void> =>
     apiPost("/api/v1/vision/expected-board", { board }),
+  visionMonitorStep: (payload: {
+    monitor?: boolean;
+    paused?: boolean;
+    armed?: boolean;
+    expected_board?: number[][];
+    setup_target?: number[][];
+    setup_id?: string;
+  }): Promise<void> =>
+    apiPost("/api/v1/vision/monitor-step", payload),
   // 摄像头此刻看到的整盘(识别坐标)。摆谱「摆好了，继续」拿它当 setup 目标 —— 整盘逐子精确匹配
   // 在中后盘可能被一颗认不稳的子卡住,按现状接着摆是唯一不改后端的出口。
   visionDetectedBoard: (): Promise<VisionDetectedBoardResponse> =>

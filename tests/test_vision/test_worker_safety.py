@@ -1920,7 +1920,7 @@ def test_frame_average_one_bypasses_averager_add_and_skips_all_redundant_witness
     ).to_worker_config()
     assert cfg["frame_average"] == 1
     assert cfg["move_confirm_fast_frames"] == 2
-    assert cfg["move_confirm_fast_confidence"] == 0.85
+    assert cfg["move_confirm_fast_confidence"] == 0.80
     assert cfg["move_confirm_frames"] == 4
     assert cfg["enhance"] == "off"
 

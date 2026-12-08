@@ -31,6 +31,7 @@ const hardwareMocks = vi.hoisted(() => ({
   visionSetupMode: vi.fn().mockResolvedValue(undefined),
   visionMoveDetection: vi.fn().mockResolvedValue(undefined),
   visionExpectedBoard: vi.fn().mockResolvedValue(undefined),
+  visionMonitorStep: vi.fn().mockResolvedValue(undefined),
   visionPause: vi.fn().mockResolvedValue(undefined),
   visionBind: vi.fn().mockResolvedValue(undefined),
   visionUnbind: vi.fn().mockResolvedValue(undefined),
@@ -83,6 +84,7 @@ vi.mock('../../api', async (original) => {
       visionSetupMode: (...args: unknown[]) => hardwareMocks.visionSetupMode(...args),
       visionMoveDetection: (...args: unknown[]) => hardwareMocks.visionMoveDetection(...args),
       visionExpectedBoard: (...args: unknown[]) => hardwareMocks.visionExpectedBoard(...args),
+      visionMonitorStep: (...args: unknown[]) => hardwareMocks.visionMonitorStep(...args),
       visionPause: (...args: unknown[]) => hardwareMocks.visionPause(...args),
       visionBind: (...args: unknown[]) => hardwareMocks.visionBind(...args),
       visionUnbind: (...args: unknown[]) => hardwareMocks.visionUnbind(...args),
@@ -1157,6 +1159,7 @@ describe('屏 20 · 报告内联实体盘', () => {
     hardwareMocks.visionSetupMode.mockClear().mockResolvedValue(undefined);
     hardwareMocks.visionMoveDetection.mockClear().mockResolvedValue(undefined);
     hardwareMocks.visionExpectedBoard.mockClear().mockResolvedValue(undefined);
+    hardwareMocks.visionMonitorStep.mockClear().mockResolvedValue(undefined);
     hardwareMocks.visionPause.mockClear().mockResolvedValue(undefined);
     hardwareMocks.visionStatus.mockResolvedValue({
       enabled: true,

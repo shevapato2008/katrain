@@ -132,6 +132,7 @@ REFERENCE_MODES = ("off", "shadow", "on")
 # 而且顺手销毁了参考帧(RESET_SYNC → _invalidate_reference),等于在最需要否决的时刻自废武功。
 DENIAL_ZNCC = REFERENCE_ZNCC
 LOCAL_BOOTSTRAP_SECONDS = 8.0
+_STICKY_FAILURE_REASONS = frozenset({"board_lost", "degraded", "exposure", "camera_dropout"})
 
 
 @dataclass(frozen=True)
@@ -480,6 +481,8 @@ class InProcessAdapter:
         self._last_camera_frame_seq: int = 0
         self._last_camera_frame_ts: float = 0.0
         self._frame_usable: bool = False
+        self._frame_unusable_reason: str = ""
+        self._last_published_board: np.ndarray | None = None
         self._consecutive_none_frames: int = 0
         self._diag_ring: deque = deque(maxlen=10)
         self._dump_ring: deque = deque(maxlen=DUMP_MAX_FRAMES)
@@ -1645,6 +1648,9 @@ class InProcessAdapter:
                 with self._preview_lock:
                     self._preview_jpeg = None
                 self._usb_waiting_fresh = True
+                self._frame_usable = False
+                self._frame_unusable_reason = "usb_recovery"
+                self._last_published_board = None
                 self._publish_status(None)
                 self._usb_ack.set()
             return True
@@ -1703,6 +1709,7 @@ class InProcessAdapter:
             self._motion_filter.reset()
         self._prev_observed_board = None
         self._last_stable_board = None
+        self._last_published_board = None
         self._clear_conf_maps()
         self._conf_peak.observe(None, {})
         self._ambig_last_emit.clear()
@@ -1751,6 +1758,9 @@ class InProcessAdapter:
             loop_start = time.monotonic()
             if self._usb_boundary():
                 # Also suppress monitor, local windows and preview processing.
+                self._frame_usable = False
+                self._frame_unusable_reason = "usb_recovery"
+                self._last_published_board = None
                 self._publish_status(None)
                 time.sleep(0.01)
                 continue
@@ -1760,6 +1770,9 @@ class InProcessAdapter:
             if not self.needs_frames():
                 # 启动器、菜单、屏幕对弈:不读帧、不做图像处理,只照常上报状态(左栏「摄像头已连接」
                 # 与守卫的 recognition_ready 都读它)。RK3562 实测这条循环空转时占 katrain 的 35%。
+                self._frame_usable = False
+                self._frame_unusable_reason = "idle"
+                self._last_published_board = None
                 self._publish_status(None)
                 was_idle = True
                 time.sleep(IDLE_POLL_S)
@@ -1795,6 +1808,8 @@ class InProcessAdapter:
                 self._last_camera_frame_ts = float(camera_ts) if camera_ts is not None else 0.0
             if frame is not None and not self._hint_gate.allows_frame(camera_seq=camera_seq, camera_ts=camera_ts):
                 self._frame_usable = False
+                self._frame_unusable_reason = "hint_gate"
+                self._last_published_board = None
                 self._publish_status(None)
                 time.sleep(0.01)
                 continue
@@ -1897,6 +1912,9 @@ class InProcessAdapter:
                                     exposure=local_exposure,
                                 )
                             )
+                            self._frame_usable = False
+                            self._frame_unusable_reason = "exposure"
+                            self._last_published_board = None
                             self._maybe_send_preview(warped)
                             self._publish_status(None)
                             self._last_raw = frame
@@ -1907,6 +1925,9 @@ class InProcessAdapter:
                     if not local_inference:
                         # Camera reads, motion and geometry remain live between turns.
                         # No average, reference capture or model inference runs while idle.
+                        self._frame_usable = False
+                        self._frame_unusable_reason = "idle"
+                        self._last_published_board = None
                         self._maybe_send_preview(warped)
                         self._publish_status(None)
                         self._last_raw = frame
@@ -2193,6 +2214,20 @@ class InProcessAdapter:
                         and exposure_ok
                         and sync_state_val not in ("board_lost", "degraded")
                     )
+                    if self._frame_usable:
+                        self._frame_unusable_reason = ""
+                        self._last_published_board = observed_board.copy() if observed_board is not None else None
+                    elif not exposure_ok:
+                        self._frame_unusable_reason = "exposure"
+                        self._last_published_board = None
+                    elif sync_state_val == "board_lost":
+                        self._frame_unusable_reason = "board_lost"
+                        self._last_published_board = None
+                    elif sync_state_val == "degraded":
+                        self._frame_unusable_reason = "degraded"
+                        self._last_published_board = None
+                    elif self._paused:
+                        self._frame_unusable_reason = "paused"
                     delta_count = (
                         int(np.count_nonzero(observed_board != self._expected_np))
                         if observed_board is not None and self._expected_np is not None
@@ -2659,14 +2694,30 @@ class InProcessAdapter:
                     if self._local_window is not None:
                         self._local_window.reset_lighting()
                     self._frame_usable = False
+                    self._frame_unusable_reason = "board_lost"
+                    self._last_published_board = None
 
             elif frame is None:
                 # Camera dropout has no motion-frame decision to reset the average for us.
                 self._averager.reset()
                 self._frame_usable = False
+                self._frame_unusable_reason = "usb_recovery" if self._usb_waiting_fresh else "camera_dropout"
+                self._last_published_board = None
                 self._consecutive_none_frames += 1
             else:
                 self._frame_usable = False
+                prev_reason = getattr(self, "_frame_unusable_reason", "")
+                sync_state_val = self._sync.state.value
+                if prev_reason in _STICKY_FAILURE_REASONS:
+                    self._frame_unusable_reason = prev_reason
+                    self._last_published_board = None
+                elif sync_state_val in ("board_lost", "degraded"):
+                    self._frame_unusable_reason = sync_state_val
+                    self._last_published_board = None
+                elif self._paused:
+                    self._frame_unusable_reason = "paused"
+                else:
+                    self._frame_unusable_reason = "motion"
 
             if (
                 not board_detected
@@ -2710,7 +2761,9 @@ class InProcessAdapter:
                         }
                     )
 
-            self._publish_status(observed_board)
+            self._publish_status(
+                observed_board if (self._frame_usable or self._frame_unusable_reason == "paused") else None
+            )
             if frame is not None:
                 self._last_raw = frame
             if tr:
@@ -2793,6 +2846,13 @@ class InProcessAdapter:
             reference_status = "pending"
         else:
             reference_status = "limited"
+        reason = str(getattr(self, "_frame_unusable_reason", "") or "")
+        if observed_board is not None:
+            detected_board = observed_board.tolist()
+        elif reason == "motion" and getattr(self, "_last_published_board", None) is not None:
+            detected_board = self._last_published_board.tolist()
+        else:
+            detected_board = None
         self._status = WorkerStatus(
             reference_status=reference_status,
             reference_reason=None if current else self._reference_reason,
@@ -2805,7 +2865,7 @@ class InProcessAdapter:
                 "locked" if self._sync.state not in (SyncState.UNBOUND, SyncState.CALIBRATING) else "unlocked"
             ),
             sync_state=self._sync.state.value,
-            detected_board=observed_board.tolist() if observed_board is not None else None,
+            detected_board=detected_board,
             last_motion_at=self._last_motion_at,
             hint_lighting=self._hint_gate.status_with_motion(self._last_motion_at),
             camera_ready=bool(camera_connected),
@@ -2828,7 +2888,8 @@ class InProcessAdapter:
             camera_stream_generation=self._last_camera_stream_generation,
             camera_frame_seq=self._last_camera_frame_seq,
             camera_frame_ts=self._last_camera_frame_ts,
-            frame_usable=self._frame_usable,
+            frame_usable=bool(getattr(self, "_frame_usable", False)),
+            frame_unusable_reason=reason,
             expected_node_id=self._expected_node_id,
             conflict_id=self._active_conflict_id,
             conflict_candidates=[[int(r), int(c), int(clr)] for r, c, clr in self._active_conflict_candidates],
@@ -2893,6 +2954,9 @@ class InProcessAdapter:
                 self._game_over = False
                 self._bound = True
                 self._paused = False  # defensive reset against a previous session's leftover pause
+                self._frame_usable = False
+                self._frame_unusable_reason = ""
+                self._last_published_board = None
                 self._sync.bind()
                 if not preserve:
                     self._invalidate_reference("bind")
@@ -2923,6 +2987,9 @@ class InProcessAdapter:
                 self._motion_filter.reset()
                 self._prev_observed_board = None  # drop voting state across sessions
                 self._last_stable_board = None
+                self._frame_usable = False
+                self._frame_unusable_reason = ""
+                self._last_published_board = None
                 self._clear_conf_maps()
                 self._ambig_last_emit = {}
                 self._averager.reset()
@@ -3210,6 +3277,7 @@ class InProcessAdapter:
             elif cmd.action == CommandType.RESAMPLE_CONFLICT:
                 self._averager.reset()
                 self._prev_observed_board = None
+                self._last_published_board = None
                 self._clear_conf_maps()
                 self._move_detector.clear_candidates()
                 self._conf_peak.observe(None, {})
@@ -3262,6 +3330,9 @@ class InProcessAdapter:
                 self._ambig_last_emit = {}
                 self._averager.reset()
                 self._promoter.reset()  # declined ambiguous prompt resets sync — don't re-fire
+                self._frame_usable = False
+                self._frame_unusable_reason = ""
+                self._last_published_board = None
             elif cmd.action == CommandType.DENY_STONE:
                 self._deny_stone(int(cmd.data["row"]), int(cmd.data["col"]))
             elif cmd.action == CommandType.SET_VIEWER_ACTIVE:
@@ -3281,6 +3352,9 @@ class InProcessAdapter:
                     self._expected_np = None
                     self._expected_node_id = None
                     self._expected_color = None
+                    self._frame_usable = False
+                    self._frame_unusable_reason = ""
+                    self._last_published_board = None
                     self._clear_conflict_state()
                     self._clear_suppressed_pending_illegal()
                     self._invalidate_reference("monitor stopped")
@@ -3302,6 +3376,9 @@ class InProcessAdapter:
                     else:
                         self._move_detector.reset_suspicion()
                     self._prev_observed_board = None
+                    self._frame_usable = False
+                    self._frame_unusable_reason = ""
+                    self._last_published_board = None
                     self._clear_conf_maps()
                     self._conf_peak.observe(None, {})
                     self._clear_conflict_state()
@@ -3344,6 +3421,8 @@ class InProcessAdapter:
                     self._glow_pending -= self._hint_gate.cells
                     self._update_lit_points()
                     self._reset_local_accumulators(reset_motion=False)
+                    self._frame_usable = False
+                    self._frame_unusable_reason = ""
                     if self._expected_np is not None:
                         self._move_detector.force_sync(self._expected_np)
             elif cmd.action == CommandType.SET_LIT_POINTS:

@@ -571,6 +571,7 @@ def test_vision_service_observation_details_expected_player_and_resample_conflic
         "camera_frame_seq": 99,
         "camera_frame_ts": 123.4,
         "frame_usable": True,
+        "frame_unusable_reason": "",
         "binding_epoch": 3,
         "expected_revision": 5,
         "expected_node_id": 88,
@@ -2169,3 +2170,449 @@ def test_frame_average_one_bypasses_refresh_and_conflict_witness_and_preserves_m
     assert add_spy_obs.call_count == 0
     assert len(snaps) == 1
     assert snaps[0]["contributors"] == (7,)
+
+
+def test_get_board_observation_details_exposes_frame_unusable_reason():
+    from katrain.vision.hardware_recovery_gate import HardwareRecoveryGate
+
+    gate = HardwareRecoveryGate()
+    svc = VisionService(VisionServiceConfig(), recovery_gate=gate)
+    worker = MagicMock()
+    svc._worker = worker
+    svc._binding_epoch = 2
+    svc._expected_revision = 4
+
+    worker.get_status.return_value = WorkerStatus(
+        detected_board=_empty().tolist(),
+        observation_seq=17,
+        camera_stream_generation=1,
+        camera_frame_seq=31,
+        camera_frame_ts=55.5,
+        frame_usable=False,
+        frame_unusable_reason="motion",
+        expected_node_id=91,
+        sync_state="synced",
+    )
+    details = svc.get_board_observation_details()
+    assert details["frame_usable"] is False
+    assert details["frame_unusable_reason"] == "motion"
+    assert details["board"] == _empty().tolist()
+
+    with gate.try_recovery():
+        blocked = svc.get_board_observation_details()
+        assert blocked["frame_usable"] is False
+        assert blocked["frame_unusable_reason"] == ""
+        assert blocked["board"] is None
+
+
+@pytest.mark.parametrize("kind", ["inprocess", "subprocess"])
+def test_worker_frame_unusable_reason_distinguishes_motion_from_real_failures(kind):
+    import time as _time
+    from katrain.web.server import _validate_physical_submission
+
+    stone_frame = _board_frame([(3, 3, BLACK)])
+    paused_stone_frame = _board_frame([(3, 3, BLACK), (5, 5, BLACK)])
+    det_3_3 = [_det(3, 3, 0, conf=0.92)]
+    det_3_3_and_5_5 = [_det(3, 3, 0, conf=0.92), _det(5, 5, 0, conf=0.92)]
+
+    seq_counter = [0]
+
+    def next_entry(frame):
+        seq_counter[0] += 1
+        seq = seq_counter[0]
+        ts = float(seq + 10)
+        return (frame, 1, seq, ts) if kind == "inprocess" else (frame, seq, ts)
+
+    if kind == "inprocess":
+        cam = _DuplicateMetadataCamera([])
+        w = _make_inprocess(cam, consistency_frames=3)
+        w.needs_frames = InProcessAdapter.needs_frames.__get__(w)
+        w._warp_frame = lambda img: (img, True)
+        drain = w._drain_commands
+
+        def run_step(frame, *, motion=True, warp_ok=True, dets=None):
+            cam._entries = [next_entry(frame)]
+            w._motion_is_stable = MagicMock(return_value=motion)
+            w._warp_frame = (lambda img: (img, True)) if warp_ok else (lambda _img: (None, False))
+            if dets is not None:
+                w._detector.detect.return_value = dets
+            w._running = True
+            w._loop()
+            return w.get_status()
+
+    else:
+        cam = _DuplicateIdentifiedCamera([])
+        w = _make_subprocess(cam, consistency_frames=3)
+        w._maybe_publish_status = _VisionWorkerLoop._maybe_publish_status.__get__(w, _VisionWorkerLoop)
+        drain = w._process_commands
+
+        def run_step(frame, *, motion=True, warp_ok=True, dets=None, allow_throttled=False):
+            cam._entries = [next_entry(frame)]
+            w._motion_is_stable = MagicMock(return_value=motion)
+            w._board_finder.find_focus.return_value = (frame, True) if warp_ok else (None, False)
+            if dets is not None:
+                w._detector.detect.return_value = dets
+            if allow_throttled:
+                w._last_status_time = 0.0
+            w._running = True
+            w._processing_loop()
+            return _pop_q(w._status_queue)
+
+    def _run_step(frame, *, motion=True, warp_ok=True, dets=None, allow_throttled=False):
+        if kind == "inprocess":
+            return run_step(frame, motion=motion, warp_ok=warp_ok, dets=dets)
+        return run_step(frame, motion=motion, warp_ok=warp_ok, dets=dets, allow_throttled=allow_throttled)
+
+    # 1) Usable frame -> frame_usable=True, frame_unusable_reason=""
+    w._expected_color = BLACK
+    st1 = _run_step(stone_frame, motion=True, warp_ok=True, dets=det_3_3)
+    assert st1 is not None
+    assert st1.frame_usable is True
+    assert st1.frame_unusable_reason == ""
+    assert st1.detected_board is not None
+    assert st1.detected_board[3][3] == BLACK
+    seq1 = st1.observation_seq
+    assert seq1 == 1
+
+    # 2) Motion immediately after usable frame (with recent _last_status_time in subprocess!)
+    if kind == "subprocess":
+        w._last_status_time = _time.monotonic()
+    st_motion = _run_step(stone_frame, motion=False)
+    assert st_motion is not None
+    assert st_motion.frame_usable is False
+    assert st_motion.frame_unusable_reason == "motion"
+    assert st_motion.observation_seq == seq1
+    assert st_motion.detected_board == st1.detected_board
+
+    # 3) Recovery to usable frame -> published immediately even within 1s throttle in subprocess
+    if kind == "subprocess":
+        w._last_status_time = _time.monotonic()
+    st_rec = _run_step(stone_frame, motion=True, warp_ok=True, dets=det_3_3)
+    assert st_rec is not None
+    assert st_rec.frame_usable is True
+    assert st_rec.frame_unusable_reason == ""
+    assert st_rec.observation_seq == seq1 + 1
+    assert st_rec.detected_board is not None
+    seq2 = st_rec.observation_seq
+
+    # 4) board_lost + sticky across subsequent motion on same observation_seq
+    if kind == "subprocess":
+        w._last_status_time = _time.monotonic()
+    st_lost = _run_step(stone_frame, motion=True, warp_ok=False)
+    assert st_lost is not None
+    assert st_lost.frame_usable is False
+    assert st_lost.frame_unusable_reason == "board_lost"
+    assert st_lost.detected_board is None
+    assert st_lost.observation_seq == seq2
+
+    st_lost_motion = _run_step(stone_frame, motion=False, warp_ok=False, allow_throttled=True)
+    assert st_lost_motion is not None
+    assert st_lost_motion.frame_usable is False
+    assert st_lost_motion.frame_unusable_reason == "board_lost"
+    assert st_lost_motion.detected_board is None
+    assert st_lost_motion.observation_seq == seq2
+
+    # Recover from board_lost
+    st_after_lost = _run_step(stone_frame, motion=True, warp_ok=True, dets=det_3_3)
+    assert st_after_lost is not None
+    assert st_after_lost.frame_usable is True
+    assert st_after_lost.frame_unusable_reason == ""
+
+    # 5) camera_dropout (frame is None) + sticky across subsequent motion
+    st_drop = _run_step(None, motion=True)
+    assert st_drop is not None
+    assert st_drop.frame_usable is False
+    assert st_drop.frame_unusable_reason == "camera_dropout"
+    assert st_drop.detected_board is None
+
+    st_drop_motion = _run_step(stone_frame, motion=False, allow_throttled=True)
+    assert st_drop_motion is not None
+    assert st_drop_motion.frame_usable is False
+    assert st_drop_motion.frame_unusable_reason == "camera_dropout"
+    assert st_drop_motion.detected_board is None
+
+    # Recover
+    assert _run_step(stone_frame, motion=True, warp_ok=True, dets=det_3_3).frame_usable is True
+
+    # 6) degraded (sync_state == "degraded") + sticky across subsequent motion
+    w._sync._degraded_enter_seconds = 0.0
+    w._keep_threshold = 0.25
+    _run_step(stone_frame, motion=True, warp_ok=True, dets=[_det(3, 3, 0, conf=0.30)])
+    st_deg = _run_step(stone_frame, motion=True, warp_ok=True, dets=[_det(3, 3, 0, conf=0.30)])
+    assert st_deg is not None
+    assert w._sync.state == SyncState.DEGRADED
+    assert st_deg.frame_usable is False
+    assert st_deg.frame_unusable_reason == "degraded"
+    assert st_deg.detected_board is None
+
+    st_deg_motion = _run_step(stone_frame, motion=False, allow_throttled=True)
+    assert st_deg_motion is not None
+    assert st_deg_motion.frame_usable is False
+    assert st_deg_motion.frame_unusable_reason == "degraded"
+    assert st_deg_motion.detected_board is None
+
+    # Recover via RESET_SYNC (subprocess keeps _last_detected_board across RESET_SYNC;
+    # inprocess clears _last_published_board without nulling _last_stable_board)
+    w._keep_threshold = 0.35
+    w._last_stable_board = _empty()
+    w._last_stable_board[3, 3] = BLACK
+    if kind == "subprocess":
+        w._last_detected_board = w._last_stable_board.tolist()
+    else:
+        w._last_published_board = w._last_stable_board.copy()
+    w._cmd_queue.put(WorkerCommand(CommandType.RESET_SYNC))
+    drain()
+    assert w._last_stable_board is not None
+    if kind == "subprocess":
+        assert w._last_detected_board is not None
+    else:
+        assert w._last_published_board is None
+    assert _run_step(stone_frame, motion=True, warp_ok=True, dets=det_3_3).frame_usable is True
+
+    # 7) hint_gate (transient, clears to "motion" when gate allows next frame)
+    w._cmd_queue.put(
+        WorkerCommand(
+            CommandType.BEGIN_HINT_LIGHTING,
+            {"token": "tok-hint", "points": [[9, 9]], "binding_epoch": 1, "started_at": 1.0},
+        )
+    )
+    drain()
+    w._cmd_queue.put(
+        WorkerCommand(
+            CommandType.FINISH_HINT_LIGHTING,
+            {"token": "tok-hint", "shown_at": 9999.0, "dark": True},
+        )
+    )
+    drain()
+    st_hint = _run_step(stone_frame, motion=True)
+    assert st_hint is not None
+    assert st_hint.frame_usable is False
+    assert st_hint.frame_unusable_reason == "hint_gate"
+    assert st_hint.detected_board is None
+
+    # Allow next frame (camera_ts > 9999.0) with motion -> must NOT stay stuck in hint_gate
+    seq_counter[0] = 10050
+    st_hint_motion = _run_step(stone_frame, motion=False)
+    assert st_hint_motion is not None
+    assert st_hint_motion.frame_usable is False
+    assert st_hint_motion.frame_unusable_reason == "motion"
+    assert st_hint_motion.detected_board is None
+
+    # Recover to usable frame
+    assert _run_step(stone_frame, motion=True, warp_ok=True, dets=det_3_3).frame_usable is True
+
+    # 8) idle (not needs_frames()) clears board and does not stick across motion once re-bound
+    w._bound = False
+    w._monitor = False
+    w._viewer_active = False
+    assert w.needs_frames() is False
+    with patch("katrain.vision.worker_inprocess.time.sleep", side_effect=lambda _s: setattr(w, "_running", False)):
+        with patch("katrain.vision.worker.time.sleep", side_effect=lambda _s: setattr(w, "_running", False)):
+            w._running = True
+            (w._loop if kind == "inprocess" else w._processing_loop)()
+    st_idle = w.get_status() if kind == "inprocess" else _pop_q(w._status_queue)
+    assert st_idle is not None
+    assert st_idle.frame_usable is False
+    assert st_idle.frame_unusable_reason == "idle"
+    assert st_idle.detected_board is None
+
+    w._bound = True
+    st_idle_motion = _run_step(stone_frame, motion=False)
+    assert st_idle_motion is not None
+    assert st_idle_motion.frame_usable is False
+    assert st_idle_motion.frame_unusable_reason == "motion"
+    assert st_idle_motion.detected_board is None
+
+    # Recover usable frame before pause tests
+    st_pre_pause = _run_step(stone_frame, motion=True, warp_ok=True, dets=det_3_3)
+    assert st_pre_pause.frame_usable is True
+
+    # 9) paused preserves live detected_board on stable visible frame, fails closed in _validate_physical_submission,
+    #    stays "paused" during motion while paused, and transitions to "motion" immediately after RESUME_DETECTION
+    w._cmd_queue.put(WorkerCommand(CommandType.PAUSE_DETECTION))
+    drain()
+    # Two frames so 2-frame voting settles (5, 5) into live observed board while paused
+    st_paused_1 = _run_step(paused_stone_frame, motion=True, warp_ok=True, dets=det_3_3_and_5_5)
+    assert st_paused_1 is not None
+    assert st_paused_1.frame_usable is False
+    assert st_paused_1.frame_unusable_reason == "paused"
+    st_paused = _run_step(paused_stone_frame, motion=True, warp_ok=True, dets=det_3_3_and_5_5, allow_throttled=True)
+    assert st_paused is not None
+    assert st_paused.frame_usable is False
+    assert st_paused.frame_unusable_reason == "paused"
+    assert st_paused.detected_board is not None
+    assert st_paused.detected_board[5][5] == BLACK
+
+    svc = VisionService(VisionServiceConfig())
+    svc._worker = SimpleNamespace(get_status=lambda: st_paused, send_command=lambda _c: None)
+    session = SimpleNamespace(katrain=SimpleNamespace(game=object()))
+    svc.bind_session("s1", session=session)
+    val_res = _validate_physical_submission(
+        SimpleNamespace(state=SimpleNamespace(physical_play=None)),
+        svc,
+        "s1",
+        session,
+        5,
+        5,
+        BLACK,
+        expected_node_id=10,
+        expected_color="B",
+        binding_epoch=svc.binding_epoch,
+        expected_revision=svc.expected_revision,
+        move_seq=st_paused.observation_seq,
+    )
+    assert val_res.ok is False
+    assert val_res.reason == "observation_unusable"
+
+    st_paused_motion = _run_step(paused_stone_frame, motion=False, allow_throttled=True)
+    assert st_paused_motion is not None
+    assert st_paused_motion.frame_usable is False
+    assert st_paused_motion.frame_unusable_reason == "paused"
+
+    w._cmd_queue.put(WorkerCommand(CommandType.RESUME_DETECTION))
+    drain()
+    if kind == "subprocess":
+        w._last_status_time = _time.monotonic()
+    st_resume_motion = _run_step(paused_stone_frame, motion=False)
+    assert st_resume_motion is not None
+    assert st_resume_motion.frame_usable is False
+    assert st_resume_motion.frame_unusable_reason == "motion"
+
+    # 10) Worker-specific checks
+    if kind == "inprocess":
+        # 10a) usb_recovery via _usb_waiting_fresh -> transient, clears to "motion"
+        assert _run_step(stone_frame, motion=True, warp_ok=True, dets=det_3_3).frame_usable is True
+        w._usb_waiting_fresh = True
+        w._usb_resumed_at = 999999.0
+        st_usb = _run_step(stone_frame, motion=True)
+        assert st_usb.frame_usable is False
+        assert st_usb.frame_unusable_reason == "usb_recovery"
+        assert st_usb.detected_board is None
+
+        w._usb_resumed_at = 0.0
+        st_usb_motion = _run_step(stone_frame, motion=False)
+        assert st_usb_motion.frame_usable is False
+        assert st_usb_motion.frame_unusable_reason == "motion"
+        assert st_usb_motion.detected_board is None
+
+        # 10b) exposure (blown-out 255 frame) -> sticky across subsequent motion
+        assert _run_step(stone_frame, motion=True, warp_ok=True, dets=det_3_3).frame_usable is True
+        blown_out = np.full((SIZE, SIZE, 3), 255, dtype=np.uint8)
+        st_exp = _run_step(blown_out, motion=True, warp_ok=True, dets=[])
+        assert st_exp.frame_usable is False
+        assert st_exp.frame_unusable_reason == "exposure"
+        assert st_exp.detected_board is None
+
+        st_exp_motion = _run_step(stone_frame, motion=False)
+        assert st_exp_motion.frame_usable is False
+        assert st_exp_motion.frame_unusable_reason == "exposure"
+        assert st_exp_motion.observation_seq == st_exp.observation_seq
+        assert st_exp_motion.detected_board is None
+
+        # 10c) local_window bad light -> exposure + clears detected_board
+        from tests.test_vision.test_local_confirmation_window import (
+            command as local_cmd,
+            open_window as open_local_win,
+            prepare as prepare_local,
+            run as run_local,
+            worker as make_local_worker,
+        )
+
+        lw, lcam = make_local_worker()
+        prepare_local(lw, lcam)
+        open_local_win(lw, "turn-exp")
+        run_local(lw, lcam, n=1, image=np.full((240, 240, 3), 255, dtype=np.uint8))
+        st_lw_exp = lw.get_status()
+        assert st_lw_exp.frame_usable is False
+        assert st_lw_exp.frame_unusable_reason == "exposure"
+        assert st_lw_exp.detected_board is None
+        local_cmd(lw, "CANCEL_LOCAL_WINDOW", token="turn-exp")
+
+        # 10d) _last_published_board cleared on _usb_boundary, FINISH_HINT_LIGHTING, and lifecycle commands
+        w._last_published_board = _empty()
+        w._usb_requested.set()
+        assert w._usb_boundary() is True
+        st_usb_boundary = w.get_status()
+        assert st_usb_boundary.frame_usable is False
+        assert st_usb_boundary.frame_unusable_reason == "usb_recovery"
+        assert st_usb_boundary.detected_board is None
+        assert w._last_published_board is None
+        w.end_usb_recovery()
+        w._usb_waiting_fresh = False
+
+        w._last_published_board = _empty()
+        w._bound = True
+        w._game_over = False
+        w._paused = False
+        w._expected_np = _empty()
+        w._hint_gate.begin("tok-fin", {(9, 9)}, started_at=1.0)
+        w._cmd_queue.put(
+            WorkerCommand(CommandType.FINISH_HINT_LIGHTING, {"token": "tok-fin", "shown_at": 2.0, "dark": True})
+        )
+        drain()
+        assert w._last_published_board is None
+
+        for lifecycle_cmd in (
+            WorkerCommand(CommandType.RESAMPLE_CONFLICT),
+            WorkerCommand(CommandType.BIND, {"binding_epoch": 2}),
+            WorkerCommand(CommandType.UNBIND),
+            WorkerCommand(CommandType.SET_MONITOR, {"active": False}),
+            WorkerCommand(CommandType.SET_GAME_OVER, {"ended": True, "binding_epoch": 2}),
+        ):
+            w._last_published_board = _empty()
+            if lifecycle_cmd.action == CommandType.SET_GAME_OVER:
+                w._binding_epoch = 2
+            w._cmd_queue.put(lifecycle_cmd)
+            drain()
+            assert w._last_published_board is None
+    else:
+        # 10e) Subprocess ConfirmedMove immediately publishes matching observation_seq and detected_board
+        # even when _last_status_time is recent (< 1.0s)
+        w._binding_epoch = 1
+        w._expected_revision = 1
+        w._expected_np = _empty()
+        w._sync.reset(_empty())
+        w._sync.set_expected_board(_empty(), expected_node_id=10)
+        w._move_detector.force_sync(_empty())
+        w._prev_observed_board = _empty()
+        w._last_stable_board = _empty()
+        # Drain any queued status/events
+        while _pop_q(w._status_queue) is not None:
+            pass
+        while _pop_q(w._event_queue) is not None:
+            pass
+
+        confirm_frame = _board_frame([(9, 9, BLACK)])
+        det_9_9 = [_det(9, 9, 0, conf=0.92)]
+        cam._entries = [next_entry(confirm_frame) for _ in range(4)]
+        w._motion_is_stable = MagicMock(return_value=True)
+        w._board_finder.find_focus.return_value = (confirm_frame, True)
+        w._detector.detect.return_value = det_9_9
+        w._last_status_time = _time.monotonic() + 100.0  # block non-forced 1 Hz throttle
+        w._running = True
+        w._processing_loop()
+
+        evts = _events(w)
+        confirmed = [e for e in evts if isinstance(e, ConfirmedMove)]
+        assert len(confirmed) == 1
+        assert (confirmed[0].row, confirmed[0].col, confirmed[0].color) == (9, 9, BLACK)
+        st_conf = _pop_q(w._status_queue)
+        assert st_conf is not None
+        assert st_conf.observation_seq == confirmed[0].observation_seq
+        assert st_conf.frame_usable is True
+        assert st_conf.frame_unusable_reason == ""
+        assert st_conf.detected_board is not None
+        assert st_conf.detected_board[9][9] == BLACK
+
+        # 10f) Subprocess clears _last_detected_board on UNBIND, SET_MONITOR(False), SET_GAME_OVER(ended=True)
+        for cmd_obj in (
+            WorkerCommand(CommandType.UNBIND),
+            WorkerCommand(CommandType.SET_MONITOR, {"active": False}),
+            WorkerCommand(CommandType.SET_GAME_OVER, {"ended": True, "binding_epoch": 1}),
+        ):
+            w._last_detected_board = _empty().tolist()
+            w._bound = False
+            w._binding_epoch = 1
+            w._cmd_queue.put(cmd_obj)
+            drain()
+            assert w._last_detected_board is None

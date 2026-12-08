@@ -73,6 +73,7 @@ JPEG_QUALITY = 60
 # An unanswered low-confidence move prompt re-fires (MoveDetector no longer advances its
 # baseline at confirm time), so re-emission of the ambiguous_stone event is rate-limited.
 AMBIG_REPROMPT_FRAMES = 40
+_STICKY_FAILURE_REASONS = frozenset({"board_lost", "degraded", "exposure", "camera_dropout"})
 
 
 @dataclass
@@ -182,6 +183,7 @@ class _VisionWorkerLoop:
         self._last_camera_frame_seq: int = 0
         self._last_camera_frame_ts: float = 0.0
         self._frame_usable: bool = False
+        self._frame_unusable_reason: str = ""
         self._diag_ring: deque = deque(maxlen=10)
 
         # Inference backend — lazy import so the heavy deps only load in the worker process
@@ -190,6 +192,7 @@ class _VisionWorkerLoop:
 
         self._last_status_time = 0.0
         self._last_detected_board: list[list[int]] | None = None
+        self._last_published_status_key: tuple[bool, str, bool] | None = None
         self._board_locked = False  # When True, reuse locked transform instead of re-detecting
         self._consecutive_failures = 0  # Track detection failures for auto-unlock
         self._prev_observed_board: np.ndarray | None = None  # For temporal smoothing
@@ -316,6 +319,9 @@ class _VisionWorkerLoop:
             self._process_commands()
             if not self.needs_frames():
                 self._last_bstats = None
+                self._frame_usable = False
+                self._frame_unusable_reason = "idle"
+                self._last_detected_board = None
                 self._maybe_publish_status()
                 time.sleep(0.25)
                 continue
@@ -333,6 +339,8 @@ class _VisionWorkerLoop:
                 self._last_camera_frame_ts = float(camera_ts) if camera_ts is not None else 0.0
             if frame is not None and not self._hint_gate.allows_frame(camera_seq=camera_seq, camera_ts=camera_ts):
                 self._frame_usable = False
+                self._frame_unusable_reason = "hint_gate"
+                self._last_detected_board = None
                 self._maybe_publish_status()
                 time.sleep(0.01)
                 continue
@@ -457,7 +465,6 @@ class _VisionWorkerLoop:
                     self._prev_observed_board = observed_board
                     observed_board = self._last_stable_board
                     self._prune_suppressed_pending_illegal(observed_board)
-                    self._last_detected_board = self._last_stable_board.tolist()
                     self._observation_seq += 1
 
                     mean_confidence = mean_detection_confidence(detections)
@@ -521,6 +528,18 @@ class _VisionWorkerLoop:
                         and stable_ok
                         and sync_state_val not in ("board_lost", "degraded")
                     )
+                    if self._frame_usable:
+                        self._frame_unusable_reason = ""
+                        self._last_detected_board = self._last_stable_board.tolist()
+                    elif sync_state_val == "board_lost":
+                        self._frame_unusable_reason = "board_lost"
+                        self._last_detected_board = None
+                    elif sync_state_val == "degraded":
+                        self._frame_unusable_reason = "degraded"
+                        self._last_detected_board = None
+                    elif self._paused:
+                        self._frame_unusable_reason = "paused"
+                        self._last_detected_board = self._last_stable_board.tolist()
                     delta_count = (
                         int(np.count_nonzero(observed_board != self._expected_np))
                         if observed_board is not None and self._expected_np is not None
@@ -789,6 +808,7 @@ class _VisionWorkerLoop:
                                                 self._observation_seq,
                                             )
                                         else:
+                                            self._maybe_publish_status(force=True)
                                             self._emit_event(confirmed)
                                             self._move_detector.force_sync(observed_board)
                                             claimed_this_frame = (row, col, color)
@@ -864,6 +884,8 @@ class _VisionWorkerLoop:
                 else:
                     # Board not found
                     self._frame_usable = False
+                    self._frame_unusable_reason = "board_lost"
+                    self._last_detected_board = None
                     self._consecutive_failures += 1
                     if self._frame_count % 30 == 0:
                         logger.info(
@@ -893,6 +915,22 @@ class _VisionWorkerLoop:
                         }
             else:
                 self._frame_usable = False
+                if frame is None:
+                    self._frame_unusable_reason = "camera_dropout"
+                    self._last_detected_board = None
+                else:
+                    prev_reason = getattr(self, "_frame_unusable_reason", "")
+                    sync_state_val = self._sync.state.value
+                    if prev_reason in _STICKY_FAILURE_REASONS:
+                        self._frame_unusable_reason = prev_reason
+                        self._last_detected_board = None
+                    elif sync_state_val in ("board_lost", "degraded"):
+                        self._frame_unusable_reason = sync_state_val
+                        self._last_detected_board = None
+                    elif self._paused:
+                        self._frame_unusable_reason = "paused"
+                    else:
+                        self._frame_unusable_reason = "motion"
 
             # Sync state machine update when board was not detected/usable
             if (
@@ -1050,6 +1088,9 @@ class _VisionWorkerLoop:
                 self._game_over = False
                 self._bound = True
                 self._paused = False  # defensive reset against a previous session's leftover pause
+                self._frame_usable = False
+                self._frame_unusable_reason = ""
+                self._last_detected_board = None
                 self._sync.bind()
             elif cmd.action == CommandType.UNBIND:
                 self._binding_epoch = 0
@@ -1061,6 +1102,9 @@ class _VisionWorkerLoop:
                 self._clear_suppressed_pending_illegal()
                 self._game_over = False
                 self._bound = False
+                self._frame_usable = False
+                self._frame_unusable_reason = ""
+                self._last_detected_board = None
                 self._sync = SyncStateMachine()  # Reset
                 self._reset_motion_region()
                 self._prev_observed_board = None  # drop voting state across sessions (parity
@@ -1193,6 +1237,8 @@ class _VisionWorkerLoop:
                 self._ambig_last_emit = {}
                 self._averager.reset()
                 self._promoter.reset()  # declined ambiguous prompt resets sync — don't re-fire
+                self._frame_usable = False
+                self._frame_unusable_reason = ""
             elif cmd.action == CommandType.SET_VIEWER_ACTIVE:
                 self._viewer_active = cmd.data.get("active", False)
             elif cmd.action == CommandType.SET_MONITOR:
@@ -1205,6 +1251,9 @@ class _VisionWorkerLoop:
                     self._move_armed = False
                     self._expected_node_id = None
                     self._expected_color = None
+                    self._frame_usable = False
+                    self._frame_unusable_reason = ""
+                    self._last_detected_board = None
                     self._clear_conflict_state()
                     self._clear_suppressed_pending_illegal()
             elif cmd.action == CommandType.SET_PAUSED:
@@ -1222,6 +1271,9 @@ class _VisionWorkerLoop:
                     else:
                         self._move_detector.reset_suspicion()
                     self._prev_observed_board = None
+                    self._frame_usable = False
+                    self._frame_unusable_reason = ""
+                    self._last_detected_board = None
                     self._clear_conf_maps()
                     if getattr(self, "_conf_peak", None) is not None:
                         self._conf_peak.observe(None, {})
@@ -1254,6 +1306,8 @@ class _VisionWorkerLoop:
                 if self._hint_gate.finish(cmd.data["token"], shown_at=cmd.data["shown_at"], dark=cmd.data["dark"]):
                     self._averager.reset()
                     self._prev_observed_board = self._last_stable_board = self._last_detected_board = None
+                    self._frame_usable = False
+                    self._frame_unusable_reason = ""
                     self._clear_conf_maps()
                     self._clear_conflict_state()
                     self._clear_suppressed_pending_illegal()
@@ -1380,10 +1434,20 @@ class _VisionWorkerLoop:
         ):
             return
         now = time.monotonic()
-        hint_status = self._hint_gate.status_with_motion(self._last_motion_at)
-        if not force and now - self._last_status_time < 1.0 and hint_status == self._last_hint_status:
+        hint_status = self._hint_gate.status_with_motion(getattr(self, "_last_motion_at", None))
+        frame_usable = bool(getattr(self, "_frame_usable", False))
+        frame_unusable_reason = str(getattr(self, "_frame_unusable_reason", "") or "")
+        last_detected_board = getattr(self, "_last_detected_board", None)
+        status_key = (frame_usable, frame_unusable_reason, last_detected_board is not None)
+        if (
+            not force
+            and now - getattr(self, "_last_status_time", 0.0) < 1.0
+            and hint_status == getattr(self, "_last_hint_status", (None, False))
+            and status_key == getattr(self, "_last_published_status_key", None)
+        ):
             return
         self._last_hint_status = hint_status
+        self._last_published_status_key = status_key
 
         status = WorkerStatus(
             camera_status="connected" if self._camera.is_connected else "disconnected",
@@ -1391,19 +1455,21 @@ class _VisionWorkerLoop:
                 "locked" if self._sync.state not in (SyncState.UNBOUND, SyncState.CALIBRATING) else "unlocked"
             ),
             sync_state=self._sync.state.value,
-            detected_board=self._last_detected_board,
-            last_motion_at=self._last_motion_at,
+            detected_board=last_detected_board,
+            last_motion_at=getattr(self, "_last_motion_at", None),
             hint_lighting=hint_status,
             camera_ready=bool(self._camera.is_connected),
-            geometry_ready=self._board_finder is not None and self._board_finder.last_transform_matrix is not None,
-            model_ready=self._detector is not None,
-            recognition_ready=bool(self._camera.is_connected and self._detector is not None),
-            observation_seq=self._observation_seq,
+            geometry_ready=getattr(self, "_board_finder", None) is not None
+            and self._board_finder.last_transform_matrix is not None,
+            model_ready=getattr(self, "_detector", None) is not None,
+            recognition_ready=bool(self._camera.is_connected and getattr(self, "_detector", None) is not None),
+            observation_seq=getattr(self, "_observation_seq", 0),
             frame_demand=self.needs_frames(),
             camera_stream_generation=getattr(self, "_last_camera_stream_generation", 0),
             camera_frame_seq=getattr(self, "_last_camera_frame_seq", 0),
             camera_frame_ts=getattr(self, "_last_camera_frame_ts", 0.0),
-            frame_usable=getattr(self, "_frame_usable", False),
+            frame_usable=frame_usable,
+            frame_unusable_reason=frame_unusable_reason,
             expected_node_id=getattr(self, "_expected_node_id", None),
             conflict_id=getattr(self, "_active_conflict_id", None),
             conflict_candidates=[

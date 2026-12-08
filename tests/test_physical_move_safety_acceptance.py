@@ -2416,3 +2416,96 @@ def test_confirmed_move_followed_by_motion_frame_commits_without_500ms_retry():
     assert metrics.logical_submits == 1
     assert metrics.local_game_moves == 2
     assert metrics.remote_history == [("golaxy", move_gtp[0], move_gtp[1])]
+
+
+# ---------------------------------------------------------------------------
+# Scenario 13: 20ms poller racing InProcessAdapter before _maybe_send_preview
+# ---------------------------------------------------------------------------
+
+
+def test_inprocess_poller_mid_frame_before_preview_commits_without_500ms_retry():
+    """Real InProcessAdapter + 20ms poller race:
+    If the poller dequeues ConfirmedMove (obs=k) while _maybe_send_preview / end-of-frame
+    processing is still running after a prior motion frame (obs=k-1), worker.get_status()
+    must already reflect obs=k (frame_usable=True, detected_board[row][col]==color) so
+    the move commits immediately (delay == 0.0) without a false 500ms re-arm penalty.
+    """
+    metrics = AcceptanceMetrics()
+    move_v = (13, 5)
+    move_gtp = vision_to_gtp(*move_v)
+
+    class MidFrameRaceGolaxyAdapter:
+        is_connected = True
+
+        async def submit_engine_move(self, game_id, col, row):
+            metrics.record_remote_send("golaxy", col, row, expected_coords=move_gtp, is_stateful=False, move_slot=1)
+            return PlatformMove(col=15, row=15, color="W", move_number=2, game_id=game_id)
+
+        def rebuild_engine_moves(self, *args, **kwargs):
+            pass
+
+    env = _bind_real_pipeline(
+        metrics,
+        platform="golaxy",
+        my_color="B",
+        is_engine=True,
+        adapter=MidFrameRaceGolaxyAdapter(),
+        consistency_frames=2,
+        fast_frames=2,
+    )
+    app, vision, worker, camera = env["app"], env["vision"], env["worker"], env["camera"]
+
+    f_empty = _board_frame()
+    f_move = _board_frame([(move_v[0], move_v[1], BLACK)])
+    dets_move = [_det(move_v[0], move_v[1], BLACK, conf=0.92)]
+
+    # Frames 1..3 settle voting and reach 1st sighting at obs=3
+    evts_pre = _run_frames(
+        worker,
+        camera,
+        [
+            (f_empty, [], 1, 1, 1.0),
+            (f_move, dets_move, 1, 2, 2.0),
+            (f_move, dets_move, 1, 3, 3.0),
+        ],
+    )
+    assert [e for e in evts_pre if isinstance(e, ConfirmedMove)] == []
+
+    # Transient motion frame leaves status at frame_usable=False, reason='motion', obs=3
+    worker._motion_is_stable = MagicMock(return_value=False)
+    _run_frames(worker, camera, [(f_move, dets_move, 1, 4, 4.0)])
+    worker._motion_is_stable = MagicMock(return_value=True)
+    assert worker.get_status().frame_usable is False
+    assert worker.get_status().frame_unusable_reason == "motion"
+    assert worker.get_status().observation_seq == 3
+
+    # Intercept _maybe_send_preview on the confirming frame (obs=4) to simulate
+    # the 20ms poller running before end-of-frame _publish_status executes.
+    mid_frame_results = []
+
+    def _poller_during_preview(_warped, _detections=None):
+        move_data = vision.get_confirmed_move()
+        if move_data is not None:
+            mid_status = worker.get_status()
+            delay = asyncio.run(_handle_confirmed_move(app, vision, "s1", move_data, LOG))
+            mid_frame_results.append((move_data, mid_status, delay))
+
+    worker._maybe_send_preview = _poller_during_preview
+
+    _run_frames(worker, camera, [(f_move, dets_move, 1, 5, 5.0)])
+
+    assert len(mid_frame_results) == 1
+    confirmed_move, mid_status, delay = mid_frame_results[0]
+    assert confirmed_move.observation_seq == 4
+    assert delay == 0.0
+    assert mid_status is not None
+    assert mid_status.observation_seq == confirmed_move.observation_seq
+    assert mid_status.frame_usable is True
+    assert mid_status.frame_unusable_reason == ""
+    assert mid_status.detected_board is not None
+    assert mid_status.detected_board[move_v[0]][move_v[1]] == BLACK
+    assert metrics.wrong_history_sends == 0
+    assert metrics.stateful_duplicate_sends == 0
+    assert metrics.logical_submits == 1
+    assert metrics.local_game_moves == 2
+    assert metrics.remote_history == [("golaxy", move_gtp[0], move_gtp[1])]

@@ -2564,6 +2564,11 @@ class InProcessAdapter:
                                                         else current_raw_detections
                                                     ),
                                                 )
+                                                self._publish_status(
+                                                    observed_board
+                                                    if (self._frame_usable or self._frame_unusable_reason == "paused")
+                                                    else None
+                                                )
                                                 self._emit_event(confirmed)
                                                 self._move_detector.force_sync(observed_board)
                                                 claimed_this_frame = (row, col, color)
@@ -3031,7 +3036,10 @@ class InProcessAdapter:
                     self._local_confirmation_session_id,
                     self._local_confirmation_game_id,
                 ):
-                    self._publish_status(None)
+                    last_board = getattr(self, "_last_published_board", None)
+                    if self._frame_usable and last_board is None:
+                        self._frame_usable = False
+                    self._publish_status(last_board if self._frame_usable else None)
                     continue
                 if enabled and (session_id, game_id) != (
                     self._local_confirmation_session_id,
@@ -3045,6 +3053,8 @@ class InProcessAdapter:
                 self._local_confirmation_game_id = game_id
                 self._local_window = None
                 self._reset_local_accumulators()
+                self._frame_usable = False
+                self._frame_unusable_reason = ""
                 if not enabled:
                     self._local_bootstrap_state = "idle"
                 elif not self.supports_local_confirmation:

@@ -6020,7 +6020,7 @@ def _validate_physical_submission(
         and frame_unusable_reason == "motion"
         and move_seq > 0
         and observed_seq == move_seq
-        and details.get("sync_state") not in ("board_lost", "degraded")
+        and details.get("sync_state") not in ("board_lost", "degraded", "unbound", "calibrating", "setup_in_progress")
     )
 
     if strict_observation:
@@ -6439,7 +6439,7 @@ async def _submit_confirmed_move(
     testability note.
 
     Returns the extra retry-throttle delay the poller should sleep before its next
-    poll: 0.0 normally (the loop's own 0.1s tick is enough), 0.5 on an out-of-turn
+    poll: 0.0 normally (the loop's own 0.02s tick is enough), 0.5 on an out-of-turn
     ignore or a re-armed gateway failure (unchanged pre-Task-7 throttle — a rejected
     move produces no game_update, so nothing else naturally slows the retry loop).
     """

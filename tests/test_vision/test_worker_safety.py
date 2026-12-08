@@ -2616,3 +2616,162 @@ def test_worker_frame_unusable_reason_distinguishes_motion_from_real_failures(ki
             w._cmd_queue.put(cmd_obj)
             drain()
             assert w._last_detected_board is None
+
+
+def test_inprocess_confirmed_move_publishes_status_before_emitting_event() -> None:
+    """InProcessAdapter must publish fresh WorkerStatus BEFORE emitting ConfirmedMove
+    and BEFORE _maybe_send_preview so the 20ms poller never reads observation_seq == k - 1."""
+    stone_frame = _board_frame([(9, 9, BLACK)])
+    svc, worker, _cam, drain, run_loop = _wire_real_service_and_worker(
+        "inprocess", [stone_frame] * 3, consistency_frames=3
+    )
+    worker._detector.detect.return_value = [_det(9, 9, 0, conf=0.92)]
+
+    session = SimpleNamespace(katrain=SimpleNamespace(game=object()))
+    svc.bind_session("go-prepublish", session=session)
+    svc.confirm_pose_lock()
+    source = svc.capture_binding_source("go-prepublish", session)
+    svc.publish_expected_from_stones(source, [], expected_node_id=10, expected_player="B")
+    drain()
+
+    status_at_emit = []
+    orig_emit = worker._emit_event
+
+    def spy_emit(event):
+        if isinstance(event, ConfirmedMove):
+            status_at_emit.append((event, worker.get_status()))
+        return orig_emit(event)
+
+    worker._emit_event = spy_emit
+
+    status_at_preview = []
+
+    def spy_preview(_warped, _detections=None):
+        move = svc.get_confirmed_move()
+        if move is not None:
+            status_at_preview.append((move, worker.get_status()))
+
+    worker._maybe_send_preview = spy_preview
+
+    worker._running = True
+    run_loop()
+
+    assert len(status_at_emit) == 1
+    confirmed_emit, st_emit = status_at_emit[0]
+    assert st_emit is not None
+    assert st_emit.observation_seq == confirmed_emit.observation_seq
+    assert st_emit.frame_usable is True
+    assert st_emit.frame_unusable_reason == ""
+    assert st_emit.detected_board is not None
+    assert st_emit.detected_board[9][9] == BLACK
+
+    assert len(status_at_preview) == 1
+    confirmed_prev, st_prev = status_at_preview[0]
+    assert st_prev is not None
+    assert st_prev.observation_seq == confirmed_prev.observation_seq
+    assert st_prev.frame_usable is True
+    assert st_prev.frame_unusable_reason == ""
+    assert st_prev.detected_board is not None
+    assert st_prev.detected_board[9][9] == BLACK
+
+
+def test_set_local_confirmation_mode_status_consistency() -> None:
+    """SET_LOCAL_CONFIRMATION_MODE must never emit a contradictory (frame_usable=True, detected_board=None)
+    snapshot or leak stale unusable reasons across mode switches, and must stay consistent on no-op."""
+    stone_frame = _board_frame([(3, 3, BLACK)])
+    cam = _DuplicateMetadataCamera([(stone_frame, 1, 1, 1.0)])
+    w = _make_inprocess(cam, consistency_frames=3)
+    w.needs_frames = InProcessAdapter.needs_frames.__get__(w)
+    w._warp_frame = lambda img: (img, True)
+    w._detector.detect.return_value = [_det(3, 3, 0, conf=0.92)]
+
+    # Step 1: Usable frame -> frame_usable=True, detected_board!=None
+    w._running = True
+    w._loop()
+    st_usable = w.get_status()
+    assert st_usable.frame_usable is True
+    assert st_usable.frame_unusable_reason == ""
+    assert st_usable.detected_board is not None
+    assert st_usable.detected_board[3][3] == BLACK
+
+    # Step 2: No-op command on usable state preserves usable board rather than emitting (True, None)
+    w.send_command(
+        WorkerCommand(
+            CommandType.SET_LOCAL_CONFIRMATION_MODE,
+            {"enabled": False, "session_id": None, "game_id": None, "mode_generation": 1},
+        )
+    )
+    w._drain_commands()
+    st_noop_usable = w.get_status()
+    assert st_noop_usable.local_confirmation_mode_generation == 1
+    assert not (st_noop_usable.frame_usable and st_noop_usable.detected_board is None)
+    assert st_noop_usable.frame_usable is True
+    assert st_noop_usable.detected_board == st_usable.detected_board
+
+    # Step 3: No-op command during same-seq motion keeps motion state intact
+    cam._entries = [(stone_frame, 1, 2, 2.0)]
+    w._motion_is_stable = MagicMock(return_value=False)
+    w._running = True
+    w._loop()
+    assert w.get_status().frame_unusable_reason == "motion"
+    w.send_command(
+        WorkerCommand(
+            CommandType.SET_LOCAL_CONFIRMATION_MODE,
+            {"enabled": False, "session_id": None, "game_id": None, "mode_generation": 2},
+        )
+    )
+    w._drain_commands()
+    st_noop_motion = w.get_status()
+    assert st_noop_motion.local_confirmation_mode_generation == 2
+    assert st_noop_motion.frame_usable is False
+    assert st_noop_motion.frame_unusable_reason == "motion"
+    assert st_noop_motion.detected_board == st_usable.detected_board
+
+    # Step 4: Mode change from usable state resets frame_usable=False, reason="", detected_board=None
+    w._motion_is_stable = MagicMock(return_value=True)
+    cam._entries = [(stone_frame, 1, 3, 3.0)]
+    w._running = True
+    w._loop()
+    assert w.get_status().frame_usable is True
+    w.send_command(
+        WorkerCommand(
+            CommandType.SET_LOCAL_CONFIRMATION_MODE,
+            {"enabled": True, "session_id": "s-local", "game_id": "g-local", "mode_generation": 3},
+        )
+    )
+    w._drain_commands()
+    st_switch_on = w.get_status()
+    assert st_switch_on.local_confirmation_mode is True
+    assert st_switch_on.frame_usable is False
+    assert st_switch_on.frame_unusable_reason == ""
+    assert st_switch_on.detected_board is None
+
+    # Step 5: Mode change from stale motion reason also clears frame_unusable_reason=""
+    w._frame_usable = False
+    w._frame_unusable_reason = "motion"
+    w.send_command(
+        WorkerCommand(
+            CommandType.SET_LOCAL_CONFIRMATION_MODE,
+            {"enabled": False, "session_id": "s-local", "game_id": "g-local", "mode_generation": 4},
+        )
+    )
+    w._drain_commands()
+    st_switch_off = w.get_status()
+    assert st_switch_off.local_confirmation_mode is False
+    assert st_switch_off.frame_usable is False
+    assert st_switch_off.frame_unusable_reason == ""
+    assert st_switch_off.detected_board is None
+
+    # Step 6: Guard against artificial (_frame_usable=True, _last_published_board=None) on no-op
+    w._frame_usable = True
+    w._last_published_board = None
+    w.send_command(
+        WorkerCommand(
+            CommandType.SET_LOCAL_CONFIRMATION_MODE,
+            {"enabled": False, "session_id": "s-local", "game_id": "g-local", "mode_generation": 5},
+        )
+    )
+    w._drain_commands()
+    st_guarded = w.get_status()
+    assert st_guarded.frame_usable is False
+    assert st_guarded.detected_board is None

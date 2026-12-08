@@ -6897,6 +6897,13 @@ def build_parser() -> argparse.ArgumentParser:
         "move registration.",
     )
     parser.add_argument(
+        "--vision-move-fast-frames",
+        type=int,
+        default=None,
+        help="Consecutive stable frames for a high-confidence move to fast-confirm "
+        "(default: profile-defined, 3 for default / 2 for repvgg_grid19).",
+    )
+    parser.add_argument(
         "--vision-frame-average",
         type=int,
         default=None,
@@ -7020,6 +7027,8 @@ def run_web():
             vision_kwargs["enhance"] = args.vision_enhance
         if args.vision_move_frames is not None:
             vision_kwargs["move_confirm_frames"] = args.vision_move_frames
+        if args.vision_move_fast_frames is not None:
+            vision_kwargs["move_confirm_fast_frames"] = args.vision_move_fast_frames
         if args.vision_frame_average is not None:
             vision_kwargs["frame_average"] = args.vision_frame_average
         if args.vision_ambiguous_confidence is not None:

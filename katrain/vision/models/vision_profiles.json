@@ -1,0 +1,47 @@
+{
+  "default": {
+    "confidence_threshold": 0.5,
+    "confidence_keep": null,
+    "confidence_sustain": null,
+    "ambiguous_confidence": 0.65,
+    "move_confirm_fast_confidence": 0.7,
+    "move_confirm_fast_frames": 3,
+    "move_confirm_frames": 5,
+    "frame_average": 8,
+    "enhance": "clahe"
+  },
+  "profiles": {
+    "repvgg_grid19": {
+      "match": {
+        "profiles": [
+          "repvgg_grid19"
+        ],
+        "formats": [
+          "rknn_grid19",
+          "onnx_grid19",
+          "grid19"
+        ],
+        "archs": [
+          "repvgg_grid19"
+        ],
+        "sources": [
+          "repvgg_grid19"
+        ],
+        "stems": [
+          "repvgg_grid19"
+        ]
+      },
+      "params": {
+        "confidence_threshold": 0.65,
+        "confidence_keep": 0.45,
+        "confidence_sustain": 0.25,
+        "ambiguous_confidence": 0.75,
+        "move_confirm_fast_confidence": 0.85,
+        "move_confirm_fast_frames": 2,
+        "move_confirm_frames": 4,
+        "frame_average": 1,
+        "enhance": "off"
+      }
+    }
+  }
+}

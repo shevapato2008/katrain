@@ -45,6 +45,7 @@ datas = [
     (f"{base_path}/popups.kv", "katrain"),
     (f"{base_path}/config.json", "katrain"),
     (f"{base_path}/models", "katrain/models"),
+    (f"{base_path}/vision/models/vision_profiles.json", "katrain/vision/models"),
     (f"{base_path}/sounds", "katrain/sounds"),
     (f"{base_path}/img", "katrain/img"),
     (f"{base_path}/fonts", "katrain/fonts"),

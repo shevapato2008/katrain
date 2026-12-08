@@ -436,3 +436,129 @@ def test_ws_vision_logs_unexpected_receiver_error_instead_of_swallowing(caplog):
 
     assert any("boom-ws-read" in rec.message for rec in caplog.records)
     assert app.state.vision_ws_clients == {}
+
+
+def test_vision_event_pump_same_turn_wake_and_cancel_exits_with_cancelled_error():
+    from katrain.web.server import _vision_event_pump
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        for idx in range(20):
+            wake = asyncio.Event()
+            polled = asyncio.Event()
+
+            class Vision:
+                bound_session_id = None
+
+                def poll_events(self):
+                    polled.set()
+                    return []
+
+            app = SimpleNamespace(
+                state=SimpleNamespace(
+                    vision=Vision(),
+                    vision_ws_clients={},
+                    vision_move_queue=asyncio.Queue(),
+                    vision_pump_wake=wake,
+                )
+            )
+            pump_task = asyncio.create_task(_vision_event_pump(app))
+            try:
+                await asyncio.wait_for(polled.wait(), timeout=0.5)
+                await asyncio.sleep(0.01)  # pump is blocked on wake.wait()
+                delay = idx % 4
+                wake.set()
+                if delay == 0:
+                    pump_task.cancel()
+                else:
+
+                    def _cancel_after(remaining: int, task=pump_task):
+                        if remaining == 0:
+                            task.cancel()
+                        else:
+                            loop.call_soon(_cancel_after, remaining - 1)
+
+                    loop.call_soon(_cancel_after, delay - 1)
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(asyncio.shield(pump_task), timeout=0.5)
+                assert pump_task.done() and pump_task.cancelled()
+            finally:
+                if not pump_task.done():
+                    pump_task.cancel()
+                    await asyncio.wait({pump_task}, timeout=0.2)
+
+    asyncio.run(run())
+
+
+def test_ws_vision_disconnect_same_turn_as_queue_put_does_not_hang_or_send():
+    from fastapi import WebSocketDisconnect
+    from starlette.routing import WebSocketRoute
+    from katrain.web.server import create_app
+
+    app = create_app(enable_engine=False)
+    app.state.vision = SimpleNamespace(
+        camera_status="connected",
+        pose_lock_status="locked",
+        sync_state="synced",
+        bound_session_id=None,
+        _latest_status=SimpleNamespace(recognition_ready=True),
+        refresh_status=lambda: None,
+    )
+    app.state.vision_ws_clients = {}
+    app.state.hardware_recovery_gate = None
+    ws_route = next(r for r in app.routes if isinstance(r, WebSocketRoute) and r.path == "/ws/vision")
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        for idx in range(12):
+            connected = asyncio.Event()
+            sent = []
+            disconnected = False
+            disconnect_fut = None
+
+            class FakeSocket:
+                async def accept(self):
+                    return None
+
+                async def send_json(self, data):
+                    sent.append((data.get("type"), disconnected))
+                    if len(sent) == 1:
+                        connected.set()
+
+                async def receive_json(self):
+                    nonlocal disconnect_fut, disconnected
+                    disconnect_fut = loop.create_future()
+                    await disconnect_fut
+                    disconnected = True
+                    raise WebSocketDisconnect(code=1000)
+
+            sock = FakeSocket()
+            ws_task = asyncio.create_task(ws_route.endpoint(sock))
+            try:
+                await asyncio.wait_for(connected.wait(), timeout=0.5)
+                await asyncio.sleep(0.01)  # _sender is blocked in queue.get()
+                queue = next(iter(app.state.vision_ws_clients.values()))
+                delay = idx % 3
+                disconnect_fut.set_result(None)
+                evt = {"type": "move_pending", "data": {"row": 3, "col": 3, "color": 1}}
+                if delay == 0:
+                    queue.put_nowait(evt)
+                else:
+
+                    def _put_after(remaining: int, q=queue, payload=evt):
+                        if remaining == 0:
+                            q.put_nowait(payload)
+                        else:
+                            loop.call_soon(_put_after, remaining - 1)
+
+                    loop.call_soon(_put_after, delay - 1)
+                await asyncio.wait_for(asyncio.shield(ws_task), timeout=0.5)
+                assert ws_task.done()
+                assert sent == [("vision_status", False)]
+                assert app.state.vision_ws_clients == {}
+            finally:
+                if not ws_task.done():
+                    ws_task.cancel()
+                    await asyncio.wait({ws_task}, timeout=0.2)
+
+    asyncio.run(run())

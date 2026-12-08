@@ -18,7 +18,7 @@ import asyncio
 import logging
 import time
 import uuid
-from contextlib import nullcontext, suppress
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Callable, Dict, Hashable, List, Optional, Tuple
 
@@ -699,11 +699,11 @@ class PhysicalPlayOrchestrator:
                     done, _ = await asyncio.wait({wait_task}, timeout=self.config.tick_interval_s)
                     if not done:
                         wait_task.cancel()
-                finally:
+                        await asyncio.wait({wait_task})
+                except BaseException:
                     if not wait_task.done():
                         wait_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await wait_task
+                    raise
         except asyncio.CancelledError:
             pass
 

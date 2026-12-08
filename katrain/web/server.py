@@ -4576,11 +4576,8 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
             async def _sender():
                 nonlocal last_status
                 while True:
-                    try:
-                        item = await asyncio.wait_for(queue.get(), timeout=2.0)
-                    except asyncio.TimeoutError:
-                        item = None
-                    if item is not None:
+                    got_item, item = await _await_or_timeout(queue.get(), timeout=2.0)
+                    if got_item:
                         await _send_queue_item(item)
                         while not queue.empty():
                             await _send_queue_item(queue.get_nowait())
@@ -5567,6 +5564,26 @@ def _build_vision_status_payload(app: FastAPI, vision: Any) -> dict[str, Any]:
     )
 
 
+async def _await_or_timeout(awaitable, timeout: float):
+    """Await an awaitable with a timeout without swallowing outer cancellation on Python 3.11."""
+    task = asyncio.create_task(awaitable)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        if done:
+            return True, task.result()
+        task.cancel()
+        await asyncio.wait({task})
+        if not task.cancelled():
+            return True, task.result()
+        return False, None
+    except BaseException:
+        if not task.done():
+            task.cancel()
+        elif not task.cancelled():
+            task.exception()
+        raise
+
+
 def _notify_vision_pump(app: FastAPI) -> None:
     """Wake _vision_event_pump from any thread when the vision worker queues an event."""
     wake = getattr(app.state, "vision_pump_wake", None)
@@ -5653,10 +5670,7 @@ async def _vision_event_pump(app: FastAPI):
                                 bound=bool(vision.bound_session_id),
                             )
             if wake is not None:
-                try:
-                    await asyncio.wait_for(wake.wait(), timeout=0.1)
-                except asyncio.TimeoutError:
-                    pass
+                await _await_or_timeout(wake.wait(), timeout=0.1)
             else:
                 await asyncio.sleep(0.05)
         except asyncio.CancelledError:

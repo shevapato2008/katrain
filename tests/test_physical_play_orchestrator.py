@@ -1869,3 +1869,43 @@ class TestAttentionPreemption:
             await orch.shutdown()
 
         asyncio.run(run())
+
+
+def test_run_direct_cancel_never_swallows_cancellation_across_timeout_and_wake_boundaries():
+    """Cancelling orch._task directly (with _stopping=False) across timeout
+    expirations and same-turn event.set() + cancel() boundaries must exit promptly
+    without swallowing CancelledError or hanging."""
+
+    async def run():
+        for idx in range(24):
+            mode = idx % 3
+            yields = idx % 8
+            tick_interval = 0.0 if mode == 0 else (10.0 if mode == 1 else 0.002)
+            orch, _, _, _ = _orch(tick_interval_s=tick_interval)
+            assert orch._stopping is False
+            orch._task = asyncio.get_running_loop().create_task(orch._run())
+            try:
+                if mode == 2:
+                    await asyncio.sleep(0.002)
+                for _ in range(yields):
+                    await asyncio.sleep(0)
+                if mode in (1, 2):
+                    orch._wake()
+                orch._task.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.shield(orch._task), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pytest.fail(
+                        f"orch._task swallowed CancelledError and hung (idx={idx}, mode={mode}, yields={yields})"
+                    )
+                except asyncio.CancelledError:
+                    pass
+                assert orch._task.done()
+            finally:
+                orch._stopping = True
+                orch._wake()
+                if orch._task is not None and not orch._task.done():
+                    orch._task.cancel()
+                    await asyncio.wait({orch._task}, timeout=0.2)
+
+    asyncio.run(run())

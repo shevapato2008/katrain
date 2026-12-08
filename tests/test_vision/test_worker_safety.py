@@ -2208,7 +2208,6 @@ def test_get_board_observation_details_exposes_frame_unusable_reason():
 @pytest.mark.parametrize("kind", ["inprocess", "subprocess"])
 def test_worker_frame_unusable_reason_distinguishes_motion_from_real_failures(kind):
     import time as _time
-    from katrain.web.server import _validate_physical_submission
 
     stone_frame = _board_frame([(3, 3, BLACK)])
     paused_stone_frame = _board_frame([(3, 3, BLACK), (5, 5, BLACK)])
@@ -2427,8 +2426,9 @@ def test_worker_frame_unusable_reason_distinguishes_motion_from_real_failures(ki
     st_pre_pause = _run_step(stone_frame, motion=True, warp_ok=True, dets=det_3_3)
     assert st_pre_pause.frame_usable is True
 
-    # 9) paused preserves live detected_board on stable visible frame, fails closed in _validate_physical_submission,
+    # 9) paused preserves live detected_board on stable visible frame (and exposes it via observation details),
     #    stays "paused" during motion while paused, and transitions to "motion" immediately after RESUME_DETECTION
+    #    (_validate_physical_submission fail-closed under "paused" is verified in tests/test_vision_move_poller.py)
     w._cmd_queue.put(WorkerCommand(CommandType.PAUSE_DETECTION))
     drain()
     # Two frames so 2-frame voting settles (5, 5) into live observed board while paused
@@ -2447,22 +2447,11 @@ def test_worker_frame_unusable_reason_distinguishes_motion_from_real_failures(ki
     svc._worker = SimpleNamespace(get_status=lambda: st_paused, send_command=lambda _c: None)
     session = SimpleNamespace(katrain=SimpleNamespace(game=object()))
     svc.bind_session("s1", session=session)
-    val_res = _validate_physical_submission(
-        SimpleNamespace(state=SimpleNamespace(physical_play=None)),
-        svc,
-        "s1",
-        session,
-        5,
-        5,
-        BLACK,
-        expected_node_id=10,
-        expected_color="B",
-        binding_epoch=svc.binding_epoch,
-        expected_revision=svc.expected_revision,
-        move_seq=st_paused.observation_seq,
-    )
-    assert val_res.ok is False
-    assert val_res.reason == "observation_unusable"
+    paused_details = svc.get_board_observation_details()
+    assert paused_details["frame_usable"] is False
+    assert paused_details["frame_unusable_reason"] == "paused"
+    assert paused_details["observation_seq"] == st_paused.observation_seq
+    assert paused_details["board"][5][5] == BLACK
 
     st_paused_motion = _run_step(paused_stone_frame, motion=False, allow_throttled=True)
     assert st_paused_motion is not None

@@ -1763,3 +1763,41 @@ def test_vision_move_poller_idle_sleep_is_20ms(monkeypatch):
         asyncio.run(server._vision_move_poller(app))
 
     assert sleeps == [0.02]
+
+
+def test_validate_physical_submission_rejects_paused_even_when_board_preserved():
+    from katrain.vision.ipc import WorkerStatus
+    from katrain.web.server import _validate_physical_submission
+
+    session, sm, _gateway, _calls = _make_platform_poller_session()
+    node_id = id(session.katrain.game.current_node)
+    board = _board_with({(18 - 10, 10): BLACK, (18 - 11, 11): WHITE, (5, 5): BLACK})
+    status = WorkerStatus(
+        detected_board=board,
+        observation_seq=12,
+        camera_stream_generation=1,
+        camera_frame_seq=24,
+        camera_frame_ts=123.0,
+        frame_usable=False,
+        frame_unusable_reason="paused",
+        sync_state="synced",
+        expected_node_id=node_id,
+    )
+    vision = _bind_details_vision(session, status)
+    app = _app(sm, orchestrator=SimpleNamespace(board_caught_up=True))
+    val_res = _validate_physical_submission(
+        app,
+        vision,
+        "s1",
+        session,
+        5,
+        5,
+        BLACK,
+        expected_node_id=node_id,
+        expected_color="B",
+        binding_epoch=vision.binding_epoch,
+        expected_revision=vision.expected_revision,
+        move_seq=status.observation_seq,
+    )
+    assert val_res.ok is False
+    assert val_res.reason == "observation_unusable"

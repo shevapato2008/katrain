@@ -4,17 +4,8 @@ import { useState, useEffect, useLayoutEffect, useCallback, useRef, type SetStat
 import { API, isSessionGoneResponse, verifiedSpectatorCount, type EndGameResponse, type GameState, type PhysicalEngineErrorState, type PlatformClockState, type VisionRecoveryIdentity, type RecoveryRefreshResult } from '../api';
 import { websocketUrl, WS_POLICY_VIOLATION, WS_SESSION_GONE_REASON, SESSION_GONE_MESSAGE } from '../utils/websocketUrl';
 import { readAudioPref } from '../utils/audioPrefs';
-import { hasWebAudio, playSoundUrl, preloadSoundUrl, unlockAudioEngine } from '../utils/soundEngine';
+import { playSoundUrl, preloadSessionSounds } from '../utils/soundEngine';
 import { requestFailureKind } from '../utils/requestFailure';
-
-const SESSION_PRELOAD_SOUNDS = [
-    '/assets/sounds/stone1.wav',
-    '/assets/sounds/stone2.wav',
-    '/assets/sounds/stone3.wav',
-    '/assets/sounds/stone4.wav',
-    '/assets/sounds/stone5.wav',
-    '/assets/sounds/capturing.wav',
-] as const;
 
 interface GameEndData {
     reason: 'resign' | 'forfeit' | 'timeout' | 'count' | 'normal';
@@ -116,13 +107,7 @@ export const useGameSession = (options: UseGameSessionOptions = {}) => {
     const committedGameRef = useRef<string | null>(null);
     const soundRafRef = useRef<number[]>([]);
 
-    useEffect(() => {
-        if (!hasWebAudio()) return;
-        unlockAudioEngine();
-        SESSION_PRELOAD_SOUNDS.forEach((url) => {
-            void preloadSoundUrl(url);
-        });
-    }, []);
+    useEffect(() => { preloadSessionSounds(); }, []);
 
     const playSound = useCallback((sound: string, soundOptions?: { dedupe?: boolean }) => {
         // 提示音只留一把:设置屏「落子音效」、屏 04「落子提示音」、这里读的都是 audioPrefs 的 sfx

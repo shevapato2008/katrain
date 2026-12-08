@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  getAudioContextState,
   getOrCreateHtmlAudio,
   hasWebAudio,
   playSoundUrl,
@@ -267,5 +268,190 @@ describe('soundEngine', () => {
     (b1 as unknown as FakeAudioB).ended = true;
     playSoundUrl('/assets/sounds/stone1.wav', 0.5);
     expect(createdB).toHaveLength(2);
+  });
+
+  it('catches synchronous Web Audio start/node throws, disconnects nodes, returns null, and does not leak activeSingletons', async () => {
+    const { ctx, sources, gains } = createFakeAudioContext('running');
+    vi.stubGlobal('AudioContext', vi.fn(function FakeThrowingStartAudioContext() {
+      return ctx;
+    }));
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      arrayBuffer: async () => new ArrayBuffer(8),
+    })));
+
+    await preloadSoundUrl('/assets/sounds/countdownbeep.wav');
+
+    ctx.createBufferSource.mockImplementationOnce(() => {
+      const source: MockBufferSource = {
+        buffer: null,
+        onended: null,
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+        start: vi.fn(() => {
+          throw new DOMException('InvalidStateError');
+        }),
+        stop: vi.fn(),
+      };
+      sources.push(source);
+      return source as unknown as AudioBufferSourceNode;
+    });
+
+    const failedHandle = playSoundUrl('/assets/sounds/countdownbeep.wav', 0.5, { singleton: true });
+    expect(failedHandle).toBeNull();
+    expect(sources[0].disconnect).toHaveBeenCalledTimes(1);
+    expect(gains[0].disconnect).toHaveBeenCalledTimes(1);
+
+    // activeSingletons must not stay locked after synchronous start failure
+    const okHandle = playSoundUrl('/assets/sounds/countdownbeep.wav', 0.5, { singleton: true });
+    expect(okHandle).not.toBeNull();
+    expect(sources).toHaveLength(2);
+
+    // Also guard createBufferSource() throwing synchronously
+    okHandle!.stop();
+    ctx.createBufferSource.mockImplementationOnce(() => {
+      throw new Error('node creation failed');
+    });
+    expect(playSoundUrl('/assets/sounds/countdownbeep.wav', 0.5, { singleton: true })).toBeNull();
+    expect(playSoundUrl('/assets/sounds/countdownbeep.wav', 0.5, { singleton: true })).not.toBeNull();
+  });
+
+  it('invokes onEnded on natural Web Audio / HTML5 completion and skips it on explicit stop()', async () => {
+    const { ctx, sources } = createFakeAudioContext('running');
+    vi.stubGlobal('AudioContext', vi.fn(function FakeOnEndedAudioContext() {
+      return ctx;
+    }));
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      arrayBuffer: async () => new ArrayBuffer(8),
+    })));
+    await preloadSoundUrl('/assets/sounds/countdownbeep.wav');
+
+    const onEndedNatural = vi.fn();
+    playSoundUrl('/assets/sounds/countdownbeep.wav', 0.5, { singleton: true, onEnded: onEndedNatural });
+    sources[0].onended?.();
+    expect(onEndedNatural).toHaveBeenCalledTimes(1);
+
+    const onEndedStopped = vi.fn();
+    const h2 = playSoundUrl('/assets/sounds/countdownbeep.wav', 0.5, { singleton: true, onEnded: onEndedStopped });
+    h2!.stop();
+    sources[1].onended?.();
+    expect(onEndedStopped).not.toHaveBeenCalled();
+
+    // HTML5 fallback ended event & cleanup on stop()
+    resetSoundEngineForTests();
+    vi.stubGlobal('AudioContext', undefined);
+    const listeners = new Map<string, Set<() => void>>();
+    class EventedAudio {
+      volume = 1;
+      currentTime = 0;
+      preload = '';
+      paused = true;
+      ended = false;
+      constructor(public src: string) {}
+      play = vi.fn(() => Promise.resolve());
+      pause = vi.fn();
+      addEventListener = vi.fn((type: string, fn: () => void) => {
+        const set = listeners.get(type) ?? new Set();
+        set.add(fn);
+        listeners.set(type, set);
+      });
+      removeEventListener = vi.fn((type: string, fn: () => void) => {
+        listeners.get(type)?.delete(fn);
+      });
+    }
+    vi.stubGlobal('Audio', EventedAudio);
+
+    const htmlOnEnded = vi.fn();
+    playSoundUrl('/assets/sounds/countdownbeep.wav', 0.5, { singleton: true, onEnded: htmlOnEnded });
+    expect(listeners.get('ended')?.size).toBe(1);
+    for (const fn of [...(listeners.get('ended') ?? [])]) fn();
+    expect(htmlOnEnded).toHaveBeenCalledTimes(1);
+
+    const htmlStopped = vi.fn();
+    const hHtml = playSoundUrl('/assets/sounds/countdownbeep.wav', 0.5, { singleton: true, onEnded: htmlStopped });
+    expect(listeners.get('ended')?.size).toBe(1);
+    hHtml!.stop();
+    expect(listeners.get('ended')?.size).toBe(0);
+    expect(htmlStopped).not.toHaveBeenCalled();
+  });
+
+  it('re-arms gesture unlock listeners when resume() settles suspended or rejects', async () => {
+    let mode: 'stay-suspended' | 'reject' | 'unlock' = 'stay-suspended';
+    const { ctx } = createFakeAudioContext('suspended');
+    ctx.resume.mockImplementation(async () => {
+      if (mode === 'reject') {
+        throw new Error('NotAllowedError');
+      }
+      if (mode === 'unlock') {
+        ctx.state = 'running';
+      }
+    });
+    vi.stubGlobal('AudioContext', vi.fn(function FakeReArmAudioContext() {
+      return ctx;
+    }));
+
+    unlockAudioEngine();
+    await Promise.resolve();
+    expect(ctx.state).toBe('suspended');
+
+    // Scroll/non-activating touchstart resolves while still suspended -> must re-arm listeners
+    window.dispatchEvent(new Event('touchstart'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ctx.state).toBe('suspended');
+
+    // Rejected resume on next gesture must also re-arm listeners
+    mode = 'reject';
+    window.dispatchEvent(new Event('keydown'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ctx.state).toBe('suspended');
+
+    // Subsequent valid pointerdown unlocks cleanly
+    mode = 'unlock';
+    window.dispatchEvent(new Event('pointerdown'));
+    await Promise.resolve();
+    expect(ctx.state).toBe('running');
+  });
+
+  it('recovers ensureAudioContext when AudioContext constructor changes or becomes null after throwing', () => {
+    const ThrowingCtor = vi.fn(function ThrowingAudioContext() {
+      throw new Error('AudioContext disabled');
+    });
+    vi.stubGlobal('AudioContext', ThrowingCtor);
+
+    expect(getAudioContextState()).toBeNull();
+    expect(getAudioContextState()).toBeNull();
+    expect(ThrowingCtor).toHaveBeenCalledTimes(1);
+
+    // Changing directly to a working constructor clears audioCtxFailed
+    const WorkingCtor = vi.fn(function WorkingAudioContext() {
+      return createFakeAudioContext('running').ctx;
+    });
+    vi.stubGlobal('AudioContext', WorkingCtor);
+    expect(getAudioContextState()).toBe('running');
+    expect(WorkingCtor).toHaveBeenCalledTimes(1);
+
+    // Throwing constructor -> undefined (Ctor becomes null) -> same constructor succeeds after reset
+    const FlakyCtor = vi.fn()
+      .mockImplementationOnce(function FailOnce() {
+        throw new Error('temporarily failed');
+      })
+      .mockImplementationOnce(function SucceedOnce() {
+        return createFakeAudioContext('running').ctx;
+      });
+    vi.stubGlobal('AudioContext', FlakyCtor);
+    expect(getAudioContextState()).toBeNull();
+    expect(getAudioContextState()).toBeNull();
+    expect(FlakyCtor).toHaveBeenCalledTimes(1);
+
+    vi.stubGlobal('AudioContext', undefined);
+    expect(hasWebAudio()).toBe(false);
+    expect(getAudioContextState()).toBeNull();
+
+    vi.stubGlobal('AudioContext', FlakyCtor);
+    expect(getAudioContextState()).toBe('running');
+    expect(FlakyCtor).toHaveBeenCalledTimes(2);
   });
 });

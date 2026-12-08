@@ -14,12 +14,14 @@ import {
   resolveStoneSoundUrl,
 } from '../utils/audioPrefs';
 import {
+  CAPTURE_SOUND_URL,
+  STONE_SOUND_URLS,
   getAudioContextState,
   getOrCreateHtmlAudio,
   hasDecodedSoundBuffer,
   hasWebAudio,
   playSoundUrl,
-  preloadSoundUrl,
+  preloadSoundUrls,
   unlockAudioEngine,
   type SoundPlaybackHandle,
 } from '../utils/soundEngine';
@@ -27,21 +29,13 @@ import {
 export type SoundName = 'stone' | 'capture' | 'correct' | 'incorrect' | 'solved' | 'countdownbeep';
 
 const SOUND_FILES: Record<SoundName, string> = {
-  stone: '/assets/sounds/stone1.wav',
-  capture: '/assets/sounds/capturing.wav',
-  correct: '/assets/sounds/stone2.wav',
+  stone: STONE_SOUND_URLS[0],
+  capture: CAPTURE_SOUND_URL,
+  correct: STONE_SOUND_URLS[1],
   incorrect: '/assets/sounds/boing.wav',
   solved: '/assets/sounds/victory1.mp3',
   countdownbeep: '/assets/sounds/countdownbeep.wav',
 };
-
-const STONE_TONE_URLS = [
-  '/assets/sounds/stone1.wav',
-  '/assets/sounds/stone2.wav',
-  '/assets/sounds/stone3.wav',
-  '/assets/sounds/stone4.wav',
-  '/assets/sounds/stone5.wav',
-] as const;
 
 function resolveSoundTargetUrl(name: SoundName): string | null {
   if (name !== 'stone') return SOUND_FILES[name];
@@ -58,11 +52,7 @@ function resolveSoundTargetUrl(name: SoundName): string | null {
 
 function preloadSounds(): void {
   if (hasWebAudio()) {
-    unlockAudioEngine();
-    const urls = new Set<string>([...Object.values(SOUND_FILES), ...STONE_TONE_URLS]);
-    urls.forEach((url) => {
-      void preloadSoundUrl(url);
-    });
+    preloadSoundUrls([...Object.values(SOUND_FILES), ...STONE_SOUND_URLS]);
     return;
   }
 
@@ -131,46 +121,53 @@ export function useSound(): UseSoundReturn {
       && getAudioContextState() === 'running'
       && hasDecodedSoundBuffer(targetUrl);
 
-    if (webAudioReady) {
-      const existing = singleton ? attempts.get(name) : undefined;
-      if (singleton && existing && (existing.owner !== owner || options?.offsetSeconds !== undefined)) {
+    if (singleton) {
+      const existing = attempts.get(name);
+      if (existing) {
         attempts.delete(name);
         existing.handle?.stop();
       }
-      const handle = playSoundUrl(targetUrl, 0.5, { singleton, offsetSeconds: options?.offsetSeconds });
-      if (!handle) return false;
-      const attempt: Attempt = { owner, handle };
-      if (singleton) {
-        attempts.set(name, attempt);
-      }
-      if (!readAudioPref('sfx')) {
-        if (singleton) stop(name);
-        else handle.stop();
-        return false;
-      }
-      return true;
     }
 
+    let endedNaturally = false;
     const attempt: Attempt = { owner, handle: null };
     if (singleton) {
       attempts.set(name, attempt);
     }
-    const handle = playSoundUrl(targetUrl, 0.5, { singleton, offsetSeconds: options?.offsetSeconds });
+    const handle = playSoundUrl(targetUrl, 0.5, {
+      singleton,
+      offsetSeconds: options?.offsetSeconds,
+      onEnded: singleton
+        ? () => {
+            if (attempts.get(name) === attempt) {
+              endedNaturally = true;
+              attempts.delete(name);
+            }
+          }
+        : undefined,
+    });
     if (!handle) {
-      if (singleton && attempts.get(name) === attempt) stop(name);
+      if (singleton && attempts.get(name) === attempt) {
+        attempts.delete(name);
+      }
       return false;
     }
     attempt.handle = handle;
 
-    const ok = handle.finished ? await handle.finished : true;
-    if (!ok) {
-      if (singleton && attempts.get(name) === attempt) stop(name);
-      return false;
+    if (!webAudioReady) {
+      const ok = handle.finished ? await handle.finished : true;
+      if (!ok) {
+        if (singleton && attempts.get(name) === attempt) stop(name);
+        return false;
+      }
+      if (singleton && !endedNaturally && attempts.get(name) !== attempt) return false;
     }
-    if (singleton && attempts.get(name) !== attempt) return false;
     if (!readAudioPref('sfx')) {
-      if (singleton) stop(name);
-      else handle.stop();
+      if (singleton) {
+        if (attempts.get(name) === attempt) stop(name);
+      } else {
+        handle.stop();
+      }
       return false;
     }
     return true;

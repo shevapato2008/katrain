@@ -6,7 +6,23 @@ export interface SoundPlaybackHandle {
 export interface PlaySoundOptions {
   singleton?: boolean;
   offsetSeconds?: number;
+  onEnded?: () => void;
 }
+
+export const STONE_SOUND_URLS = [
+  '/assets/sounds/stone1.wav',
+  '/assets/sounds/stone2.wav',
+  '/assets/sounds/stone3.wav',
+  '/assets/sounds/stone4.wav',
+  '/assets/sounds/stone5.wav',
+] as const;
+
+export const CAPTURE_SOUND_URL = '/assets/sounds/capturing.wav';
+
+export const SESSION_PRELOAD_SOUNDS = [
+  ...STONE_SOUND_URLS,
+  CAPTURE_SOUND_URL,
+] as const;
 
 type AudioContextCtor = typeof AudioContext;
 
@@ -22,6 +38,7 @@ const bufferCache = new Map<string, AudioBuffer>();
 const inflightDecodes = new Map<string, Promise<AudioBuffer | null>>();
 const htmlCache = new Map<string, HTMLAudioElement>();
 const activeSingletons = new Map<string, SoundPlaybackHandle>();
+const htmlEndedCleanups = new WeakMap<HTMLAudioElement, () => void>();
 
 function getAudioContextCtor(): AudioContextCtor | null {
   const win = typeof window !== 'undefined'
@@ -34,28 +51,51 @@ function getAudioContextCtor(): AudioContextCtor | null {
   return typeof ctor === 'function' ? ctor : null;
 }
 
+function resetAudioContextState(): void {
+  removeGestureUnlockListeners();
+  for (const handle of activeSingletons.values()) {
+    try {
+      handle.stop();
+    } catch {
+      /* ignore */
+    }
+  }
+  activeSingletons.clear();
+  if (audioCtx) {
+    try {
+      const closed = audioCtx.close?.();
+      if (closed && typeof closed.catch === 'function') {
+        closed.catch(() => {});
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  audioCtx = null;
+  audioCtxCtor = null;
+  audioCtxFailed = false;
+  bufferCache.clear();
+  inflightDecodes.clear();
+}
+
 function ensureAudioContext(): AudioContext | null {
   const Ctor = getAudioContextCtor();
   if (!Ctor) {
-    audioCtx = null;
-    audioCtxCtor = null;
+    if (audioCtx || audioCtxCtor || audioCtxFailed) {
+      resetAudioContextState();
+    }
     return null;
   }
   if (audioCtx && audioCtxCtor === Ctor) {
     return audioCtx;
   }
-  if (audioCtx && audioCtxCtor !== Ctor) {
-    audioCtx = null;
-    audioCtxCtor = null;
-    audioCtxFailed = false;
-    bufferCache.clear();
-    inflightDecodes.clear();
-    activeSingletons.clear();
+  if (audioCtxCtor !== Ctor) {
+    resetAudioContextState();
   }
   if (audioCtxFailed) return null;
+  audioCtxCtor = Ctor;
   try {
     audioCtx = new Ctor();
-    audioCtxCtor = Ctor;
     return audioCtx;
   } catch {
     audioCtxFailed = true;
@@ -64,13 +104,20 @@ function ensureAudioContext(): AudioContext | null {
 }
 
 function tryResumeContext(ctx: AudioContext): void {
+  const rearmIfStillSuspended = () => {
+    if (audioCtx === ctx && ctx.state === 'suspended') {
+      installGestureUnlockListeners();
+    }
+  };
   try {
     const maybePromise = ctx.resume?.();
-    if (maybePromise && typeof maybePromise.catch === 'function') {
-      maybePromise.catch(() => {});
+    if (maybePromise && typeof maybePromise.then === 'function') {
+      maybePromise.then(rearmIfStillSuspended, rearmIfStillSuspended);
+    } else {
+      rearmIfStillSuspended();
     }
   } catch {
-    /* ignore resume errors */
+    rearmIfStillSuspended();
   }
 }
 
@@ -123,6 +170,18 @@ export function unlockAudioEngine(): void {
     tryResumeContext(ctx);
     installGestureUnlockListeners();
   }
+}
+
+export function preloadSoundUrls(urls: Iterable<string>): void {
+  if (!hasWebAudio()) return;
+  unlockAudioEngine();
+  for (const url of new Set(urls)) {
+    void preloadSoundUrl(url);
+  }
+}
+
+export function preloadSessionSounds(): void {
+  preloadSoundUrls(SESSION_PRELOAD_SOUNDS);
 }
 
 export async function preloadSoundUrl(url: string): Promise<AudioBuffer | null> {
@@ -195,61 +254,80 @@ function playWebAudioBuffer(
     return null;
   }
 
-  const source = ctx.createBufferSource();
-  source.buffer = buffer;
-  const gain = ctx.createGain();
-  gain.gain.value = volume;
-  source.connect(gain);
-  gain.connect(ctx.destination);
-
+  let source: AudioBufferSourceNode | null = null;
+  let gain: GainNode | null = null;
   let stopped = false;
+
   const disconnectNodes = () => {
     try {
-      source.disconnect();
+      source?.disconnect();
     } catch {
       /* ignore */
     }
     try {
-      gain.disconnect();
+      gain?.disconnect();
     } catch {
       /* ignore */
     }
   };
 
-  const handle: SoundPlaybackHandle = {
-    stop: () => {
-      if (stopped) return;
-      stopped = true;
+  let handle: SoundPlaybackHandle | null = null;
+  try {
+    source = ctx.createBufferSource();
+    source.buffer = buffer;
+    gain = ctx.createGain();
+    gain.gain.value = volume;
+    source.connect(gain);
+    gain.connect(ctx.destination);
+
+    handle = {
+      stop: () => {
+        if (stopped) return;
+        stopped = true;
+        if (singleton && activeSingletons.get(url) === handle) {
+          activeSingletons.delete(url);
+        }
+        try {
+          source?.stop();
+        } catch {
+          /* ignore if already ended */
+        }
+        disconnectNodes();
+      },
+      finished: Promise.resolve(true),
+    };
+
+    if (singleton) {
+      activeSingletons.set(url, handle);
+    }
+    source.onended = () => {
       if (singleton && activeSingletons.get(url) === handle) {
         activeSingletons.delete(url);
       }
-      try {
-        source.stop();
-      } catch {
-        /* ignore if already ended */
-      }
       disconnectNodes();
-    },
-    finished: Promise.resolve(true),
-  };
+      if (!stopped) {
+        options?.onEnded?.();
+      }
+    };
 
-  if (singleton) {
-    activeSingletons.set(url, handle);
-  }
-  source.onended = () => {
-    if (singleton && activeSingletons.get(url) === handle) {
+    const offset = Math.max(0, options?.offsetSeconds ?? 0);
+    if (offset > 0) {
+      source.start(0, offset);
+    } else {
+      source.start(0);
+    }
+    return handle;
+  } catch {
+    stopped = true;
+    if (singleton && handle && activeSingletons.get(url) === handle) {
       activeSingletons.delete(url);
     }
+    if (source) {
+      source.onended = null;
+    }
     disconnectNodes();
-  };
-
-  const offset = Math.max(0, options?.offsetSeconds ?? 0);
-  if (offset > 0) {
-    source.start(0, offset);
-  } else {
-    source.start(0);
+    return null;
   }
-  return handle;
 }
 
 function playHtmlAudioFallback(
@@ -281,15 +359,58 @@ function playHtmlAudioFallback(
     }
   }
 
+  htmlEndedCleanups.get(target)?.();
+  let cleanupEnded: (() => void) | null = null;
+  const onEnded = options?.onEnded;
+  if (onEnded) {
+    if (typeof target.addEventListener === 'function') {
+      const handleEnded = () => {
+        cleanupEnded?.();
+        onEnded();
+      };
+      target.addEventListener('ended', handleEnded, { once: true });
+      cleanupEnded = () => {
+        cleanupEnded = null;
+        htmlEndedCleanups.delete(target);
+        target.removeEventListener?.('ended', handleEnded);
+      };
+    } else {
+      const prevOnEnded = target.onended;
+      const handleEnded = function (this: GlobalEventHandlers, ev: Event) {
+        cleanupEnded?.();
+        onEnded();
+        if (typeof prevOnEnded === 'function') {
+          return prevOnEnded.call(this, ev);
+        }
+      };
+      target.onended = handleEnded;
+      cleanupEnded = () => {
+        cleanupEnded = null;
+        htmlEndedCleanups.delete(target);
+        if (target.onended === handleEnded) {
+          target.onended = prevOnEnded ?? null;
+        }
+      };
+    }
+    htmlEndedCleanups.set(target, cleanupEnded);
+  }
+
   try {
     target.volume = volume;
     target.currentTime = Math.max(0, options?.offsetSeconds ?? 0);
     const playResult = target.play() as Promise<unknown> | undefined;
     const finished = playResult && typeof playResult.then === 'function'
-      ? playResult.then(() => true, () => false)
+      ? playResult.then(
+          () => true,
+          () => {
+            cleanupEnded?.();
+            return false;
+          },
+        )
       : Promise.resolve(true);
     return {
       stop: () => {
+        cleanupEnded?.();
         try {
           target.pause?.();
           target.currentTime = 0;
@@ -301,6 +422,7 @@ function playHtmlAudioFallback(
       finished,
     };
   } catch {
+    cleanupEnded?.();
     return null;
   }
 }
@@ -332,29 +454,6 @@ export function playSoundUrl(
 }
 
 export function resetSoundEngineForTests(): void {
-  removeGestureUnlockListeners();
-  for (const handle of activeSingletons.values()) {
-    try {
-      handle.stop();
-    } catch {
-      /* ignore */
-    }
-  }
-  activeSingletons.clear();
-  if (audioCtx) {
-    try {
-      const closed = audioCtx.close?.();
-      if (closed && typeof closed.catch === 'function') {
-        closed.catch(() => {});
-      }
-    } catch {
-      /* ignore */
-    }
-  }
-  audioCtx = null;
-  audioCtxCtor = null;
-  audioCtxFailed = false;
-  bufferCache.clear();
-  inflightDecodes.clear();
+  resetAudioContextState();
   htmlCache.clear();
 }

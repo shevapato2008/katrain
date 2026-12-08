@@ -5,16 +5,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { API, verifiedSpectatorCount, type GameState } from '../api';
 import { readAudioPref } from '../utils/audioPrefs';
-import { hasWebAudio, playSoundUrl, preloadSoundUrl, unlockAudioEngine } from '../utils/soundEngine';
-
-const SESSION_PRELOAD_SOUNDS = [
-    '/assets/sounds/stone1.wav',
-    '/assets/sounds/stone2.wav',
-    '/assets/sounds/stone3.wav',
-    '/assets/sounds/stone4.wav',
-    '/assets/sounds/stone5.wav',
-    '/assets/sounds/capturing.wav',
-] as const;
+import { playSoundUrl, preloadSessionSounds } from '../utils/soundEngine';
 import { websocketUrl, WS_POLICY_VIOLATION, WS_SESSION_GONE_REASON, SESSION_GONE_MESSAGE } from '../utils/websocketUrl';
 
 export interface UseSessionBaseOptions {
@@ -56,13 +47,7 @@ export function useSessionBase(options: UseSessionBaseOptions = {}): UseSessionB
 
     const wsRef = useRef<WebSocket | null>(null);
 
-    useEffect(() => {
-        if (!hasWebAudio()) return;
-        unlockAudioEngine();
-        SESSION_PRELOAD_SOUNDS.forEach((url) => {
-            void preloadSoundUrl(url);
-        });
-    }, []);
+    useEffect(() => { preloadSessionSounds(); }, []);
 
     const playSound = useCallback((sound: string) => {
         // 提示音只留一把:设置屏「落子音效」、屏 04「落子提示音」、useGameSession、这里,读的都是

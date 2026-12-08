@@ -4,6 +4,7 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GameState } from '../api';
 import { API } from '../api';
+import { resetSoundEngineForTests } from '../utils/soundEngine';
 import { useSessionBase } from './useSessionBase';
 
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), API: { getState: vi.fn() } }));
@@ -45,6 +46,7 @@ const sendStone = (socket: MockWebSocket) => {
 
 describe('useSessionBase 的落子声认「落子音效」开关', () => {
   beforeEach(() => {
+    resetSoundEngineForTests();
     vi.clearAllMocks();
     sockets.length = 0;
     played.length = 0;
@@ -54,6 +56,7 @@ describe('useSessionBase 的落子声认「落子音效」开关', () => {
     vi.stubGlobal('Audio', MockAudio);
   });
   afterEach(() => {
+    resetSoundEngineForTests();
     vi.unstubAllGlobals();
     localStorage.removeItem('kiosk_audio_sfx');
   });
@@ -78,7 +81,6 @@ describe('useSessionBase 的落子声认「落子音效」开关', () => {
       { file: 'stone.wav', volume: 0.5 },
     ]);
 
-    const { resetSoundEngineForTests } = await import('../utils/soundEngine');
     resetSoundEngineForTests();
     const sources: Array<{ start: ReturnType<typeof vi.fn>; connect: ReturnType<typeof vi.fn>; buffer: unknown; onended: (() => void) | null }> = [];
     const ctx = {
@@ -105,19 +107,21 @@ describe('useSessionBase 的落子声认「落子音效」开关', () => {
     expect(sources).toHaveLength(1);
     expect(sources[0].start).toHaveBeenCalledWith(0);
     expect(audioFail).not.toHaveBeenCalled();
-
-    resetSoundEngineForTests();
   });
 });
 
 
 describe('verified spectator membership metadata', () => {
   beforeEach(() => {
+    resetSoundEngineForTests();
     vi.clearAllMocks(); sockets.length = 0;
     vi.mocked(API.getState).mockResolvedValue({ session_id: 'session-1', state: state() } as never);
     vi.stubGlobal('WebSocket', MockWebSocket);
   });
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    resetSoundEngineForTests();
+    vi.unstubAllGlobals();
+  });
   it('keeps the legacy raw sockets count and the additive verified field independently', async () => {
     const hook = renderHook(() => useSessionBase({ token: 'token' }));
     act(() => hook.result.current.setSessionId('session-1'));

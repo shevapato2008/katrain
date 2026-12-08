@@ -183,4 +183,109 @@ describe('useSound actual media attempts', () => {
     unmount();
     expect(sources[2].stop).toHaveBeenCalledTimes(1);
   });
+
+  it('stops active HTML5 prime/fallback when Web Audio starts and clears attempts on natural onEnded', async () => {
+    vi.resetModules();
+    FakeAudio.instances = [];
+    const listeners = new Map<string, Set<() => void>>();
+    let nextPlayPromise: Promise<void> | null = null;
+    class EventedFakeAudio extends FakeAudio {
+      constructor(src = '') {
+        super(src);
+        this.play = vi.fn(() => {
+          const p = nextPlayPromise ?? Promise.resolve();
+          nextPlayPromise = null;
+          return p;
+        });
+      }
+      addEventListener = vi.fn((type: string, fn: () => void) => {
+        const set = listeners.get(type) ?? new Set();
+        set.add(fn);
+        listeners.set(type, set);
+      });
+      removeEventListener = vi.fn((type: string, fn: () => void) => {
+        listeners.get(type)?.delete(fn);
+      });
+    }
+    vi.stubGlobal('Audio', EventedFakeAudio);
+
+    const sources: Array<{
+      buffer: unknown;
+      onended: (() => void) | null;
+      connect: ReturnType<typeof vi.fn>;
+      disconnect: ReturnType<typeof vi.fn>;
+      start: ReturnType<typeof vi.fn>;
+      stop: ReturnType<typeof vi.fn>;
+    }> = [];
+    const ctx = {
+      state: 'suspended' as AudioContextState,
+      destination: {},
+      resume: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+      decodeAudioData: vi.fn(async () => ({ decoded: true }) as unknown as AudioBuffer),
+      createBufferSource: vi.fn(() => {
+        const s = { buffer: null, onended: null, connect: vi.fn(), disconnect: vi.fn(), start: vi.fn(), stop: vi.fn() };
+        sources.push(s);
+        return s as unknown as AudioBufferSourceNode;
+      }),
+      createGain: vi.fn(() => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() }) as unknown as GainNode),
+    };
+    const fetchMock = vi.fn(async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(4) }));
+    vi.stubGlobal('AudioContext', vi.fn(function FakeTransitionAudioContext() { return ctx; }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { resetSoundEngineForTests } = await import('../utils/soundEngine');
+    resetSoundEngineForTests();
+    const mod = await import('./useSound');
+    const { result } = renderHook(mod.useSound);
+
+    await vi.waitFor(() => expect(ctx.decodeAudioData).toHaveBeenCalledTimes(9));
+
+    // 1. HTML5 silent prime started while ctx is suspended must stop cleanly when Web Audio starts
+    const pendingPrime = deferred();
+    nextPlayPromise = pendingPrime.promise;
+    const primePromise = result.current.unlock();
+    expect(countdown().volume).toBe(0);
+
+    ctx.state = 'running';
+    expect(await result.current.play('countdownbeep')).toBe(true);
+    expect(countdown().pause).toHaveBeenCalled();
+    expect(countdown().volume).toBe(0.5);
+    expect(countdown().currentTime).toBe(0);
+    expect(sources).toHaveLength(1);
+    expect(sources[0].start).toHaveBeenCalledWith(0);
+
+    // Late prime resolution cannot stop or clobber Web Audio countdown
+    pendingPrime.resolve();
+    expect(await primePromise).toBe(false);
+    expect(sources[0].stop).not.toHaveBeenCalled();
+
+    // 2. Explicit Web Audio restart without offsetSeconds stops prior source and starts new one
+    expect(await result.current.play('countdownbeep')).toBe(true);
+    expect(sources[0].stop).toHaveBeenCalledTimes(1);
+    expect(sources).toHaveLength(2);
+    expect(sources[1].start).toHaveBeenCalledWith(0);
+
+    // 3. Natural Web Audio onended clears attempts so subsequent suspended unlock() works
+    sources[1].onended?.();
+    ctx.state = 'suspended';
+    expect(await result.current.unlock()).toBe(true);
+
+    // 4. Active HTML5 fallback stops when Web Audio becomes ready
+    expect(await result.current.play('countdownbeep')).toBe(true);
+    const pausesBeforeWebAudio = countdown().pause.mock.calls.length;
+    ctx.state = 'running';
+    expect(await result.current.play('countdownbeep')).toBe(true);
+    expect(countdown().pause).toHaveBeenCalledTimes(pausesBeforeWebAudio + 1);
+    expect(sources).toHaveLength(3);
+
+    // 5. HTML5 ended clears attempts too
+    result.current.stop('countdownbeep');
+    ctx.state = 'suspended';
+    expect(await result.current.play('countdownbeep')).toBe(true);
+    for (const fn of [...(listeners.get('ended') ?? [])]) fn();
+    expect(await result.current.unlock()).toBe(true);
+
+    resetSoundEngineForTests();
+  });
 });

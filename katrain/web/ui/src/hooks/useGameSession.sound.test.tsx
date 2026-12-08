@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GameState } from '../api';
 import { API } from '../api';
 import { writeAudioPref } from '../utils/audioPrefs';
+import { resetSoundEngineForTests } from '../utils/soundEngine';
 import { useGameSession } from './useGameSession';
 
 vi.mock('../api', () => ({
@@ -82,6 +83,7 @@ const connect = async (sessionId = 'session-1', deferMoveSoundUntilPaint = false
 
 describe('useGameSession sound synchronization', () => {
   beforeEach(() => {
+    resetSoundEngineForTests();
     vi.clearAllMocks();
     sockets.length = 0;
     played.length = 0;
@@ -97,7 +99,10 @@ describe('useGameSession sound synchronization', () => {
     vi.stubGlobal('cancelAnimationFrame', cancelAnimationFrameMock);
   });
 
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    resetSoundEngineForTests();
+    vi.unstubAllGlobals();
+  });
 
   it('holds a node-associated sound until the matching state commits and two frames paint', async () => {
     const { socket } = await connect();
@@ -402,8 +407,6 @@ describe('useGameSession sound synchronization', () => {
   });
 
   it('uses Web Audio pre-decoded buffers after 2x rAF when AudioContext is running', async () => {
-    const { resetSoundEngineForTests } = await import('../utils/soundEngine');
-    resetSoundEngineForTests();
     const sources: Array<{ buffer: unknown; connect: ReturnType<typeof vi.fn>; start: ReturnType<typeof vi.fn>; onended: (() => void) | null }> = [];
     const ctx = {
       state: 'running' as AudioContextState,
@@ -435,7 +438,5 @@ describe('useGameSession sound synchronization', () => {
     expect(sources).toHaveLength(1);
     expect(sources[0].start).toHaveBeenCalledWith(0);
     expect(audioCtorSpy).not.toHaveBeenCalled();
-
-    resetSoundEngineForTests();
   });
 });

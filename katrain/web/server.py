@@ -864,6 +864,8 @@ async def _initialize_board(app: FastAPI, log):
     app.state.vision = None
     app.state.vision_ws_clients = {}
     app.state.vision_move_queue = None
+    app.state.vision_pump_wake = None
+    app.state.vision_pump_loop = None
     app.state.vision_pump_task = None
     app.state.vision_poller_task = None
     app.state.capture = None
@@ -1013,10 +1015,14 @@ async def _initialize_board(app: FastAPI, log):
             lighting_disabled=not led_config or not led_config.enabled,
         )
         app.state.vision = vision
-        vision.start()
-        app.state.vision = vision
         app.state.vision_ws_clients = {}
         app.state.vision_move_queue = asyncio.Queue()
+        app.state.vision_pump_wake = asyncio.Event()
+        app.state.vision_pump_loop = asyncio.get_running_loop()
+        set_notify = getattr(vision, "set_event_notify", None)
+        if callable(set_notify):
+            set_notify(lambda: _notify_vision_pump(app))
+        vision.start()
         app.state.vision_pump_task = asyncio.create_task(_vision_event_pump(app))
         app.state.vision_poller_task = asyncio.create_task(_vision_move_poller(app))
         log.info("Vision service started (backend=%s)", vision_config.backend)
@@ -4542,52 +4548,94 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
     # the kiosk (physical tsumego then hangs forever at "clear board"). Do not reorder.
     @app.websocket("/ws/vision")
     async def vision_websocket(websocket: WebSocket):
-        """Vision event WebSocket — events arrive via the pump's per-connection queue."""
+        """Vision event WebSocket — concurrent reader/writer with event-driven queue wake."""
         await websocket.accept()
         vision = getattr(app.state, "vision", None)
         if vision is None:
             await websocket.close(code=1008, reason="Vision service not enabled")
             return
+        log = logging.getLogger("katrain_web.vision")
         queue: asyncio.Queue = asyncio.Queue()
         app.state.vision_ws_clients[websocket] = queue
-        logging.getLogger("katrain_web.vision").info(
-            "[DIAG-WS] /ws/vision CONNECTED (clients now %d)", len(app.state.vision_ws_clients)
-        )
+        log.info("[DIAG-WS] /ws/vision CONNECTED (clients now %d)", len(app.state.vision_ws_clients))
+        sender_task: asyncio.Task | None = None
+        receiver_task: asyncio.Task | None = None
         try:
-            while True:
-                while not queue.empty():
-                    await _send_vision_generation_item(app, websocket, queue.get_nowait())
+            refresh_fn = getattr(vision, "refresh_status", None)
+            if callable(refresh_fn):
+                refresh_fn()
+            last_status = _build_vision_status_payload(app, vision)
+            await websocket.send_json(last_status)
 
-                vision.refresh_status()
-                await websocket.send_json(
-                    _json_safe(
-                        {
-                            "type": "vision_status",
-                            "data": {
-                                "camera_connected": vision.camera_status == "connected",
-                                "pose_locked": vision.pose_lock_status == "locked",
-                                "sync_state": vision.sync_state,
-                            },
-                        }
-                    )
-                )
+            async def _send_queue_item(item):
+                if isinstance(item, dict) and item.get("_ws_pong"):
+                    await websocket.send_json({"type": "pong"})
+                else:
+                    await _send_vision_generation_item(app, websocket, item)
 
-                # Check for client messages (ping)
-                try:
-                    message = await asyncio.wait_for(websocket.receive_json(), timeout=0.5)
-                    if message.get("type") == "ping":
-                        await websocket.send_json({"type": "pong"})
-                except asyncio.TimeoutError:
-                    pass
+            async def _sender():
+                nonlocal last_status
+                while True:
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        item = None
+                    if item is not None:
+                        await _send_queue_item(item)
+                        while not queue.empty():
+                            await _send_queue_item(queue.get_nowait())
+                    if callable(refresh_fn):
+                        refresh_fn()
+                    status_payload = _build_vision_status_payload(app, vision)
+                    if status_payload != last_status:
+                        await websocket.send_json(status_payload)
+                        last_status = status_payload
+
+            async def _receiver():
+                while True:
+                    try:
+                        message = await websocket.receive_json()
+                    except WebSocketDisconnect:
+                        log.info("[DIAG-WS] /ws/vision client WebSocketDisconnect")
+                        return
+                    if isinstance(message, dict) and message.get("type") == "ping":
+                        queue.put_nowait({"_ws_pong": True})
+
+            sender_task = asyncio.create_task(_sender())
+            receiver_task = asyncio.create_task(_receiver())
+            done, pending = await asyncio.wait(
+                [sender_task, receiver_task],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.wait(pending)
+            for task in (sender_task, receiver_task):
+                if not task.done() or task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc is None:
+                    continue
+                if isinstance(exc, WebSocketDisconnect):
+                    log.info("[DIAG-WS] /ws/vision client WebSocketDisconnect")
+                else:
+                    log.warning("[DIAG-WS] /ws/vision handler error: %r", exc, exc_info=exc)
         except WebSocketDisconnect:
-            logging.getLogger("katrain_web.vision").info("[DIAG-WS] /ws/vision client WebSocketDisconnect")
+            log.info("[DIAG-WS] /ws/vision client WebSocketDisconnect")
         except Exception as exc:  # DIAG: surface any non-disconnect error that silently drops the socket
-            logging.getLogger("katrain_web.vision").warning("[DIAG-WS] /ws/vision handler error: %r", exc)
+            log.warning("[DIAG-WS] /ws/vision handler error: %r", exc, exc_info=exc)
         finally:
             app.state.vision_ws_clients.pop(websocket, None)
-            logging.getLogger("katrain_web.vision").info(
-                "[DIAG-WS] /ws/vision DISCONNECTED (clients now %d)", len(app.state.vision_ws_clients)
-            )
+            log.info("[DIAG-WS] /ws/vision DISCONNECTED (clients now %d)", len(app.state.vision_ws_clients))
+            remaining = [t for t in (sender_task, receiver_task) if t is not None and not t.done()]
+            for task in remaining:
+                task.cancel()
+            if remaining:
+                await asyncio.wait(remaining)
+            for task in (sender_task, receiver_task):
+                if task is not None and task.done() and not task.cancelled():
+                    task.exception()
 
     @app.websocket("/ws/{session_id}")
     async def websocket_endpoint(websocket: WebSocket, session_id: str):
@@ -5498,6 +5546,46 @@ def _adjust_led_brightness(app: FastAPI, data: dict, log) -> None:
         )
 
 
+def _build_vision_status_payload(app: FastAPI, vision: Any) -> dict[str, Any]:
+    """Build the JSON-safe /ws/vision status snapshot payload for diff comparison."""
+    led = getattr(app.state, "led", None)
+    is_board_connected = getattr(led, "is_board_connected", None)
+    led_connected = is_board_connected() if callable(is_board_connected) else None
+    latest = getattr(vision, "_latest_status", None)
+    return _json_safe(
+        {
+            "type": "vision_status",
+            "data": {
+                "camera_connected": getattr(vision, "camera_status", None) == "connected",
+                "pose_locked": getattr(vision, "pose_lock_status", None) == "locked",
+                "sync_state": getattr(vision, "sync_state", "idle"),
+                "bound_session_id": getattr(vision, "bound_session_id", None),
+                "recognition_ready": bool(getattr(latest, "recognition_ready", False)),
+                "led_connected": led_connected,
+            },
+        }
+    )
+
+
+def _notify_vision_pump(app: FastAPI) -> None:
+    """Wake _vision_event_pump from any thread when the vision worker queues an event."""
+    wake = getattr(app.state, "vision_pump_wake", None)
+    loop = getattr(app.state, "vision_pump_loop", None)
+    if wake is None or loop is None or loop.is_closed():
+        return
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is loop:
+        wake.set()
+        return
+    try:
+        loop.call_soon_threadsafe(wake.set)
+    except RuntimeError:
+        pass
+
+
 async def _vision_event_pump(app: FastAPI):
     """Sole consumer of the vision worker event queue — see vision_pump docstring."""
     from katrain.web.core.vision_pump import is_stale_illegal_change, route_vision_attention, route_vision_event
@@ -5505,6 +5593,9 @@ async def _vision_event_pump(app: FastAPI):
     log = logging.getLogger("katrain_web.vision")
     while True:
         try:
+            wake = getattr(app.state, "vision_pump_wake", None)
+            if wake is not None:
+                wake.clear()
             vision = getattr(app.state, "vision", None)
             if vision:
                 gate = getattr(app.state, "hardware_recovery_gate", None)
@@ -5561,7 +5652,13 @@ async def _vision_event_pump(app: FastAPI):
                                 app.state.vision_move_queue,
                                 bound=bool(vision.bound_session_id),
                             )
-            await asyncio.sleep(0.1)
+            if wake is not None:
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=0.1)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(0.05)
         except asyncio.CancelledError:
             raise
         except Exception:

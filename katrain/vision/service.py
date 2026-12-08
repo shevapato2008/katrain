@@ -111,6 +111,7 @@ class VisionService:
         self.recovery_gate = recovery_gate
         self._usb_requested = False
         self._usb_recovery_callback = None
+        self._event_notify: Callable[[], None] | None = None
 
     @property
     def usb_business_blocked(self) -> bool:
@@ -119,6 +120,13 @@ class VisionService:
     def set_usb_recovery_callback(self, callback) -> None:
         """Install the board loop's bounded WS queue retirement callback."""
         self._usb_recovery_callback = callback
+
+    def set_event_notify(self, callback: Callable[[], None] | None) -> None:
+        """Store and forward a worker event wakeup callback (no-op on subprocess worker)."""
+        self._event_notify = callback
+        fn = getattr(self._worker, "set_event_notify", None)
+        if callable(fn):
+            fn(callback)
 
     def begin_usb_recovery(self, timeout=2.0) -> bool:
         begin = getattr(self._worker, "begin_usb_recovery", None)
@@ -182,6 +190,10 @@ class VisionService:
 
             self._worker = VisionWorkerProcess(worker_config)
 
+        if self._event_notify is not None:
+            fn = getattr(self._worker, "set_event_notify", None)
+            if callable(fn):
+                fn(self._event_notify)
         self._worker.start()
         logger.info("VisionService started (mode=%s)", self._config.process_mode)
 

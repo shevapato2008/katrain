@@ -19,7 +19,7 @@ import uuid
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 import cv2
 import numpy as np
@@ -352,6 +352,7 @@ class InProcessAdapter:
         self._usb_resumed_at = 0.0
 
         self._event_queue: queue.Queue = queue.Queue()
+        self._on_event_notify: Callable[[], None] | None = None
         self._status: WorkerStatus = WorkerStatus()
         self._preview_jpeg: bytes | None = None
         self._preview_lock = threading.Lock()
@@ -1421,6 +1422,10 @@ class InProcessAdapter:
         self._observer_last = 0.0
         self._observer = callback
 
+    def set_event_notify(self, callback: Callable[[], None] | None) -> None:
+        """Register a thread-safe wakeup callback invoked whenever an event is queued."""
+        self._on_event_notify = callback
+
     def _emit_observation(self, observer, snapshot: dict) -> None:
         try:
             observer(snapshot)
@@ -1730,6 +1735,12 @@ class InProcessAdapter:
             if not self._game_active:
                 event["sessionless"] = True
         self._event_queue.put(event)
+        notify = self._on_event_notify
+        if callable(notify):
+            try:
+                notify()
+            except Exception:
+                pass
 
     def _queue_move_event(self, event: dict) -> None:
         if self._local_confirmation_mode:

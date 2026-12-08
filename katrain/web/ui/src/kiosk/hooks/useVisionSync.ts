@@ -75,7 +75,11 @@ export function useVisionSync(
 
   const handleMessage = useCallback((event: MessageEvent) => {
     try {
-      const parsed = JSON.parse(event.data) as Omit<VisionSyncEvent, 'seq'>;
+      const raw = JSON.parse(event.data) as unknown;
+      if (!raw || typeof raw !== 'object') return;
+      const rawType = (raw as { type?: unknown }).type;
+      if (rawType === 'pong' || rawType === 'vision_status') return;
+      const parsed = raw as Omit<VisionSyncEvent, 'seq'>;
       if (parsed.sessionless && sessionIdRef.current !== null) return;
       if (parsed.session_id && parsed.session_id !== sessionIdRef.current) return;
       if (parsed.game_id && gameIdRef.current != null && gameIdRef.current !== '' && String(parsed.game_id) !== String(gameIdRef.current)) return;

@@ -515,6 +515,11 @@ const BaipuSessionPage = ({ collect }: { collect: boolean }) => {
   }, [removalStage, removalPoints, currentStep, boardSize]);
 
   const nextColor = currentStep?.color ?? null;
+  const ghostAt = ghost[0];
+  const pendingStone = useMemo(
+    () => (ghostAt && nextColor ? { at: ghostAt, color: nextColor } : undefined),
+    [ghostAt, nextColor],
+  );
   const coord = currentStep?.row != null && currentStep.col != null
     ? canonToGtp(currentStep.row, currentStep.col, boardSize) : null;
 
@@ -767,7 +772,7 @@ const BaipuSessionPage = ({ collect }: { collect: boolean }) => {
             size={boardSize}
             black={board.black}
             white={board.white}
-            pending={ghost[0] && nextColor ? { at: ghost[0], color: nextColor } : undefined}
+            pending={pendingStone}
             atari={atari}
             remove={removeMarks}
             hint={hintMarks}

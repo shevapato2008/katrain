@@ -1,4 +1,4 @@
-import { useId } from 'react';
+import { memo, useId } from 'react';
 import {
   getBoardStylePalette,
   getBoardTextureDataUrl,
@@ -45,10 +45,7 @@ const STONE_R = U * 0.47;
  * 稿子那层是 `--oak` ×0.36 multiply(均值 184,148,97),和本仓这张 `board.png` 不是同一张;
  * 要不要把 oak 收进上游共享包是**四个产品一起的决定**,与本文件内部统一这件事不冲突。
  */
-export function GoBoardSvg({
-  size = 19, black = [], white = [], last, ghost = [], ghostFor, pending, atari = [], remove = [], hint = [], muted = false, label,
-  numbers, letters, shapes, highlights = [], window: win,
-}: {
+export interface GoBoardSvgProps {
   size?: number;
   /** 坐标写成 `"Q16"`,不是 `[x, y]` —— 记谱、接口、日志全是这套写法,少一层换算就少一处错。 */
   black?: readonly string[];
@@ -85,7 +82,82 @@ export function GoBoardSvg({
   highlights?: readonly string[];
   /** 只看一角。不传 = 全盘。线照全盘画,由 viewBox 裁 —— 见 `windowViewBox`。 */
   window?: GoWindow;
-}) {
+}
+
+const EMPTY_STRINGS: readonly string[] = [];
+
+function stringArraysEqual(a?: readonly string[], b?: readonly string[]): boolean {
+  if (a === b) return true;
+  const aa = a ?? EMPTY_STRINGS;
+  const bb = b ?? EMPTY_STRINGS;
+  if (aa.length !== bb.length) return false;
+  for (let i = 0; i < aa.length; i += 1) {
+    if (aa[i] !== bb[i]) return false;
+  }
+  return true;
+}
+
+function stringRecordsEqual(
+  a?: Readonly<Record<string, string>>,
+  b?: Readonly<Record<string, string>>,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) {
+    const present = a ?? b;
+    return !present || Object.keys(present).length === 0;
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, key) || a[key] !== b[key]) return false;
+  }
+  return true;
+}
+
+function pendingEqual(
+  a?: { at: string; color: 'B' | 'W' },
+  b?: { at: string; color: 'B' | 'W' },
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.at === b.at && a.color === b.color;
+}
+
+function windowEqual(a?: GoWindow, b?: GoWindow): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.col === b.col && a.row === b.row && a.cols === b.cols && a.rows === b.rows;
+}
+
+// eslint-disable-next-line react-refresh/only-export-components
+export function areGoBoardPropsEqual(prev: GoBoardSvgProps, next: GoBoardSvgProps): boolean {
+  if (prev === next) return true;
+  return (
+    (prev.size ?? 19) === (next.size ?? 19) &&
+    prev.last === next.last &&
+    prev.ghostFor === next.ghostFor &&
+    (prev.muted ?? false) === (next.muted ?? false) &&
+    prev.label === next.label &&
+    pendingEqual(prev.pending, next.pending) &&
+    windowEqual(prev.window, next.window) &&
+    stringArraysEqual(prev.black, next.black) &&
+    stringArraysEqual(prev.white, next.white) &&
+    stringArraysEqual(prev.ghost, next.ghost) &&
+    stringArraysEqual(prev.atari, next.atari) &&
+    stringArraysEqual(prev.remove, next.remove) &&
+    stringArraysEqual(prev.hint, next.hint) &&
+    stringArraysEqual(prev.highlights, next.highlights) &&
+    stringRecordsEqual(prev.numbers, next.numbers) &&
+    stringRecordsEqual(prev.letters, next.letters) &&
+    stringRecordsEqual(prev.shapes, next.shapes)
+  );
+}
+
+function GoBoardSvgImpl({
+  size = 19, black = [], white = [], last, ghost = [], ghostFor, pending, atari = [], remove = [], hint = [], muted = false, label,
+  numbers, letters, shapes, highlights = [], window: win,
+}: GoBoardSvgProps) {
   const uid = useId().replace(/:/g, '');
   const { boardStyle, stoneStyle } = useBoardAppearance();
   const palette = getBoardStylePalette(boardStyle);
@@ -239,3 +311,6 @@ export function GoBoardSvg({
     </svg>
   );
 }
+
+export const GoBoardSvg = memo(GoBoardSvgImpl, areGoBoardPropsEqual);
+GoBoardSvg.displayName = 'GoBoardSvg';

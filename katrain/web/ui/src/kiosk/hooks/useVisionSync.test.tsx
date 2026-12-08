@@ -91,3 +91,49 @@ it('receives move_conflict metadata and clears it on game replacement', async ()
   await act(async () => {});
   expect(result.current.latestEvent).toBeNull();
 });
+
+it('ignores vision_status and pong control frames without mutating syncEvents or latestEvent', async () => {
+  vi.stubGlobal('WebSocket', Socket);
+  const { result } = renderHook(() => useVisionSync('a'));
+  await act(async () => {});
+  const initialEvents = result.current.syncEvents;
+
+  act(() => {
+    Socket.instances[0].onmessage?.({
+      data: JSON.stringify({
+        type: 'vision_status',
+        data: { camera_connected: true, pose_locked: true, sync_state: 'synced' },
+      }),
+    });
+    Socket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'pong' }) });
+  });
+
+  expect(result.current.latestEvent).toBeNull();
+  expect(result.current.syncEvents).toBe(initialEvents);
+  expect(result.current.syncEvents).toEqual([]);
+
+  act(() => {
+    Socket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'move_pending', data: { row: 3, col: 3 } }) });
+  });
+  expect(result.current.latestEvent?.type).toBe('move_pending');
+  expect(result.current.latestEvent?.seq).toBe(0);
+  const afterReal = result.current.syncEvents;
+
+  act(() => {
+    Socket.instances[0].onmessage?.({
+      data: JSON.stringify({
+        type: 'vision_status',
+        data: { camera_connected: true, pose_locked: true, sync_state: 'synced' },
+      }),
+    });
+    Socket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'pong' }) });
+  });
+
+  expect(result.current.syncEvents).toBe(afterReal);
+  expect(result.current.latestEvent?.seq).toBe(0);
+
+  act(() => {
+    Socket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'setup_complete', data: {} }) });
+  });
+  expect(result.current.latestEvent?.seq).toBe(1);
+});

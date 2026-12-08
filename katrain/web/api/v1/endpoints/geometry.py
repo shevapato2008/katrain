@@ -25,9 +25,18 @@ DEFAULT_GEOMETRY_PATH = Path("~/.katrain/geometry_lock.npz").expanduser()
 # the JPEG encode (backend) and decode (kiosk chromium) so the flash loop and progress
 # counter stay responsive (the "卡在 N/13" freeze); the preview returns to 5fps afterwards.
 _ACTIVE_CALIBRATION_PHASES = frozenset(
-    {"waiting_empty", "waiting_stable", "converging_exposure", "dark_reference",
-     "flashing_corners", "verifying", "building_baseline", "obstructed",
-     "lighting_paused", "lighting_rechecking"}
+    {
+        "waiting_empty",
+        "waiting_stable",
+        "converging_exposure",
+        "dark_reference",
+        "flashing_corners",
+        "verifying",
+        "building_baseline",
+        "obstructed",
+        "lighting_paused",
+        "lighting_rechecking",
+    }
 )
 _STREAM_INTERVAL_ACTIVE_S = 0.5
 _STREAM_INTERVAL_IDLE_S = 0.2
@@ -102,6 +111,108 @@ def _encode_warped_frame(frame, lock, scale: int = 1) -> bytes:
     if not ok:
         raise RuntimeError("failed to encode warped geometry frame")
     return jpeg.tobytes()
+
+
+def _encode_raw_frame(frame, scale: int = 1) -> bytes | None:
+    import cv2
+
+    ok, jpeg = cv2.imencode(".jpg", _downscale(frame, scale), [cv2.IMWRITE_JPEG_QUALITY, 65])
+    return jpeg.tobytes() if ok else None
+
+
+def _capture_and_encode_stream_frame(capture, scale: int) -> bytes | None:
+    """Grab one frame and JPEG-encode it for the raw MJPEG preview (worker thread)."""
+    frame = capture.read_frame()
+    if frame is None:
+        return None
+    return _encode_raw_frame(frame, scale)
+
+
+def _capture_and_encode_warped_frame(capture, lock, scale: int) -> bytes | None:
+    """Grab one frame and warp+JPEG-encode it for the warped MJPEG preview (worker thread)."""
+    frame = capture.read_frame()
+    if frame is None:
+        return None
+    return _encode_warped_frame(frame, lock, scale)
+
+
+def _capture_snapshot_jpeg(
+    request: Request,
+    capture,
+    *,
+    lock,
+    current_revision: int | None,
+    scale: int,
+) -> bytes | None:
+    """Acquire one fresh frame (with bounded retry) and JPEG-encode it (worker thread)."""
+    # Hub preview reads are nonblocking while a fresh capture owns its lifecycle.
+    # Bound retry waiting here; the existing capture call itself may still block.
+    deadline = time.monotonic() + _SNAPSHOT_FRAME_WAIT_S
+    while True:
+        connected = getattr(capture, "is_connected", None)
+        if connected is not None and not (connected() if callable(connected) else connected):
+            frame = None
+            break
+        frame = capture.read_frame()
+        if frame is not None:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(_SNAPSHOT_RETRY_INTERVAL_S, remaining))
+
+    if lock is not None:
+        latest_lock, latest_phase, latest_revision = _geometry_snapshot(request)
+        if latest_lock is not lock or latest_phase in _ACTIVE_CALIBRATION_PHASES or latest_revision != current_revision:
+            raise HTTPException(status_code=409, detail="geometry_not_available")
+    if frame is None:
+        return None
+    if lock is not None:
+        return _encode_warped_frame(frame, lock, scale)
+    return _encode_raw_frame(frame, scale)
+
+
+def _capture_geometry_layout(capture, lock, phase: str, revision: int) -> dict | None:
+    """Grab one frame and assemble the geometry layout payload off the event loop."""
+    frame = capture.read_frame()
+    if frame is None:
+        return None
+    from katrain.vision.config import DEFAULT_MARGIN_CELLS
+
+    height, width = frame.shape[:2]
+    corner_specs = (
+        (0, 0, "左上"),
+        (0, 18, "右上"),
+        (18, 18, "右下"),
+        (18, 0, "左下"),
+    )
+    corners = [
+        {
+            "row": row,
+            "col": col,
+            "label": label,
+            "x": float(point[0]),
+            "y": float(point[1]),
+        }
+        for (row, col, label), point in zip(corner_specs, lock.corners)
+    ]
+    return {
+        "revision": revision,
+        "phase": phase,
+        "stale": phase != "ready",
+        "frame": {"width": int(width), "height": int(height)},
+        "out_size": int(lock.out_size),
+        # Margin (in grid cells) the warped-stream is rendered with, so the client overlay can
+        # inset the grid to match the wood border. Mirrors DEFAULT_MARGIN_CELLS in _encode_warped_frame.
+        "warped_margin_cells": float(DEFAULT_MARGIN_CELLS),
+        "corners": corners,
+        "points": lock.points.astype(float).tolist(),
+        # 这把锁是不是外框重定位出来的。上板精度闸拿 corners 当 LED 13 点的金标准 ——
+        # 重定位过的锁就是被测的外框法自己,拿它当参照等于自己比自己。
+        "relocated_by": (getattr(lock, "diag", None) or {}).get("relocated_by"),
+        # corners/points 所在的分辨率(旧锁为 null)。与上面的 frame(本次取的帧)不一定相同。
+        "source": {"width": getattr(lock, "source_width", None), "height": getattr(lock, "source_height", None)},
+    }
 
 
 def _mjpeg_part(payload: bytes) -> bytes:
@@ -229,14 +340,10 @@ async def geometry_stream(request: Request, scale: int = 1):
     capture = _get_capture(request)
 
     async def generate():
-        import cv2
-
         while True:
-            frame = capture.read_frame()
-            if frame is not None:
-                ok, jpeg = cv2.imencode(".jpg", _downscale(frame, scale), [cv2.IMWRITE_JPEG_QUALITY, 65])
-                if ok:
-                    yield _mjpeg_part(jpeg.tobytes())
+            payload = await asyncio.to_thread(_capture_and_encode_stream_frame, capture, scale)
+            if payload is not None:
+                yield _mjpeg_part(payload)
             await asyncio.sleep(_stream_interval_s(_calibration_phase(request)))
 
     return StreamingResponse(generate(), media_type="multipart/x-mixed-replace;boundary=frame")
@@ -249,48 +356,24 @@ async def geometry_snapshot(request: Request, view: str = "raw", scale: int = 1,
     if view not in {"raw", "warped"}:
         raise HTTPException(status_code=400, detail="invalid_view")
     lock = None
+    current_revision = None
     if view == "warped":
         lock, phase, current_revision = _geometry_snapshot(request)
-        if lock is None or phase in _ACTIVE_CALIBRATION_PHASES or (
-            revision is not None and revision != current_revision
+        if (
+            lock is None
+            or phase in _ACTIVE_CALIBRATION_PHASES
+            or (revision is not None and revision != current_revision)
         ):
             raise HTTPException(status_code=409, detail="geometry_not_available")
 
-    def encode_latest() -> bytes | None:
-        # Hub preview reads are nonblocking while a fresh capture owns its lifecycle.
-        # Bound retry waiting here; the existing capture call itself may still block.
-        deadline = time.monotonic() + _SNAPSHOT_FRAME_WAIT_S
-        while True:
-            connected = getattr(capture, "is_connected", None)
-            if connected is not None and not (connected() if callable(connected) else connected):
-                frame = None
-                break
-            frame = capture.read_frame()
-            if frame is not None:
-                break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(_SNAPSHOT_RETRY_INTERVAL_S, remaining))
-
-        if lock is not None:
-            latest_lock, latest_phase, latest_revision = _geometry_snapshot(request)
-            if (
-                latest_lock is not lock
-                or latest_phase in _ACTIVE_CALIBRATION_PHASES
-                or latest_revision != current_revision
-            ):
-                raise HTTPException(status_code=409, detail="geometry_not_available")
-        if frame is None:
-            return None
-        if lock is not None:
-            return _encode_warped_frame(frame, lock, scale)
-        import cv2
-
-        ok, jpeg = cv2.imencode(".jpg", _downscale(frame, scale), [cv2.IMWRITE_JPEG_QUALITY, 65])
-        return jpeg.tobytes() if ok else None
-
-    jpeg = await asyncio.to_thread(encode_latest)
+    jpeg = await asyncio.to_thread(
+        _capture_snapshot_jpeg,
+        request,
+        capture,
+        lock=lock,
+        current_revision=current_revision,
+        scale=scale,
+    )
     if jpeg is None:
         raise HTTPException(status_code=503, detail="camera_frame_not_available")
     return Response(jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
@@ -302,45 +385,10 @@ async def geometry_layout(request: Request):
     lock, phase, revision = _geometry_snapshot(request)
     if lock is None:
         raise HTTPException(status_code=409, detail="geometry_not_available")
-    frame = capture.read_frame()
-    if frame is None:
+    layout = await asyncio.to_thread(_capture_geometry_layout, capture, lock, phase, revision)
+    if layout is None:
         raise HTTPException(status_code=503, detail="camera_frame_not_available")
-    from katrain.vision.config import DEFAULT_MARGIN_CELLS
-
-    height, width = frame.shape[:2]
-    corner_specs = (
-        (0, 0, "左上"),
-        (0, 18, "右上"),
-        (18, 18, "右下"),
-        (18, 0, "左下"),
-    )
-    corners = [
-        {
-            "row": row,
-            "col": col,
-            "label": label,
-            "x": float(point[0]),
-            "y": float(point[1]),
-        }
-        for (row, col, label), point in zip(corner_specs, lock.corners)
-    ]
-    return {
-        "revision": revision,
-        "phase": phase,
-        "stale": phase != "ready",
-        "frame": {"width": int(width), "height": int(height)},
-        "out_size": int(lock.out_size),
-        # Margin (in grid cells) the warped-stream is rendered with, so the client overlay can
-        # inset the grid to match the wood border. Mirrors DEFAULT_MARGIN_CELLS in _encode_warped_frame.
-        "warped_margin_cells": float(DEFAULT_MARGIN_CELLS),
-        "corners": corners,
-        "points": lock.points.astype(float).tolist(),
-        # 这把锁是不是外框重定位出来的。上板精度闸拿 corners 当 LED 13 点的金标准 ——
-        # 重定位过的锁就是被测的外框法自己,拿它当参照等于自己比自己。
-        "relocated_by": (getattr(lock, "diag", None) or {}).get("relocated_by"),
-        # corners/points 所在的分辨率(旧锁为 null)。与上面的 frame(本次取的帧)不一定相同。
-        "source": {"width": getattr(lock, "source_width", None), "height": getattr(lock, "source_height", None)},
-    }
+    return layout
 
 
 @router.get("/warped-stream")
@@ -352,9 +400,9 @@ async def geometry_warped_stream(request: Request, scale: int = 1):
 
     async def generate():
         while not await request.is_disconnected():
-            frame = capture.read_frame()
-            if frame is not None:
-                yield _mjpeg_part(_encode_warped_frame(frame, lock, scale))
+            payload = await asyncio.to_thread(_capture_and_encode_warped_frame, capture, lock, scale)
+            if payload is not None:
+                yield _mjpeg_part(payload)
             await asyncio.sleep(0.2)
 
     return StreamingResponse(generate(), media_type="multipart/x-mixed-replace;boundary=frame")

@@ -1,6 +1,8 @@
 """HTTP-layer tests for the geometry lock endpoint (web env). No camera/board."""
 
+import asyncio
 import threading
+import time
 import uuid
 from types import SimpleNamespace
 
@@ -9,7 +11,8 @@ import numpy as np
 import pytest
 
 pytest.importorskip("fastapi")
-from fastapi import FastAPI
+httpx = pytest.importorskip("httpx")
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from katrain.web.api.v1.endpoints import geometry
@@ -661,3 +664,223 @@ def test_stream_interval_throttles_only_during_active_calibration():
     assert geometry._stream_interval_s("required") == pytest.approx(0.2)
     assert geometry._stream_interval_s("") == pytest.approx(0.2)
     assert geometry._stream_interval_s("converging_exposure") == pytest.approx(0.5)
+
+
+async def _measure_concurrent_probe(started_at: float, delay_s: float = 0.01) -> float:
+    await asyncio.sleep(delay_s)
+    return time.monotonic() - started_at
+
+
+def _extract_mjpeg_jpeg(part: bytes) -> np.ndarray:
+    assert part.startswith(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ")
+    header, body = part.split(b"\r\n\r\n", 1)
+    assert header
+    assert body.endswith(b"\r\n")
+    payload = body[:-2]
+    image = cv2.imdecode(np.frombuffer(payload, np.uint8), cv2.IMREAD_COLOR)
+    assert image is not None
+    return image
+
+
+async def _run_while_probing(coro):
+    started_at = time.monotonic()
+    task = asyncio.create_task(coro)
+    probe_task = asyncio.create_task(_measure_concurrent_probe(started_at))
+    try:
+        probe_elapsed = await probe_task
+        assert probe_elapsed < 0.05
+        assert not task.done()
+        return await task
+    finally:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+
+
+def _install_slow_hooks(monkeypatch, frame: np.ndarray, slow_stage: str):
+    worker_threads: list[int] = []
+    real_imencode = cv2.imencode
+    real_encode_warped = geometry._encode_warped_frame
+
+    class SlowCapture:
+        def read_frame(self):
+            if slow_stage == "read_frame":
+                worker_threads.append(threading.get_ident())
+                time.sleep(0.25)
+            return frame.copy()
+
+    def slow_imencode(extension, image, options):
+        if slow_stage == "imencode":
+            worker_threads.append(threading.get_ident())
+            time.sleep(0.25)
+        return real_imencode(extension, image, options)
+
+    def slow_encode_warped(src_frame, src_lock, scale=1):
+        if slow_stage == "encode_warped":
+            worker_threads.append(threading.get_ident())
+            time.sleep(0.25)
+        return real_encode_warped(src_frame, src_lock, scale)
+
+    monkeypatch.setattr(cv2, "imencode", slow_imencode)
+    monkeypatch.setattr(geometry, "_encode_warped_frame", slow_encode_warped)
+    return SlowCapture(), worker_threads
+
+
+class TestGeometryAsyncNonBlocking:
+    @pytest.mark.parametrize("slow_stage", ["read_frame", "imencode"])
+    async def test_stream_does_not_block_event_loop(self, slow_stage, monkeypatch):
+        loop_thread_id = threading.get_ident()
+        capture, worker_threads = _install_slow_hooks(monkeypatch, np.full((40, 60, 3), 180, np.uint8), slow_stage)
+
+        app = FastAPI()
+        app.include_router(geometry.router, prefix="/geometry")
+        app.state.capture = capture
+        request = Request({"type": "http", "app": app})
+
+        response = await geometry.geometry_stream(request, scale=2)
+        try:
+            part = await _run_while_probing(anext(response.body_iterator))
+            image = _extract_mjpeg_jpeg(part)
+            assert image.shape[:2] == (20, 30)
+            assert len(worker_threads) == 1
+            assert worker_threads[0] != loop_thread_id
+        finally:
+            await response.body_iterator.aclose()
+
+    @pytest.mark.parametrize("slow_stage", ["read_frame", "encode_warped"])
+    async def test_warped_stream_does_not_block_event_loop(self, slow_stage, monkeypatch):
+        loop_thread_id = threading.get_ident()
+        capture, worker_threads = _install_slow_hooks(monkeypatch, np.full((72, 128, 3), 120, np.uint8), slow_stage)
+
+        app = FastAPI()
+        app.include_router(geometry.router, prefix="/geometry")
+        app.state.capture = capture
+        app.state.geometry = _ok_lock(out_size=64, M=np.eye(3))
+
+        async def never_disconnect():
+            await asyncio.Event().wait()
+            return {"type": "http.disconnect"}
+
+        request = Request({"type": "http", "app": app}, receive=never_disconnect)
+        response = await geometry.geometry_warped_stream(request, scale=2)
+        try:
+            part = await _run_while_probing(anext(response.body_iterator))
+            image = _extract_mjpeg_jpeg(part)
+            assert image.shape[0] > 0 and image.shape[1] > 0
+            assert len(worker_threads) == 1
+            assert worker_threads[0] != loop_thread_id
+        finally:
+            await response.body_iterator.aclose()
+
+    async def test_layout_does_not_block_event_loop(self, monkeypatch):
+        loop_thread_id = threading.get_ident()
+        capture, worker_threads = _install_slow_hooks(monkeypatch, np.zeros((1080, 1920, 3), np.uint8), "read_frame")
+
+        app = FastAPI()
+        app.include_router(geometry.router, prefix="/geometry")
+        app.state.capture = capture
+        app.state.geometry = _ok_lock()
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            response = await _run_while_probing(client.get("/geometry/layout"))
+            assert response.status_code == 200
+            assert response.json()["frame"] == {"width": 1920, "height": 1080}
+            assert len(worker_threads) == 1
+            assert worker_threads[0] != loop_thread_id
+
+    async def test_layout_returns_503_when_frame_unavailable_async(self):
+        app = FastAPI()
+        app.include_router(geometry.router, prefix="/geometry")
+        app.state.capture = SnapshotCapture([None])
+        app.state.geometry = _ok_lock()
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            response = await client.get("/geometry/layout")
+
+        assert response.status_code == 503
+        assert response.json()["detail"] == "camera_frame_not_available"
+
+    @pytest.mark.parametrize(
+        ("view", "slow_stage"),
+        [
+            ("raw", "read_frame"),
+            ("raw", "imencode"),
+            ("warped", "encode_warped"),
+        ],
+    )
+    async def test_snapshot_does_not_block_event_loop(self, view, slow_stage, monkeypatch):
+        loop_thread_id = threading.get_ident()
+        capture, worker_threads = _install_slow_hooks(monkeypatch, np.full((72, 128, 3), 160, np.uint8), slow_stage)
+
+        app = FastAPI()
+        app.include_router(geometry.router, prefix="/geometry")
+        app.state.capture = capture
+        if view == "warped":
+            app.state.geometry = _ok_lock(out_size=64, M=np.eye(3))
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            response = await _run_while_probing(client.get(f"/geometry/snapshot?view={view}&scale=2"))
+            assert response.status_code == 200
+            assert response.headers["cache-control"] == "no-store"
+            decoded = cv2.imdecode(np.frombuffer(response.content, np.uint8), cv2.IMREAD_COLOR)
+            assert decoded is not None
+            assert len(worker_threads) == 1
+            assert worker_threads[0] != loop_thread_id
+
+    def test_capture_and_encode_helpers_handle_missing_and_failed_frames(self, monkeypatch):
+        assert geometry._capture_and_encode_stream_frame(SnapshotCapture([None]), 1) is None
+        assert geometry._capture_and_encode_warped_frame(SnapshotCapture([None]), _ok_lock(), 1) is None
+
+        monkeypatch.setattr(cv2, "imencode", lambda *_args: (False, None))
+        assert geometry._capture_and_encode_stream_frame(SnapshotCapture([np.zeros((20, 30, 3), np.uint8)]), 1) is None
+
+    async def test_stream_skips_none_frames_and_preserves_jpeg_quality(self, monkeypatch):
+        encode_options = []
+        real_imencode = cv2.imencode
+
+        def record_imencode(extension, image, options):
+            encode_options.append((extension, options))
+            return real_imencode(extension, image, options)
+
+        monkeypatch.setattr(cv2, "imencode", record_imencode)
+        monkeypatch.setattr(geometry, "_STREAM_INTERVAL_IDLE_S", 0.001)
+
+        app = FastAPI()
+        app.include_router(geometry.router, prefix="/geometry")
+        app.state.capture = SnapshotCapture([None, np.full((20, 30, 3), 90, np.uint8)])
+        request = Request({"type": "http", "app": app})
+
+        response = await geometry.geometry_stream(request, scale=1)
+        try:
+            part = await asyncio.wait_for(anext(response.body_iterator), timeout=1.0)
+            image = _extract_mjpeg_jpeg(part)
+            assert image.shape[:2] == (20, 30)
+            assert encode_options == [(".jpg", [cv2.IMWRITE_JPEG_QUALITY, 65])]
+        finally:
+            await response.body_iterator.aclose()
+
+    async def test_warped_stream_stops_when_disconnected(self):
+        app = FastAPI()
+        app.include_router(geometry.router, prefix="/geometry")
+        app.state.capture = SnapshotCapture([np.zeros((20, 30, 3), np.uint8)])
+        app.state.geometry = _ok_lock(out_size=64, M=np.eye(3))
+
+        async def disconnected():
+            return {"type": "http.disconnect"}
+
+        request = Request({"type": "http", "app": app}, receive=disconnected)
+        response = await geometry.geometry_warped_stream(request, scale=1)
+        chunks = [chunk async for chunk in response.body_iterator]
+        assert chunks == []

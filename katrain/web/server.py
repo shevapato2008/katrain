@@ -6012,10 +6012,19 @@ def _validate_physical_submission(
     observed_raw = details.get("board") if details is not None else None
     observed_seq = int(details.get("observation_seq", 0) or 0) if details is not None else 0
     frame_usable = bool(details.get("frame_usable", False)) if details is not None else False
+    frame_unusable_reason = str(details.get("frame_unusable_reason", "") or "") if details is not None else ""
     strict_observation = uses_details or require_observed
+    motion_race_allowed = (
+        details is not None
+        and (not frame_usable)
+        and frame_unusable_reason == "motion"
+        and move_seq > 0
+        and observed_seq == move_seq
+        and details.get("sync_state") not in ("board_lost", "degraded")
+    )
 
     if strict_observation:
-        if details is None or not frame_usable:
+        if details is None or (not frame_usable and not motion_race_allowed):
             return _PhysicalValidationResult(
                 False, "observation_unusable", "Camera observation frame is not usable", observed_seq=observed_seq
             )
@@ -6756,7 +6765,7 @@ async def _vision_move_poller(app: FastAPI):
             break
         except Exception as e:
             log.error("Vision move poller error: %s", e)
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.02)
 
 
 def build_frontend(force: bool = False):

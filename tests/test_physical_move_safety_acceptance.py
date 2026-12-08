@@ -2340,3 +2340,79 @@ def test_black_105_transient_board_lost_after_confirm_rearms_and_commits_with_ze
     assert metrics.logical_submits == 1
     assert metrics.local_game_moves == 2
     assert metrics.remote_history == [("golaxy", move_gtp[0], move_gtp[1])]
+
+
+# ---------------------------------------------------------------------------
+# Scenario 12: Same-seq transient motion after confirm commits without 500ms retry
+# ---------------------------------------------------------------------------
+
+
+def test_confirmed_move_followed_by_motion_frame_commits_without_500ms_retry():
+    """End-to-end real InProcessAdapter reproduction of post-confirm hand withdrawal:
+    Frames 1..4 confirm move at obs=k; Frame 5 hits transient motion (_motion_is_stable=False)
+    leaving frame_usable=False, frame_unusable_reason='motion', observation_seq == k while
+    preserving the confirmed obs=k detected_board -> commits immediately (delay == 0.0,
+    logical_submits == 1) without the 500ms retry penalty.
+    """
+    metrics = AcceptanceMetrics()
+    move_v = (13, 5)
+    move_gtp = vision_to_gtp(*move_v)
+
+    class MotionRaceGolaxyAdapter:
+        is_connected = True
+
+        async def submit_engine_move(self, game_id, col, row):
+            metrics.record_remote_send("golaxy", col, row, expected_coords=move_gtp, is_stateful=False, move_slot=1)
+            return PlatformMove(col=15, row=15, color="W", move_number=2, game_id=game_id)
+
+        def rebuild_engine_moves(self, *args, **kwargs):
+            pass
+
+    env = _bind_real_pipeline(
+        metrics,
+        platform="golaxy",
+        my_color="B",
+        is_engine=True,
+        adapter=MotionRaceGolaxyAdapter(),
+        consistency_frames=4,
+    )
+    app, vision, worker, camera, katrain = (
+        env["app"],
+        env["vision"],
+        env["worker"],
+        env["camera"],
+        env["katrain"],
+    )
+
+    f_move = _board_frame([(move_v[0], move_v[1], BLACK)])
+    dets_move = [_det(move_v[0], move_v[1], BLACK, conf=0.92)]
+
+    # Frames 1..4 confirm move at obs=k while still=1
+    frame_specs = [(f_move, dets_move, 1, i + 1, float(i + 1)) for i in range(4)]
+    evts_confirm = _run_frames(worker, camera, frame_specs)
+    confirmed = [e for e in evts_confirm if isinstance(e, ConfirmedMove)]
+    assert len(confirmed) == 1
+    assert (confirmed[0].row, confirmed[0].col, confirmed[0].color) == (move_v[0], move_v[1], BLACK)
+    confirm_seq = confirmed[0].observation_seq
+    assert confirm_seq == 4
+
+    # Frame 5: hand/sleeve withdrawal triggers motion before _handle_confirmed_move validates
+    worker._motion_is_stable = MagicMock(return_value=False)
+    _run_frames(worker, camera, [(f_move, dets_move, 1, 5, 5.0)])
+    worker._motion_is_stable = MagicMock(return_value=True)
+
+    status = worker.get_status()
+    assert status.frame_usable is False
+    assert status.frame_unusable_reason == "motion"
+    assert status.observation_seq == confirm_seq
+    assert status.sync_state not in (SyncState.BOARD_LOST.value, SyncState.DEGRADED.value)
+    assert status.detected_board is not None
+    assert status.detected_board[move_v[0]][move_v[1]] == BLACK
+
+    delay = asyncio.run(_handle_confirmed_move(app, vision, "s1", confirmed[0], LOG))
+    assert delay == 0.0
+    assert metrics.wrong_history_sends == 0
+    assert metrics.stateful_duplicate_sends == 0
+    assert metrics.logical_submits == 1
+    assert metrics.local_game_moves == 2
+    assert metrics.remote_history == [("golaxy", move_gtp[0], move_gtp[1])]

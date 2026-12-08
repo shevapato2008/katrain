@@ -1545,3 +1545,218 @@ def test_submitted_confirmed_move_handles_stub_without_expected_revision():
 
     assert delay == 0.0
     assert session.katrain.plays == [(3, 15)]
+
+
+def _make_platform_poller_session():
+    from katrain.core.game import BaseGame
+    from katrain.core.sgf_parser import Move
+    from katrain.web.platforms.gateway import PlatformCommandGateway
+    from katrain.web.platforms.manager import PlatformManager
+    from katrain.web.platforms.models import PlatformGameContext
+
+    class RealKatrain:
+        def __init__(self):
+            self.ai_ladder_commit_lock = threading.RLock()
+            self.update_state_callback = None
+            self.game = BaseGame(self, game_properties={"SZ": 19, "RU": "japanese"}, bypass_config=True)
+            self.game.play(Move((10, 10), player="B"))
+            self.game.play(Move((11, 11), player="W"))
+
+        def config(self, *_):
+            return None
+
+        def get_state(self):
+            return {
+                "game_id": self.game.game_id,
+                "current_node_id": id(self.game.current_node),
+                "board_size": [19, 19],
+                "player_to_move": self.game.current_node.next_player,
+                "end_result": self.game.end_result,
+                "stones": [[m.player, list(m.coords), None, i + 1] for i, m in enumerate(self.game.stones)],
+            }
+
+        def next_player_to_move(self):
+            return self.game.current_node.next_player
+
+        @property
+        def next_player_info(self):
+            return SimpleNamespace(player=self.game.current_node.next_player)
+
+    session = FakeSession(player_to_move="B")
+    session.katrain = RealKatrain()
+    session.last_state = session.katrain.get_state()
+    sm = FakeSessionManager({"s1": session})
+    pm = PlatformManager(sm)
+    pm._adapters["golaxy"] = SimpleNamespace(submit_engine_move=lambda *_: None, rebuild_engine_moves=lambda *_: None)
+    ctx = PlatformGameContext(session_id="s1", platform="golaxy", remote_game_id="g1", my_color="B", is_engine=True)
+    pm._active_games["g1"] = ctx
+    pm._session_to_game["s1"] = "g1"
+
+    gateway = PlatformCommandGateway(pm, sm)
+    gateway_calls = []
+
+    async def spy_play_move(sid, col, row, user_id=0, **kwargs):
+        gateway_calls.append((sid, col, row, kwargs))
+        return {"status": "ok"}
+
+    gateway.play_move = spy_play_move
+    return session, sm, gateway, gateway_calls
+
+
+def _bind_details_vision(session, status):
+    from katrain.vision.config_service import VisionServiceConfig
+    from katrain.vision.service import VisionService
+
+    class DetailsWorker:
+        def send_command(self, _cmd):
+            pass
+
+        def get_status(self):
+            return status
+
+        def poll_events(self):
+            return []
+
+    vision = VisionService(VisionServiceConfig())
+    vision._worker = DetailsWorker()
+    vision.bind_session("s1", session=session)
+    return vision
+
+
+@pytest.mark.parametrize("mode", ["platform", "free_ai"])
+def test_poller_allows_same_seq_transient_motion_race_when_stone_and_parent_valid(mode):
+    from katrain.vision.ipc import WorkerStatus
+
+    if mode == "platform":
+        session, sm, gateway, gateway_calls = _make_platform_poller_session()
+    else:
+        session = _make_real_local_session(game_type="free", black_human=True, white_human=False)
+        sm = FakeSessionManager({"s1": session})
+        gateway = None
+        gateway_calls = []
+
+    node_id = id(session.katrain.game.current_node)
+    valid_board = _board_with({(18 - 10, 10): BLACK, (18 - 11, 11): WHITE, (3, 3): BLACK})
+    status = WorkerStatus(
+        detected_board=valid_board,
+        observation_seq=10,
+        camera_stream_generation=1,
+        camera_frame_seq=20,
+        camera_frame_ts=123.0,
+        frame_usable=False,
+        frame_unusable_reason="motion",
+        sync_state="synced",
+        expected_node_id=node_id,
+    )
+    vision = _bind_details_vision(session, status)
+    app = _app(sm, gateway=gateway, orchestrator=SimpleNamespace(board_caught_up=True))
+    move = ConfirmedMove(
+        col=3,
+        row=3,
+        color=BLACK,
+        observation_seq=10,
+        binding_epoch=vision.binding_epoch,
+        expected_revision=vision.expected_revision,
+        expected_node_id=node_id,
+    )
+
+    delay = asyncio.run(_handle_confirmed_move(app, vision, "s1", move, log))
+
+    assert delay == 0.0
+    if mode == "platform":
+        assert len(gateway_calls) == 1
+        assert gateway_calls[0][:3] == SUBMITTED
+    else:
+        assert session.katrain.plays == [(3, 15)]
+
+
+@pytest.mark.parametrize(
+    ("case", "observed_seq", "move_seq", "reason", "sync_state", "board_mutation"),
+    [
+        ("observed_seq_newer", 11, 10, "motion", "synced", None),
+        ("observed_seq_older", 9, 10, "motion", "synced", None),
+        ("move_seq_zero_same_seq", 0, 0, "motion", "synced", None),
+        ("move_seq_zero_nonzero_obs", 10, 0, "motion", "synced", None),
+        ("no_board", 10, 10, "motion", "synced", "none"),
+        ("stone_missing", 10, 10, "motion", "synced", "stone_missing"),
+        ("wrong_color", 10, 10, "motion", "synced", "wrong_color"),
+        ("missing_unrelated", 10, 10, "motion", "synced", "missing_unrelated"),
+        ("stale_node", 10, 10, "motion", "synced", "stale_node"),
+        ("sync_board_lost", 10, 10, "motion", "board_lost", None),
+        ("sync_degraded", 10, 10, "motion", "degraded", None),
+        ("reason_board_lost", 10, 10, "board_lost", "synced", None),
+        ("reason_camera_dropout", 10, 10, "camera_dropout", "synced", None),
+        ("reason_exposure", 10, 10, "exposure", "synced", None),
+        ("reason_paused", 10, 10, "paused", "synced", None),
+        ("reason_degraded", 10, 10, "degraded", "synced", None),
+        ("reason_hint_gate", 10, 10, "hint_gate", "synced", None),
+        ("reason_idle", 10, 10, "idle", "synced", None),
+        ("reason_usb_recovery", 10, 10, "usb_recovery", "synced", None),
+        ("reason_empty", 10, 10, "", "synced", None),
+    ],
+)
+def test_poller_still_fails_closed_on_motion_race_edge_cases(
+    case, observed_seq, move_seq, reason, sync_state, board_mutation
+):
+    from katrain.vision.ipc import WorkerStatus
+
+    session, sm, gateway, gateway_calls = _make_platform_poller_session()
+    node_id = id(session.katrain.game.current_node)
+    board = _board_with({(18 - 10, 10): BLACK, (18 - 11, 11): WHITE, (3, 3): BLACK})
+    if board_mutation == "none":
+        board = None
+    elif board_mutation == "stone_missing":
+        board[3][3] = 0
+    elif board_mutation == "wrong_color":
+        board[3][3] = WHITE
+    elif board_mutation == "missing_unrelated":
+        board[18 - 10][10] = 0
+
+    status = WorkerStatus(
+        detected_board=board,
+        observation_seq=observed_seq,
+        camera_stream_generation=1,
+        camera_frame_seq=20,
+        camera_frame_ts=123.0,
+        frame_usable=False,
+        frame_unusable_reason=reason,
+        sync_state=sync_state,
+        expected_node_id=node_id,
+    )
+    vision = _bind_details_vision(session, status)
+    app = _app(sm, gateway=gateway, orchestrator=SimpleNamespace(board_caught_up=True))
+    move = ConfirmedMove(
+        col=3,
+        row=3,
+        color=BLACK,
+        observation_seq=move_seq,
+        binding_epoch=vision.binding_epoch,
+        expected_revision=vision.expected_revision,
+        expected_node_id=(node_id + 1) if board_mutation == "stale_node" else node_id,
+    )
+
+    delay = asyncio.run(_handle_confirmed_move(app, vision, "s1", move, log))
+
+    assert delay == 0.5, f"Expected 0.5s retry reject for {case}, got {delay}"
+    assert gateway_calls == [], f"Expected zero submits for {case}, got {gateway_calls}"
+
+
+def test_vision_move_poller_idle_sleep_is_20ms(monkeypatch):
+    import katrain.web.server as server
+
+    sleeps = []
+    orig_sleep = asyncio.sleep
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+        await orig_sleep(0)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(server.asyncio, "sleep", fake_sleep)
+    vision = SimpleNamespace(bound_session_id="s1", get_confirmed_move=lambda: None)
+    app = SimpleNamespace(state=SimpleNamespace(vision=vision, hardware_recovery_gate=None))
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(server._vision_move_poller(app))
+
+    assert sleeps == [0.02]

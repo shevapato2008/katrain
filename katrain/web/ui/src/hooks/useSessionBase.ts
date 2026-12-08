@@ -5,6 +5,16 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { API, verifiedSpectatorCount, type GameState } from '../api';
 import { readAudioPref } from '../utils/audioPrefs';
+import { hasWebAudio, playSoundUrl, preloadSoundUrl, unlockAudioEngine } from '../utils/soundEngine';
+
+const SESSION_PRELOAD_SOUNDS = [
+    '/assets/sounds/stone1.wav',
+    '/assets/sounds/stone2.wav',
+    '/assets/sounds/stone3.wav',
+    '/assets/sounds/stone4.wav',
+    '/assets/sounds/stone5.wav',
+    '/assets/sounds/capturing.wav',
+] as const;
 import { websocketUrl, WS_POLICY_VIOLATION, WS_SESSION_GONE_REASON, SESSION_GONE_MESSAGE } from '../utils/websocketUrl';
 
 export interface UseSessionBaseOptions {
@@ -45,22 +55,21 @@ export function useSessionBase(options: UseSessionBaseOptions = {}): UseSessionB
     const [error, setError] = useState<string | null>(null);
 
     const wsRef = useRef<WebSocket | null>(null);
-    const audioCache = useRef<Record<string, HTMLAudioElement>>({});
+
+    useEffect(() => {
+        if (!hasWebAudio()) return;
+        unlockAudioEngine();
+        SESSION_PRELOAD_SOUNDS.forEach((url) => {
+            void preloadSoundUrl(url);
+        });
+    }, []);
 
     const playSound = useCallback((sound: string) => {
         // 提示音只留一把:设置屏「落子音效」、屏 04「落子提示音」、useGameSession、这里,读的都是
         // audioPrefs 的 sfx —— 研究屏走的是这个 hook,不是 useGameSession。galaxy 也走这个 hook:
         // 它从不写这把键,readAudioPref 缺键当开,行为不变。
         if (!readAudioPref('sfx')) return;
-        if (!audioCache.current[sound]) {
-            const cached = new Audio(`/assets/sounds/${sound}.wav`);
-            cached.volume = 0.5;
-            audioCache.current[sound] = cached;
-        }
-        const audio = audioCache.current[sound];
-        audio.volume = 0.5;
-        audio.currentTime = 0;
-        audio.play().catch(() => {});
+        playSoundUrl(`/assets/sounds/${sound}.wav`, 0.5);
     }, []);
 
     // WebSocket connection

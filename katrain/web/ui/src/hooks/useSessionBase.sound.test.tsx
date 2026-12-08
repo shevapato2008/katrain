@@ -68,6 +68,46 @@ describe('useSessionBase 的落子声认「落子音效」开关', () => {
     sendStone(await connect());
     expect(played).toEqual([{ file: 'stone.wav', volume: 0.5 }]);
   });
+
+  it('连续落子走共享引擎且在 Web Audio 就绪时直接走预解码缓冲', async () => {
+    const socket = await connect();
+    sendStone(socket);
+    sendStone(socket);
+    expect(played).toEqual([
+      { file: 'stone.wav', volume: 0.5 },
+      { file: 'stone.wav', volume: 0.5 },
+    ]);
+
+    const { resetSoundEngineForTests } = await import('../utils/soundEngine');
+    resetSoundEngineForTests();
+    const sources: Array<{ start: ReturnType<typeof vi.fn>; connect: ReturnType<typeof vi.fn>; buffer: unknown; onended: (() => void) | null }> = [];
+    const ctx = {
+      state: 'running' as AudioContextState,
+      destination: {},
+      resume: vi.fn(async () => {}),
+      decodeAudioData: vi.fn(async () => ({ decoded: true }) as unknown as AudioBuffer),
+      createBufferSource: vi.fn(() => {
+        const s = { buffer: null, onended: null, connect: vi.fn(), disconnect: vi.fn(), start: vi.fn(), stop: vi.fn() };
+        sources.push(s);
+        return s as unknown as AudioBufferSourceNode;
+      }),
+      createGain: vi.fn(() => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() }) as unknown as GainNode),
+    };
+    const fetchMock = vi.fn(async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(4) }));
+    const audioFail = vi.fn(() => { throw new Error('HTMLAudio should not be used'); });
+    vi.stubGlobal('AudioContext', vi.fn(function FakeAudioContextCtor() { return ctx; }));
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('Audio', audioFail);
+
+    const socket2 = await connect();
+    await waitFor(() => expect(ctx.decodeAudioData).toHaveBeenCalledTimes(6));
+    act(() => socket2.onmessage?.({ data: JSON.stringify({ type: 'sound', data: { sound: 'stone1' } }) } as MessageEvent));
+    expect(sources).toHaveLength(1);
+    expect(sources[0].start).toHaveBeenCalledWith(0);
+    expect(audioFail).not.toHaveBeenCalled();
+
+    resetSoundEngineForTests();
+  });
 });
 
 

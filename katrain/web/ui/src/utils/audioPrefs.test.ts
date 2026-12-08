@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 
-import { readAudioPref, writeAudioPref, subscribeAudioPref } from './audioPrefs';
+import { readAudioPref, writeAudioPref, subscribeAudioPref, previewStoneSound } from './audioPrefs';
+import { preloadSoundUrl, resetSoundEngineForTests } from './soundEngine';
 import { useSound } from '../hooks/useSound';
 import { useVoice } from '../kiosk/hooks/useVoice';
 
@@ -33,12 +34,16 @@ class FakeAudio {
 }
 
 beforeEach(() => {
+  resetSoundEngineForTests();
   played.length = 0;
   audioInstances.length = 0;
   localStorage.clear();
   vi.stubGlobal('Audio', FakeAudio);
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  resetSoundEngineForTests();
+  vi.unstubAllGlobals();
+});
 
 describe('audioPrefs —— 出厂是开的,读不出来也是开的', () => {
   it('没存过 ⇒ 两把都开', () => {
@@ -184,5 +189,48 @@ describe('播放那一侧真的读它 —— 判据不落在键名上', () => {
     unmount();
 
     expect(second.pause).toHaveBeenCalledOnce();
+  });
+
+  it('previewStoneSound plays selected stone tone via soundEngine and preloads Web Audio buffers', async () => {
+    previewStoneSound('off');
+    expect(played).toEqual([]);
+
+    previewStoneSound('stone3');
+    expect(played).toEqual(['/assets/sounds/stone3.wav']);
+    expect(audioInstances.at(-1)?.volume).toBe(0.5);
+
+    resetSoundEngineForTests();
+    audioInstances.length = 0;
+    const sources: Array<{ buffer: unknown; connect: ReturnType<typeof vi.fn>; start: ReturnType<typeof vi.fn>; onended: (() => void) | null }> = [];
+    const ctx = {
+      state: 'running' as AudioContextState,
+      destination: {},
+      resume: vi.fn(async () => {}),
+      decodeAudioData: vi.fn(async () => ({ id: 'decoded' }) as unknown as AudioBuffer),
+      createBufferSource: vi.fn(() => {
+        const src = { buffer: null, onended: null, connect: vi.fn(), disconnect: vi.fn(), start: vi.fn(), stop: vi.fn() };
+        sources.push(src);
+        return src as unknown as AudioBufferSourceNode;
+      }),
+      createGain: vi.fn(() => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() }) as unknown as GainNode),
+    };
+    const fetchMock = vi.fn(async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(4) }));
+    vi.stubGlobal('AudioContext', vi.fn(function FakeAudioContextCtor() { return ctx; }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await preloadSoundUrl('/assets/sounds/stone4.wav');
+    previewStoneSound('stone4');
+    expect(sources).toHaveLength(1);
+    expect(sources[0].start).toHaveBeenCalledWith(0);
+    expect(audioInstances).toHaveLength(0);
+
+    previewStoneSound('random');
+    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(expect.arrayContaining([
+      '/assets/sounds/stone1.wav',
+      '/assets/sounds/stone2.wav',
+      '/assets/sounds/stone3.wav',
+      '/assets/sounds/stone4.wav',
+      '/assets/sounds/stone5.wav',
+    ]));
   });
 });

@@ -1,3 +1,5 @@
+import { hasWebAudio, playSoundUrl, preloadSoundUrl, unlockAudioEngine } from './soundEngine';
+
 /**
  * 声音开关。两把:**音效**(落子 / 提子 / 对错)和**语音**(实体盘摆子引导那几句)。
  *
@@ -141,13 +143,17 @@ export function resolveStoneSoundUrl(style: StoneSoundStyle = readStoneSoundPref
 export function previewStoneSound(style: StoneSoundStyle): void {
   const url = resolveStoneSoundUrl(style);
   if (!url) return;
-  try {
-    const audio = new Audio(url);
-    audio.volume = 0.5;
-    void audio.play().catch(() => {});
-  } catch {
-    /* ignore preview playback errors */
+  if (hasWebAudio()) {
+    unlockAudioEngine();
+    if (style === 'random') {
+      for (let idx = 1; idx <= 5; idx += 1) {
+        void preloadSoundUrl(`/assets/sounds/stone${idx}.wav`);
+      }
+    } else {
+      void preloadSoundUrl(url);
+    }
   }
+  playSoundUrl(url, 0.5);
 }
 
 /**

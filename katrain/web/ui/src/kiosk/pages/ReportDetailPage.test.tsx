@@ -1327,4 +1327,77 @@ describe('屏 20 · 报告内联实体盘', () => {
     expect(screen.getByTestId('live-board')).toHaveAttribute('data-current-move', '2');
     expect(navigate).not.toHaveBeenCalled();
   });
+
+  it('plays stone sound synchronously on physical MOVE_CONFIRMED without double-playing, and manual clicks keep playing', async () => {
+    // Part 1: verify synchronous firing alongside onMoveChange (before React state/effect updates).
+    detail = { ...baseDetail(), currentMove: 0 };
+    renderWithHardware('42');
+    await waitFor(() => expect(hardwareMocks.geometryStatus).toHaveBeenCalled());
+    await waitFor(() => expect(hardwareMocks.visionStatus).toHaveBeenCalled());
+
+    playSound.mockClear();
+    setCurrentMove.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: '实体盘' }));
+    await waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
+    act(() => { FakeSocket.instances[0].onopen?.(); });
+    await waitFor(() => expect(hardwareMocks.visionSetupMode).toHaveBeenCalledTimes(1));
+    const setupIdMock = hardwareMocks.visionSetupMode.mock.calls[0][1] as string;
+    act(() => {
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'setup_complete', data: { setup_id: setupIdMock } }) });
+    });
+    await waitFor(() => expect(hardwareMocks.ledPoints).toHaveBeenCalled());
+
+    setCurrentMove.mockClear();
+    playSound.mockClear();
+    act(() => {
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'move_confirmed', data: { row: 3, col: 15, color: 1 } }) });
+    });
+    await waitFor(() => expect(setCurrentMove).toHaveBeenCalledWith(1));
+    expect(playSound).toHaveBeenCalledExactlyOnceWith('stone');
+    expect(playSound.mock.invocationCallOrder[0]).toBeLessThan(setCurrentMove.mock.invocationCallOrder[0]);
+  });
+
+  it('does not double-play on real cursor advance and keeps manual clicks playing after physical match', async () => {
+    realHook.enabled = true;
+    getReport.mockResolvedValue({ ...task, status: 'completed', total_moves: 3, analyzed_moves: 3 });
+    getMoves.mockResolvedValue(reportMoves);
+    getGame.mockResolvedValue(game);
+
+    renderWithHardware('42');
+    await waitFor(() => expect(screen.getByTestId('live-board')).toHaveAttribute('data-current-move', '2'));
+    await waitFor(() => expect(hardwareMocks.geometryStatus).toHaveBeenCalled());
+    await waitFor(() => expect(hardwareMocks.visionStatus).toHaveBeenCalled());
+
+    playSound.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: '实体盘' }));
+    await waitFor(() => expect(screen.getByTestId('live-board')).toHaveAttribute('data-current-move', '0'));
+    await waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
+    act(() => { FakeSocket.instances[0].onopen?.(); });
+    await waitFor(() => expect(hardwareMocks.visionSetupMode).toHaveBeenCalledTimes(1));
+
+    const setupId0 = hardwareMocks.visionSetupMode.mock.calls[0][1] as string;
+    act(() => {
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'setup_complete', data: { setup_id: setupId0 } }) });
+    });
+    expect(playSound).not.toHaveBeenCalled();
+
+    // Confirm move 1: sound plays once only (no post-render duplicate).
+    act(() => {
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'move_confirmed', data: { row: 3, col: 15, color: 1 } }) });
+    });
+    await waitFor(() => expect(screen.getByTestId('live-board')).toHaveAttribute('data-current-move', '1'));
+    expect(playSound).toHaveBeenCalledTimes(1);
+
+    // Confirm move 2: sound plays once again (total 2).
+    act(() => {
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'move_confirmed', data: { row: 3, col: 3, color: 2 } }) });
+    });
+    await waitFor(() => expect(screen.getByTestId('live-board')).toHaveAttribute('data-current-move', '2'));
+    expect(playSound).toHaveBeenCalledTimes(2);
+
+    // Manual backward click still plays via useReplayStoneSound.
+    fireEvent.click(screen.getByRole('button', { name: '上一手' }));
+    await waitFor(() => expect(screen.getByTestId('live-board')).toHaveAttribute('data-current-move', '1'));
+    expect(playSound).toHaveBeenCalledTimes(3);
+  });
 });

@@ -4,7 +4,17 @@ import { useState, useEffect, useLayoutEffect, useCallback, useRef, type SetStat
 import { API, isSessionGoneResponse, verifiedSpectatorCount, type EndGameResponse, type GameState, type PhysicalEngineErrorState, type PlatformClockState, type VisionRecoveryIdentity, type RecoveryRefreshResult } from '../api';
 import { websocketUrl, WS_POLICY_VIOLATION, WS_SESSION_GONE_REASON, SESSION_GONE_MESSAGE } from '../utils/websocketUrl';
 import { readAudioPref } from '../utils/audioPrefs';
+import { hasWebAudio, playSoundUrl, preloadSoundUrl, unlockAudioEngine } from '../utils/soundEngine';
 import { requestFailureKind } from '../utils/requestFailure';
+
+const SESSION_PRELOAD_SOUNDS = [
+    '/assets/sounds/stone1.wav',
+    '/assets/sounds/stone2.wav',
+    '/assets/sounds/stone3.wav',
+    '/assets/sounds/stone4.wav',
+    '/assets/sounds/stone5.wav',
+    '/assets/sounds/capturing.wav',
+] as const;
 
 interface GameEndData {
     reason: 'resign' | 'forfeit' | 'timeout' | 'count' | 'normal';
@@ -99,7 +109,6 @@ export const useGameSession = (options: UseGameSessionOptions = {}) => {
        那一处调用),一旦为真就再也回不去。而 galaxy 的 GameRoomPage 会在**同一个挂载的
        hook** 上换 sessionId,那种「页内再来一局」会让下一局真正的回收被这里吞掉。 */
     const gameEndedRef = useRef(false);
-    const audioCache = useRef<Record<string, HTMLAudioElement>>({});
     const lastSoundRef = useRef<{name: string, time: number} | null>(null);
     const soundQueueRef = useRef<QueuedSound[]>([]);
     const committedNodeRef = useRef<number | null>(null);
@@ -107,26 +116,27 @@ export const useGameSession = (options: UseGameSessionOptions = {}) => {
     const committedGameRef = useRef<string | null>(null);
     const soundRafRef = useRef<number[]>([]);
 
-    const playSound = useCallback((sound: string) => {
+    useEffect(() => {
+        if (!hasWebAudio()) return;
+        unlockAudioEngine();
+        SESSION_PRELOAD_SOUNDS.forEach((url) => {
+            void preloadSoundUrl(url);
+        });
+    }, []);
+
+    const playSound = useCallback((sound: string, soundOptions?: { dedupe?: boolean }) => {
         // 提示音只留一把:设置屏「落子音效」、屏 04「落子提示音」、这里读的都是 audioPrefs 的 sfx
         // (v2 §4.1)。galaxy 也走这个 hook —— 它从不写这把键,readAudioPref 缺键当开,行为不变。
         if (!readAudioPref('sfx')) return;
-        const now = Date.now();
-        // Prevent duplicate rapid sounds
-        if (lastSoundRef.current && lastSoundRef.current.name === sound && now - lastSoundRef.current.time < 300) {
-            return;
+        if (soundOptions?.dedupe !== false) {
+            const now = Date.now();
+            // Prevent duplicate rapid legacy (un-node-associated) sounds
+            if (lastSoundRef.current && lastSoundRef.current.name === sound && now - lastSoundRef.current.time < 300) {
+                return;
+            }
+            lastSoundRef.current = { name: sound, time: now };
         }
-        lastSoundRef.current = { name: sound, time: now };
-
-        if (!audioCache.current[sound]) {
-            const cached = new Audio(`/assets/sounds/${sound}.wav`);
-            cached.volume = 0.5;
-            audioCache.current[sound] = cached;
-        }
-        const audio = audioCache.current[sound];
-        audio.volume = 0.5;
-        audio.currentTime = 0;
-        audio.play().catch(e => console.warn("Failed to play sound", e));
+        playSoundUrl(`/assets/sounds/${sound}.wav`, 0.5);
     }, []);
 
     const clearQueuedSounds = useCallback(() => {
@@ -154,7 +164,7 @@ export const useGameSession = (options: UseGameSessionOptions = {}) => {
                 soundQueueRef.current.shift();
                 if (next.afterNodeId === committedNodeRef.current
                     && (!deferMoveSoundUntilPaint || next.afterNodeId === paintedNodeRef.current)) {
-                    playSound(next.sound);
+                    playSound(next.sound, { dedupe: false });
                 }
             }
             flushQueuedSounds();

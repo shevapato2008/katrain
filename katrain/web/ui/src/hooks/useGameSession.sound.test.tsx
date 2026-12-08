@@ -370,4 +370,72 @@ describe('useGameSession sound synchronization', () => {
     sendSound(socket, 'stone1');
     expect(played).toEqual(['stone1.wav']);
   });
+
+  it('plays consecutive after_node_id stone sounds within 300ms without dropping the instant reply', async () => {
+    let fakeNow = 1_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    const { socket } = await connect();
+
+    sendState(socket, 12);
+    sendSound(socket, 'stone1', 12);
+    runNextRaf();
+    runNextRaf();
+    expect(played).toEqual(['stone1.wav']);
+
+    // Instant AI reply 50ms later with the same sound name on the next node must NOT be swallowed.
+    fakeNow += 50;
+    sendState(socket, 13);
+    sendSound(socket, 'stone1', 13);
+    runNextRaf();
+    runNextRaf();
+    expect(played).toEqual(['stone1.wav', 'stone1.wav']);
+
+    // Legacy un-node-associated sounds still dedup within 300ms.
+    fakeNow += 50;
+    sendSound(socket, 'stone1');
+    expect(played).toEqual(['stone1.wav', 'stone1.wav', 'stone1.wav']);
+    fakeNow += 50;
+    sendSound(socket, 'stone1');
+    expect(played).toEqual(['stone1.wav', 'stone1.wav', 'stone1.wav']);
+
+    nowSpy.mockRestore();
+  });
+
+  it('uses Web Audio pre-decoded buffers after 2x rAF when AudioContext is running', async () => {
+    const { resetSoundEngineForTests } = await import('../utils/soundEngine');
+    resetSoundEngineForTests();
+    const sources: Array<{ buffer: unknown; connect: ReturnType<typeof vi.fn>; start: ReturnType<typeof vi.fn>; onended: (() => void) | null }> = [];
+    const ctx = {
+      state: 'running' as AudioContextState,
+      destination: {},
+      resume: vi.fn(async () => {}),
+      decodeAudioData: vi.fn(async () => ({ decoded: true }) as unknown as AudioBuffer),
+      createBufferSource: vi.fn(() => {
+        const s = { buffer: null, onended: null, connect: vi.fn(), disconnect: vi.fn(), start: vi.fn(), stop: vi.fn() };
+        sources.push(s);
+        return s as unknown as AudioBufferSourceNode;
+      }),
+      createGain: vi.fn(() => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() }) as unknown as GainNode),
+    };
+    const fetchMock = vi.fn(async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(4) }));
+    const audioCtorSpy = vi.fn(() => { throw new Error('HTMLAudio should not run'); });
+    vi.stubGlobal('AudioContext', vi.fn(function FakeAudioContextCtor() { return ctx; }));
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('Audio', audioCtorSpy);
+
+    const { socket } = await connect();
+    await waitFor(() => expect(ctx.decodeAudioData).toHaveBeenCalledTimes(6));
+
+    sendState(socket, 12);
+    sendSound(socket, 'stone1', 12);
+    expect(sources).toHaveLength(0);
+    runNextRaf();
+    expect(sources).toHaveLength(0);
+    runNextRaf();
+    expect(sources).toHaveLength(1);
+    expect(sources[0].start).toHaveBeenCalledWith(0);
+    expect(audioCtorSpy).not.toHaveBeenCalled();
+
+    resetSoundEngineForTests();
+  });
 });

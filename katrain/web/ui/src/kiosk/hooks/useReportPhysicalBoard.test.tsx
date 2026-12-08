@@ -355,6 +355,57 @@ describe('useReportPhysicalBoard', () => {
     expect(onMoveChange).not.toHaveBeenCalled();
   });
 
+  it('calls onMatchedSound alongside single-arg onMoveChange ONLY on move steps where nextMove > prevMove', async () => {
+    const onMoveChange = vi.fn();
+    const onMatchedSound = vi.fn();
+    mockBaipuLoad.mockResolvedValueOnce({
+      board_size: 19,
+      steps: [
+        step({ kind: 'move', move_index: 0, property: 'B', row: 3, col: 15, color: 'B' }), // idx 0: move 1
+        step({ kind: 'clear', move_index: 0, property: 'AE', row: null, col: null, color: null, removed: [{ row: 3, col: 15 }] }), // idx 1: clear
+        step({ kind: 'setup', move_index: 0, property: 'AB', row: 15, col: 15, color: 'B' }), // idx 2: setup
+        step({ kind: 'pass', move_index: 1, property: 'W', row: null, col: null, color: 'W' }), // idx 3: pass (move 2)
+        step({ kind: 'move', move_index: 2, property: 'B', row: 15, col: 3, color: 'B' }), // idx 4: move 3
+      ],
+      meta: { player_black: 'B', player_white: 'W', result: '', handicap: 0, komi: 7.5, ruleset: 'chinese' },
+    });
+
+    const { result } = renderHook(
+      (p) => useReportPhysicalBoard(p),
+      { initialProps: defaultOptions({ onMoveChange, onMatchedSound }) },
+    );
+    await act(async () => {
+      result.current.toggle();
+    });
+
+    // Step 0: move -> nextMove === 1 > 0 -> fires onMatchedSound(1) alongside single-arg onMoveChange(1)
+    act(() => lastPhysicalOpts!.onMatched());
+    expect(onMatchedSound).toHaveBeenCalledExactlyOnceWith(1);
+    expect(onMoveChange).toHaveBeenLastCalledWith(1);
+    expect(onMoveChange.mock.calls.at(-1)).toHaveLength(1);
+
+    // Step 1: clear -> nextMove === 1 === prevMove -> NO sound
+    onMatchedSound.mockClear();
+    act(() => lastPhysicalOpts!.onMatched());
+    expect(onMatchedSound).not.toHaveBeenCalled();
+    expect(onMoveChange).toHaveBeenLastCalledWith(1);
+
+    // Step 2: setup -> nextMove === 1 === prevMove -> NO sound
+    act(() => lastPhysicalOpts!.onMatched());
+    expect(onMatchedSound).not.toHaveBeenCalled();
+    expect(onMoveChange).toHaveBeenLastCalledWith(1);
+
+    // Step 3: pass -> nextMove === 2 > 1, but kind === 'pass' -> NO stone sound
+    act(() => lastPhysicalOpts!.onMatched());
+    expect(onMatchedSound).not.toHaveBeenCalled();
+    expect(onMoveChange).toHaveBeenLastCalledWith(2);
+
+    // Step 4: move -> nextMove === 3 > 2 -> fires onMatchedSound(3)
+    act(() => lastPhysicalOpts!.onMatched());
+    expect(onMatchedSound).toHaveBeenCalledExactlyOnceWith(3);
+    expect(onMoveChange).toHaveBeenLastCalledWith(3);
+  });
+
   it('syncs stepIndex and increments revision on manual cursor jumps', async () => {
     const opts = defaultOptions();
     const { result, rerender } = renderHook((p) => useReportPhysicalBoard(p), { initialProps: opts });

@@ -47,6 +47,7 @@ export interface UseReportPhysicalBoardOptions {
   boardSize: number;
   currentMove: number;
   onMoveChange: (move: number) => void;
+  onMatchedSound?: (nextMove: number) => void;
   showAiMarkers: boolean;
   tryMoveMode: boolean;
   activeMove: string | null;
@@ -93,6 +94,7 @@ export function useReportPhysicalBoard(options: UseReportPhysicalBoardOptions): 
     boardSize,
     currentMove,
     onMoveChange,
+    onMatchedSound,
     showAiMarkers,
     tryMoveMode,
     activeMove,
@@ -130,6 +132,7 @@ export function useReportPhysicalBoard(options: UseReportPhysicalBoardOptions): 
   const stepsRef = useRef(state.steps);
   const stepIndexRef = useRef(state.stepIndex);
   const onMoveChangeRef = useRef(onMoveChange);
+  const onMatchedSoundRef = useRef(onMatchedSound);
   const lastSyncedMoveRef = useRef(currentMove);
 
   useLayoutEffect(() => {
@@ -138,6 +141,7 @@ export function useReportPhysicalBoard(options: UseReportPhysicalBoardOptions): 
     stepsRef.current = state.steps;
     stepIndexRef.current = state.stepIndex;
     onMoveChangeRef.current = onMoveChange;
+    onMatchedSoundRef.current = onMatchedSound;
   });
 
   useLayoutEffect(() => {
@@ -233,11 +237,16 @@ export function useReportPhysicalBoard(options: UseReportPhysicalBoardOptions): 
     const s = stepsRef.current;
     const idx = stepIndexRef.current;
     if (!s || idx >= s.length) return;
+    const matchedStep = s[idx];
+    const prevMove = playedMovesBefore(s, idx);
     const nextIdx = idx + 1;
     const nextMove = playedMovesBefore(s, nextIdx);
     lastSyncedMoveRef.current = nextMove;
     stepIndexRef.current = nextIdx;
     updateState((prev) => ({ ...prev, stepIndex: nextIdx }));
+    if (matchedStep?.kind === 'move' && nextMove > prevMove) {
+      onMatchedSoundRef.current?.(nextMove);
+    }
     onMoveChangeRef.current(nextMove);
   }, [updateState]);
 

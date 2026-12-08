@@ -128,6 +128,32 @@ class LedPlanner:
             return True  # no player info -> legacy behavior (guide all colors)
         return int(expected[p]) in self._guided_colors
 
+    @staticmethod
+    def _format_points(
+        expected: np.ndarray,
+        to_place: Set[Tuple[int, int]],
+        to_remove: Set[Tuple[int, int]],
+    ) -> List[Dict]:
+        return [{"row": r, "col": c, "color": STONE_LED_COLOR[int(expected[r][c])]} for r, c in sorted(to_place)] + [
+            {"row": r, "col": c, "color": "remove"} for r, c in sorted(to_remove)
+        ]
+
+    def plan_without_observation(self, expected: np.ndarray) -> LedPlan:
+        """Compute placement and pending-removal lamps without a live camera board.
+
+        Does not compute speculative debounced extras and does not mutate
+        `_observed_once`, `_removal_pending`, or `_extra_counts`.
+        """
+        to_place = {
+            p
+            for r, c in zip(*np.nonzero(expected != EMPTY))
+            if (p := (int(r), int(c))) not in self._observed_once and self._needs_guidance(expected, p)
+        }
+        to_remove = set(self._removal_pending)
+        points = self._format_points(expected, to_place, to_remove)
+        caught_up = not to_place and not self._removal_pending
+        return LedPlan(points=points, caught_up=caught_up, to_place=to_place, to_remove=to_remove)
+
     def tick(self, expected: np.ndarray, observed: np.ndarray) -> LedPlan:
         # A pending removal is done once the stone is physically gone.
         self._removal_pending = {p for p in self._removal_pending if observed[p] != EMPTY}
@@ -178,9 +204,7 @@ class LedPlanner:
 
         to_remove = self._removal_pending | debounced
 
-        points = [{"row": r, "col": c, "color": STONE_LED_COLOR[int(expected[r][c])]} for r, c in sorted(to_place)] + [
-            {"row": r, "col": c, "color": "remove"} for r, c in sorted(to_remove)
-        ]
+        points = self._format_points(expected, to_place, to_remove)
 
         # Debounced extras guide cleanup but don't block move injection (Q4 gate).
         caught_up = not to_place and not self._removal_pending

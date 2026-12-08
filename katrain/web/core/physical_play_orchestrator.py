@@ -118,7 +118,8 @@ class PhysicalPlayOrchestrator:
         self._session_id: Optional[str] = None
         self._session = None
         self._binding_source = None
-        self._loop = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._wake_event: Optional[asyncio.Event] = None
         self._orig_callback = None
         self._latest_state: Optional[Dict] = None
         self._scoped_restore_state: Optional[Dict] = None
@@ -145,6 +146,33 @@ class PhysicalPlayOrchestrator:
 
     # -- lifecycle -----------------------------------------------------------
 
+    def _ensure_wake_event(self) -> Optional[asyncio.Event]:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        if self._wake_event is None or self._loop is not loop or self._loop.is_closed():
+            self._loop = loop
+            self._wake_event = asyncio.Event()
+        return self._wake_event
+
+    def _wake(self) -> None:
+        event = self._wake_event
+        loop = self._loop
+        if event is None or loop is None or loop.is_closed():
+            return
+        try:
+            on_loop = asyncio.get_running_loop() is loop
+        except RuntimeError:
+            on_loop = False
+        if on_loop:
+            event.set()
+        else:
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                pass
+
     def on_bind(self, session_id: str, session) -> None:
         """Attach to a session: wrap its (single-slot) state callback, seed state,
         start the tick loop. Called from the vision bind endpoint (Task 6).
@@ -157,7 +185,11 @@ class PhysicalPlayOrchestrator:
         self._session_id = session_id
         self._session = session
         self._binding_source = source
-        self._loop = asyncio.get_running_loop()
+        prev_loop = self._loop
+        event = self._ensure_wake_event()
+        if event is None:
+            self._loop = None
+            self._wake_event = None
         self._planner.reset()
         self._orig_callback = session.katrain.update_state_callback
         orig = self._orig_callback
@@ -169,8 +201,9 @@ class PhysicalPlayOrchestrator:
 
         session.katrain.update_state_callback = wrapped
         self.on_game_state(None, source=source)
-        if self._task is None or self._task.done():
-            self._task = asyncio.get_running_loop().create_task(self._run())
+        if event is not None and (self._task is None or self._task.done() or prev_loop is not self._loop):
+            self._task = self._loop.create_task(self._run())
+        self._wake()
 
     def on_unbind(self) -> None:
         """Detach: restore callback, cancel hint, blank the lamps (R2.5)."""
@@ -209,6 +242,8 @@ class PhysicalPlayOrchestrator:
             except asyncio.CancelledError:
                 pass
             self._task = None
+        self._wake_event = None
+        self._loop = None
 
     # -- inputs ----------------------------------------------------------------
 
@@ -234,14 +269,19 @@ class PhysicalPlayOrchestrator:
         if self._session_id is None or not self.source_is_current(source):
             return
         if self._loop is not None:
+            if self._loop.is_closed():
+                return
             try:
                 on_loop = asyncio.get_running_loop() is self._loop
             except RuntimeError:
                 on_loop = False
             if not on_loop:
-                self._loop.call_soon_threadsafe(
-                    lambda: self.on_game_state(state, source=source, force_rearm=force_rearm)
-                )
+                try:
+                    self._loop.call_soon_threadsafe(
+                        lambda: self.on_game_state(state, source=source, force_rearm=force_rearm)
+                    )
+                except RuntimeError:
+                    pass
                 return
         lock = (
             getattr(self._session.katrain, "ai_ladder_commit_lock", nullcontext()) if self._session else nullcontext()
@@ -281,6 +321,7 @@ class PhysicalPlayOrchestrator:
                     )
             except Exception as exc:
                 logger.debug("expected-board push failed: %s", exc)
+            self._wake()
 
     @staticmethod
     def _game_is_over(state: Dict) -> bool:
@@ -291,11 +332,26 @@ class PhysicalPlayOrchestrator:
         return (None, None) if state is None else (state.get("game_id"), state.get("current_node_id"))
 
     def _apply_game_state(self, state: Dict) -> None:
+        prev_state = self._latest_state
+        prev_identity = self._game_position_identity(prev_state)
+        next_identity = self._game_position_identity(state)
+        if prev_identity != (None, None) and next_identity != prev_identity:
+            board_changed = True
+        elif (
+            prev_state is not None
+            and prev_identity == (None, None)
+            and next_identity == (None, None)
+            and prev_state.get("stones") != state.get("stones")
+        ):
+            board_changed = True
+        else:
+            board_changed = False
+        prev_ended = bool(prev_state and self._game_is_over(prev_state))
         self._latest_state = state
         hint = self._ranked_hint
         # This runs under runtime commit locks. Full position validators may
         # themselves acquire session locks, so use only the published identity here.
-        if hint is not None and not hint.report and hint.state_identity != self._game_position_identity(state):
+        if hint is not None and not hint.report and hint.state_identity != next_identity:
             self._invalidate_ranked_hint()
         ended = self._game_is_over(state)
         local_confirm = state.get("game_type") == "pvp_local" and not ended and not state.get("awaiting_count")
@@ -305,10 +361,6 @@ class PhysicalPlayOrchestrator:
             self._vision.set_local_confirmation_mode(
                 local_confirm, session_id=self._session_id, game_id=state.get("game_id")
             )
-        if local_confirm:
-            self.dismiss_attention()
-            self._set_caught_up(True)
-            self._apply_points([])
         if state.get("game_type") == "pvp_lobby" and self.PAUSE_REASON_REMOTE_DISCONNECTED in self._pause_reasons:
             self._caught_up = True
             self._remove_pause_reason(self.PAUSE_REASON_REMOTE_DISCONNECTED)
@@ -324,6 +376,12 @@ class PhysicalPlayOrchestrator:
             self._remove_pause_reason(self.PAUSE_REASON_LAG)
         else:
             self._remove_pause_reason(self.PAUSE_REASON_GAME_OVER)
+        if local_confirm:
+            self.dismiss_attention()
+            self._set_caught_up(True)
+            self._apply_points([])
+        elif (board_changed or (ended and not prev_ended)) and self._attention_task is not None:
+            self.dismiss_attention()
 
     @property
     def board_caught_up(self) -> bool:
@@ -375,6 +433,7 @@ class PhysicalPlayOrchestrator:
         # Force the next tick to re-emit lamps (the dedupe would otherwise suppress the
         # now-changed plan) so a stale blue lamp clears.
         self._last_points = None
+        self._wake()
 
     async def restore_scoped(self, session_id: str, game_id: str, *, timeout: float = 8.0) -> Dict:
         """Republish fresh bound authority and await its exact physical equality.
@@ -443,6 +502,7 @@ class PhysicalPlayOrchestrator:
                         self._reminded = self._escalated = False
                         self._last_points = None
                         published = target
+                        self._wake()
                     if vision.recovery_acknowledged(recovery, state.get("current_node_id")):
                         return {
                             "ok": True,
@@ -477,6 +537,7 @@ class PhysicalPlayOrchestrator:
         reason is still active) once the recovery dialog is dismissed/resolved."""
         self._engine_error_context = None
         self._remove_pause_reason(self.PAUSE_REASON_ENGINE_ERROR)
+        self._wake()
 
     def enter_remote_disconnected(self) -> None:
         """Hold physical detection and clear guidance until a central state arrives."""
@@ -507,6 +568,7 @@ class PhysicalPlayOrchestrator:
         self._add_pause_reason(self.PAUSE_REASON_AWAITING_REMOVAL)
         self._remove_pause_reason(self.PAUSE_REASON_ENGINE_ERROR)
         self._engine_error_context = None
+        self._wake()
 
     def clear_awaiting_removal(self) -> None:
         """Counterpart of enter_awaiting_removal: resumes detection (unless another
@@ -514,6 +576,7 @@ class PhysicalPlayOrchestrator:
         unbinds."""
         self._awaiting_removal_context = None
         self._remove_pause_reason(self.PAUSE_REASON_AWAITING_REMOVAL)
+        self._wake()
 
     def _add_pause_reason(self, reason: str) -> None:
         """Add a suspension reason (M2). Idempotent: a reason already present is a
@@ -577,40 +640,63 @@ class PhysicalPlayOrchestrator:
 
     # -- tick loop ---------------------------------------------------------------
 
+    def _run_iteration(self) -> None:
+        if self._session_id is None:
+            return
+        # A terminal state must release recovery pauses before the two
+        # early-return paths below; otherwise lamps and detection remain
+        # stuck until the user leaves the page.
+        try:
+            self._release_recovery_on_game_end()
+        except Exception as e:  # defensive: LED problems must not kill the loop
+            logger.warning("physical-play game-end release error: %s", e)
+        # Task 8: awaiting_removal is a member of _pause_reasons (so
+        # detection stays paused and _suspended is True, like engine_error/
+        # hint), but the tick loop must keep running a NARROW board-equality
+        # check instead of either the full reconciliation OR nothing —
+        # dispatch here, before the _suspended gate below.
+        if self.PAUSE_REASON_AWAITING_REMOVAL in self._pause_reasons:
+            try:
+                self._tick_awaiting_removal()
+            except Exception as e:  # defensive: LED problems must not kill the loop
+                logger.warning("physical-play awaiting-removal tick error: %s", e)
+            return
+        if self._attention_task is not None:
+            return
+        if self._suspended:
+            return
+        try:
+            self._tick_once()
+        except Exception as e:  # defensive: LED problems must not kill the loop
+            logger.warning("physical-play tick error: %s", e)
+
     async def _run(self) -> None:
+        event = self._ensure_wake_event()
         try:
             while True:
-                await asyncio.sleep(self.config.tick_interval_s)
-                if self._session_id is None:
-                    continue
-                # A terminal state must release recovery pauses before the two
-                # early-return paths below; otherwise lamps and detection remain
-                # stuck until the user leaves the page.
-                try:
-                    self._release_recovery_on_game_end()
-                except Exception as e:  # defensive: LED problems must not kill the loop
-                    logger.warning("physical-play game-end release error: %s", e)
-                # Task 8: awaiting_removal is a member of _pause_reasons (so
-                # detection stays paused and _suspended is True, like engine_error/
-                # hint), but the tick loop must keep running a NARROW board-equality
-                # check instead of either the full reconciliation OR nothing —
-                # dispatch here, before the _suspended gate below.
-                if self.PAUSE_REASON_AWAITING_REMOVAL in self._pause_reasons:
-                    try:
-                        self._tick_awaiting_removal()
-                    except Exception as e:  # defensive: LED problems must not kill the loop
-                        logger.warning("physical-play awaiting-removal tick error: %s", e)
-                    continue
-                if self._attention_task is not None:
-                    continue
-                if self._suspended:
+                if event is not None:
+                    event.clear()
+                self._run_iteration()
+                if event is None:
+                    await asyncio.sleep(self.config.tick_interval_s)
                     continue
                 try:
-                    self._tick_once()
-                except Exception as e:  # defensive: LED problems must not kill the loop
-                    logger.warning("physical-play tick error: %s", e)
+                    await asyncio.wait_for(event.wait(), timeout=self.config.tick_interval_s)
+                except asyncio.TimeoutError:
+                    pass
         except asyncio.CancelledError:
             pass
+
+    def _reassert_if_due(self) -> None:
+        # Review A: periodically re-send a non-empty lamp state so the 300s LED idle
+        # failsafe — and manual clears / serial reconnects — can't strand a dark lamp
+        # while the plan is unchanged (the dedupe below would otherwise never re-send).
+        if (
+            self._last_points
+            and self._last_assert_ts is not None
+            and self._clock() - self._last_assert_ts > self.config.led_reassert_interval_s
+        ):
+            self._last_points = None
 
     def _tick_once(self) -> None:
         if self._attention_task is not None or self._ranked_hint is not None:
@@ -622,12 +708,11 @@ class PhysicalPlayOrchestrator:
             # No continuous inference/LED reconciliation between confirmations.
             # The local controller validates placement and all captures before commit.
             return
-        observed = self._vision.get_detected_board()
-        if observed is None:
-            return  # board not visible: keep current lamps (PRD §3.4 BOARD_LOST row)
         if state.get("end_result"):
             self._set_caught_up(True)
             self._apply_points([])
+            return
+        if self._suspended:
             return
         board_size = state["board_size"][0]
         expected = np.asarray(game_state_stones_to_board(state["stones"], board_size))
@@ -636,17 +721,17 @@ class PhysicalPlayOrchestrator:
             setup_cells=self._setup_cells_from_state(state, board_size),
         )
         self._planner.on_expected(expected)
+        observed = self._vision.get_detected_board()
+        if observed is None:
+            plan = self._planner.plan_without_observation(expected)
+            if plan.points:
+                self._set_caught_up(plan.caught_up)
+                self._reassert_if_due()
+                self._apply_points(plan.points)
+            return
         plan = self._planner.tick(expected, np.asarray(observed))
         self._set_caught_up(plan.caught_up)
-        # Review A: periodically re-send a non-empty lamp state so the 300s LED idle
-        # failsafe — and manual clears / serial reconnects — can't strand a dark lamp
-        # while the plan is unchanged (the dedupe below would otherwise never re-send).
-        if (
-            self._last_points
-            and self._last_assert_ts is not None
-            and self._clock() - self._last_assert_ts > self.config.led_reassert_interval_s
-        ):
-            self._last_points = None
+        self._reassert_if_due()
         self._apply_points(plan.points)
         self._maybe_remind(plan)
 
@@ -742,15 +827,15 @@ class PhysicalPlayOrchestrator:
         engine plays; that color is guided exactly like a local player:ai would be. Read
         as a plain dict field only (no import from katrain/web/platforms — see the SBC
         build-boundary contract in CLAUDE.md)."""
-        players = state.get("players_info")
-        if not players:
-            return None
-        if state.get("game_type") == "pvp_lobby":
-            # Both seats are humans in the central room. This box guides the
-            # opponent's stones because only our seat is observed as a move.
+        if state.get("game_type") in ("pvp_lobby", "pvp_online"):
+            # Both seats are humans remotely. This box guides the opponent's
+            # stones because only our seat is observed as a move.
             my_color = state.get("platform_my_color")
             if my_color in ("B", "W"):
                 return {WHITE if my_color == "B" else BLACK}
+        players = state.get("players_info")
+        if not players:
+            return None
         engine_color = state.get("platform_engine_color")
         return {
             color
@@ -1021,6 +1106,7 @@ class PhysicalPlayOrchestrator:
                 self._ranked_hint = None
                 if not displaced:
                     self._last_points = None
+                    self._wake()
         return hint.blackout_confirmed
 
     # -- hint (Task 8 wires the endpoint) ----------------------------------------
@@ -1051,10 +1137,13 @@ class PhysicalPlayOrchestrator:
         )
 
     def dismiss_hint(self) -> None:
+        had_hint = self._hint_task is not None or self.PAUSE_REASON_HINT in self._pause_reasons
         if self._hint_task is not None and not self._hint_task.done():
             self._hint_task.cancel()
         self._hint_task = None
         self._end_hint()
+        if had_hint:
+            self._wake()
 
     def _end_hint(self) -> None:
         if self.PAUSE_REASON_HINT not in self._pause_reasons:
@@ -1065,6 +1154,7 @@ class PhysicalPlayOrchestrator:
         self._apply_points([])
         self._remove_pause_reason(self.PAUSE_REASON_HINT)  # stays paused if another reason remains
         self._last_points = None  # force the game lamp state to re-send next tick
+        self._wake()
 
     def show_attention(self, points: List[Tuple[int, int]], source: str) -> None:
         """Brief violet blink at vision-grid points without blocking recognition.
@@ -1106,10 +1196,13 @@ class PhysicalPlayOrchestrator:
             self.dismiss_attention()
 
     def dismiss_attention(self) -> None:
+        had_attention = self._attention_task is not None or self._attention_source is not None
         if self._attention_task is not None and not self._attention_task.done():
             self._attention_task.cancel()
         self._attention_task = None
         self._end_attention()
+        if had_attention:
+            self._wake()
 
     def _end_attention(self) -> None:
         if self._attention_source is None:
@@ -1128,6 +1221,7 @@ class PhysicalPlayOrchestrator:
             self._tick_once()
         elif restore and self.PAUSE_REASON_GAME_OVER not in self._pause_reasons:
             self._apply_points(restore)
+        self._wake()
 
     async def _blink(
         self,

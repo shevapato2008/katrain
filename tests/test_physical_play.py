@@ -259,3 +259,59 @@ class TestExtrasExclusionDecay:
         for _ in range(10):
             plan = planner.tick(empty, board([(3, 3, BLACK)]))  # never lamped before
         assert plan.points == []
+
+
+class TestPlanWithoutObservation:
+    """Task 5: when vision temporarily has no board (`observed is None`), emit immediate
+    placement / pending-removal guidance without speculative extras or mutating state."""
+
+    def test_guides_unobserved_guided_and_setup_stones_and_pending_removals_without_mutation(self, planner):
+        planner.set_context(guided_colors={WHITE}, setup_cells={(15, 15)})
+        initial = board([(3, 3, WHITE), (5, 5, BLACK)])
+        planner.on_expected(initial)
+        # Observe (3, 3) placed, and accumulate a debounced extra at (9, 9) plus an
+        # un-debounced extra at (11, 11).
+        pile = board([(3, 3, WHITE), (5, 5, BLACK), (9, 9, BLACK), (10, 10, BLACK)])
+        planner.tick(initial, pile)
+        planner.tick(initial, pile)
+        planner.tick(initial, board([(3, 3, WHITE), (5, 5, BLACK), (9, 9, BLACK), (11, 11, WHITE)]))
+        assert planner._extra_counts == {(9, 9): 3, (11, 11): 1}
+
+        # Advance expected: capture (5, 5) -> _removal_pending, add human stone (4, 4),
+        # AI stone (6, 6), and handicap/setup stone (15, 15).
+        expected = board([(3, 3, WHITE), (4, 4, BLACK), (6, 6, WHITE), (15, 15, BLACK)])
+        planner.on_expected(expected)
+
+        observed_once_before = set(planner._observed_once)
+        removal_pending_before = set(planner._removal_pending)
+        extra_counts_before = dict(planner._extra_counts)
+
+        plan = planner.plan_without_observation(expected)
+
+        assert plan.to_place == {(6, 6), (15, 15)}
+        assert plan.to_remove == {(5, 5)}
+        assert plan.caught_up is False
+        assert plan.points == [
+            {"row": 6, "col": 6, "color": "white"},
+            {"row": 15, "col": 15, "color": "black"},
+            {"row": 5, "col": 5, "color": "remove"},
+        ]
+        # Must NOT mutate observation memory, removal queue, or extra debounce counts.
+        assert planner._observed_once == observed_once_before
+        assert planner._removal_pending == removal_pending_before
+        assert planner._extra_counts == extra_counts_before
+
+        # Subsequent tick with stones still missing/unremoved still requires physical confirmation.
+        unconfirmed = planner.tick(expected, board([(3, 3, WHITE), (4, 4, BLACK), (5, 5, BLACK)]))
+        assert unconfirmed.caught_up is False
+        assert unconfirmed.to_place == {(6, 6), (15, 15)}
+        assert (5, 5) in planner._removal_pending
+        assert (6, 6) not in planner._observed_once
+        assert (15, 15) not in planner._observed_once
+
+        # Once physically confirmed on a real frame, guidance clears and caught_up flips True.
+        confirmed = planner.tick(expected, expected)
+        assert confirmed.points == []
+        assert confirmed.caught_up is True
+        assert {(6, 6), (15, 15)} <= planner._observed_once
+        assert planner._removal_pending == set()

@@ -698,4 +698,61 @@ describe('usePhysicalTsumego', () => {
 
     expect(LedAPI.clear).toHaveBeenCalledTimes(1);
   });
+
+  it('consumes vision events synchronously via subscribeVisionEvents without needing syncEvents prop updates', async () => {
+    const listeners = new Set<(event: VisionSyncEvent) => void>();
+    const subscribe = (fn: (event: VisionSyncEvent) => void) => {
+      listeners.add(fn);
+      return () => { listeners.delete(fn); };
+    };
+    const emit = (e: VisionSyncEvent) => {
+      for (const fn of Array.from(listeners)) fn(e);
+    };
+
+    const placeStone = vi.fn().mockReturnValue({ type: 'correct', sound: 'stone' });
+    const playMoveSound = vi.fn();
+    const opts = makeOpts({ subscribeVisionEvents: subscribe, placeStone, playMoveSound });
+    const { result } = renderHook((props: PhysicalTsumegoOptions) => usePhysicalTsumego(props), {
+      initialProps: opts,
+    });
+    await flush();
+
+    act(() => emit(setupCompleteEvent(0)));
+    await flush();
+    act(() => emit(setupCompleteEvent(1)));
+    await flush();
+    expect(result.current.phase).toBe('ready');
+
+    act(() => emit(moveConfirmedEvent(2, 4, 5, 1)));
+    expect(placeStone).toHaveBeenCalledWith(5, BOARD_SIZE - 1 - 4);
+    expect(playMoveSound).toHaveBeenCalledWith('stone');
+  });
+
+  it('skips redundant mount visionPause/ledClear and hint LedAPI.clear before LedAPI.points', async () => {
+    const opts = makeOpts();
+    const { rerender } = renderHook((props: PhysicalTsumegoOptions) => usePhysicalTsumego(props), {
+      initialProps: opts,
+    });
+    await flush();
+
+    // Unpaused initial mount must NOT call visionPause(false) or a second ledClear after ENABLE's ledClear.
+    expect(API.visionPause).not.toHaveBeenCalled();
+    expect(LedAPI.clear).toHaveBeenCalledTimes(1);
+
+    vi.mocked(LedAPI.clear).mockClear();
+    vi.mocked(LedAPI.points).mockClear();
+
+    // Show hint -> directly emits LedAPI.points without redundant LedAPI.clear first!
+    rerender({ ...opts, showHint: true, hintCoords: [7, 11] });
+    await flush();
+    expect(API.visionPause).toHaveBeenLastCalledWith(true);
+    expect(LedAPI.clear).not.toHaveBeenCalled();
+    expect(LedAPI.points).toHaveBeenLastCalledWith([{ row: BOARD_SIZE - 1 - 11, col: 7, color: 'hint' }]);
+
+    // Exit hint -> calls ledClear once & visionPause(false)
+    rerender({ ...opts, showHint: false, hintCoords: [7, 11] });
+    await flush();
+    expect(API.visionPause).toHaveBeenLastCalledWith(false);
+    expect(LedAPI.clear).toHaveBeenCalledTimes(1);
+  });
 });

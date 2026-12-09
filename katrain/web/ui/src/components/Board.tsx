@@ -1,7 +1,7 @@
 import { drawStoneSprite, loadBoardImages, stoneImage } from './board/boardUtils';
 import { useKioskCanvasDigits } from '../kiosk/typography/useKioskCanvasDigits';
 import { getBoardStylePalette, useBoardAppearance } from './board/stoneAppearance';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { type GameState, type HintMove } from '../api';
 import { useTranslation } from '../hooks/useTranslation';
 import { resolveBoardIntersectionAction } from './boardInteraction';
@@ -188,9 +188,11 @@ const Board: React.FC<BoardProps> = ({
   // Hover position for ghost stone preview
   const hoverPosRef = useRef<{ x: number; y: number } | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     renderBoard();
+  }, [gameState, analysisToggles, canvasSize, engineOverlay, hintMoves, rankedCandidates, externalRulers, suppressEndResultOverlay, imagesReady, assetsVersion, boardStyle, stoneStyle, previewMove, interactionDisabled, digitFont]);
 
+  useEffect(() => {
     // Only run animation when pulsing hints are visible (~10fps is enough for pulse)
     const needsAnimation = (hintMoves && hintMoves.length > 0) || (analysisToggles.hints && gameState?.analysis?.moves?.length > 0);
     if (needsAnimation) {

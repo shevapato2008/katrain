@@ -27,6 +27,7 @@ interface UseGameSessionOptions {
     token?: string;  // Auth token for multiplayer games
     centralRoom?: boolean;  // Kiosk box room: a 503 or WS 1013 means the central mirror is unavailable
     deferMoveSoundUntilPaint?: boolean;  // Kiosk: wait for the visible canvas to acknowledge the node
+    paintSoundFrames?: 1 | 2;  // Number of animation frames to wait after canvas draw (1 when drawn in useLayoutEffect)
     onGameEnd?: (data: GameEndData) => void;  // Callback when game ends
     onCountRequest?: (data: CountRequestData) => void;  // Callback for count request (HvH)
     onCountRejected?: () => void;  // Callback when count request is rejected
@@ -36,7 +37,7 @@ interface UseGameSessionOptions {
 type QueuedSound = { sound: string; afterNodeId: number };
 
 export const useGameSession = (options: UseGameSessionOptions = {}) => {
-    const { token, centralRoom = false, deferMoveSoundUntilPaint = false, onGameEnd, onCountRequest, onCountRejected, onCountTimeout } = options;
+    const { token, centralRoom = false, deferMoveSoundUntilPaint = false, paintSoundFrames = 2, onGameEnd, onCountRequest, onCountRejected, onCountTimeout } = options;
     const [sessionId, commitSessionId] = useState<string | null>(null);
     const [gameState, commitGameState] = useState<GameState | null>(null);
     const sessionIdRef = useRef<string | null>(null);
@@ -104,6 +105,7 @@ export const useGameSession = (options: UseGameSessionOptions = {}) => {
     const soundQueueRef = useRef<QueuedSound[]>([]);
     const committedNodeRef = useRef<number | null>(null);
     const paintedNodeRef = useRef<number | null>(null);
+    const paintedTargetRef = useRef<{ gameId: string | null; nodeId: number } | null>(null);
     const committedGameRef = useRef<string | null>(null);
     const soundRafRef = useRef<number[]>([]);
 
@@ -127,6 +129,7 @@ export const useGameSession = (options: UseGameSessionOptions = {}) => {
     const clearQueuedSounds = useCallback(() => {
         soundQueueRef.current = [];
         paintedNodeRef.current = null;
+        paintedTargetRef.current = null;
         soundRafRef.current.forEach(id => cancelAnimationFrame(id));
         soundRafRef.current = [];
     }, []);
@@ -157,9 +160,12 @@ export const useGameSession = (options: UseGameSessionOptions = {}) => {
 
         const firstRaf = requestAnimationFrame(() => {
             soundRafRef.current = soundRafRef.current.filter(id => id !== firstRaf);
+            if (paintSoundFrames === 1) {
+                finishPlayback();
+                return;
+            }
             // Board acknowledges drawImage completion, not screen presentation.
-            // RAF runs before paint, so even that acknowledgement needs two frames:
-            // the first gives the browser a chance to present the new stone.
+            // RAF runs before paint, so 2-frame mode gives the browser a second frame.
             const secondRaf = requestAnimationFrame(() => {
                 soundRafRef.current = soundRafRef.current.filter(id => id !== secondRaf);
                 finishPlayback();
@@ -167,23 +173,40 @@ export const useGameSession = (options: UseGameSessionOptions = {}) => {
             soundRafRef.current.push(secondRaf);
         });
         soundRafRef.current.push(firstRaf);
-    }, [deferMoveSoundUntilPaint, playSound]);
+    }, [deferMoveSoundUntilPaint, paintSoundFrames, playSound]);
 
     const acknowledgePaintedNode = useCallback((nodeId: number) => {
-        if (nodeId !== committedNodeRef.current) return;
-        paintedNodeRef.current = nodeId;
-        flushQueuedSounds();
+        const activeGameId = gameStateRef.current?.game_id ?? committedGameRef.current;
+        const activeNodeId = gameStateRef.current?.current_node_id ?? committedNodeRef.current;
+        if (nodeId !== committedNodeRef.current && nodeId !== activeNodeId) return;
+        paintedTargetRef.current = { gameId: activeGameId, nodeId };
+        if (nodeId === committedNodeRef.current) {
+            paintedNodeRef.current = nodeId;
+            flushQueuedSounds();
+        }
     }, [flushQueuedSounds]);
 
     useLayoutEffect(() => {
         const committedGame = gameState?.game_id ?? null;
         if (committedGameRef.current !== null && committedGameRef.current !== committedGame) {
+            const preservedPaint = paintedTargetRef.current?.gameId === committedGame ? paintedTargetRef.current : null;
             clearQueuedSounds();
+            paintedTargetRef.current = preservedPaint;
+            paintedNodeRef.current = preservedPaint ? preservedPaint.nodeId : null;
         }
         committedGameRef.current = committedGame;
         const committedNode = gameState?.current_node_id ?? null;
         if (committedNodeRef.current !== committedNode) {
-            paintedNodeRef.current = null;
+            if (
+                committedNode !== null &&
+                paintedTargetRef.current?.gameId === committedGame &&
+                paintedTargetRef.current?.nodeId === committedNode
+            ) {
+                paintedNodeRef.current = committedNode;
+            } else {
+                paintedNodeRef.current = null;
+                paintedTargetRef.current = null;
+            }
         }
         committedNodeRef.current = committedNode;
         flushQueuedSounds();

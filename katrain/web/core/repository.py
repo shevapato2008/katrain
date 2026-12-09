@@ -234,20 +234,29 @@ class RepositoryDispatcher:
             except (httpx.ConnectError, httpx.TimeoutException, httpx.HTTPStatusError) as e:
                 logger.warning("tsumego_update_progress remote failed, falling back to local: %s", e)
         # Offline or remote failed — write locally + enqueue for later sync
-        result = self._local_tsumego_progress_repo.upsert(user_id, problem_id, data)
-        if self._sync_enqueue:
-            self._sync_enqueue(
-                operation="update_tsumego_progress",
-                endpoint=f"/api/v1/tsumego/progress/{problem_id}",
-                method="POST",
-                payload=data,
-                user_id=str(user_id),
-                coalesce_on_endpoint=True,  # per-problem dedup (endpoint contains problem_id)
-            )
-        return result
+        from katrain.web.core.db import run_sync_db
+
+        def _write_local_progress():
+            res = self._local_tsumego_progress_repo.upsert(user_id, problem_id, data)
+            if self._sync_enqueue:
+                self._sync_enqueue(
+                    operation="update_tsumego_progress",
+                    endpoint=f"/api/v1/tsumego/progress/{problem_id}",
+                    method="POST",
+                    payload=data,
+                    user_id=str(user_id),
+                    coalesce_on_endpoint=True,  # per-problem dedup (endpoint contains problem_id)
+                )
+            return res
+
+        return await run_sync_db(_write_local_progress, target=self._local_tsumego_progress_repo)
 
     async def tsumego_get_progress_local(self, user_id: int) -> Dict:
-        return self._local_tsumego_progress_repo.list(user_id)
+        from katrain.web.core.db import run_sync_db
+
+        return await run_sync_db(
+            self._local_tsumego_progress_repo.list, user_id, target=self._local_tsumego_progress_repo
+        )
 
     # ── Kifu (online-only: offline / cloud failure = 503, never an empty library) ──
     #
@@ -269,7 +278,9 @@ class RepositoryDispatcher:
         )
 
     async def kifu_get_analysis(self, album_id):
-        return await self._remote_only(lambda: self.remote_kifu.get_analysis(album_id), "Remote kifu service unavailable")
+        return await self._remote_only(
+            lambda: self.remote_kifu.get_analysis(album_id), "Remote kifu service unavailable"
+        )
 
     # ── User Games (online→remote, offline→local+sync) ──
 
@@ -288,23 +299,28 @@ class RepositoryDispatcher:
         elif self.is_online:
             logger.info("user_games_create: cloud session is user %s, keeping user %s's game local", bound, user_id)
         # Offline, remote failed, or another user's cloud session is active.
-        result = self._local_user_game_repo.create(
-            user_id=user_id,
-            sgf_content=data.get("sgf_content", ""),
-            source=data.get("source", "play_ai"),
-            game_id=data.get("id"),
-            **{k: v for k, v in data.items() if k not in ("sgf_content", "source", "id")},
-        )
-        # Enqueue for later sync
-        if self._sync_enqueue:
-            self._sync_enqueue(
-                operation="create_user_game",
-                endpoint="/api/v1/user-games/",
-                method="POST",
-                payload=data,
-                user_id=str(user_id),
+        from katrain.web.core.db import run_sync_db
+
+        def _write_local_game():
+            res = self._local_user_game_repo.create(
+                user_id=user_id,
+                sgf_content=data.get("sgf_content", ""),
+                source=data.get("source", "play_ai"),
+                game_id=data.get("id"),
+                **{k: v for k, v in data.items() if k not in ("sgf_content", "source", "id")},
             )
-        return result
+            # Enqueue for later sync
+            if self._sync_enqueue:
+                self._sync_enqueue(
+                    operation="create_user_game",
+                    endpoint="/api/v1/user-games/",
+                    method="POST",
+                    payload=data,
+                    user_id=str(user_id),
+                )
+            return res
+
+        return await run_sync_db(_write_local_game, target=self._local_user_game_repo)
 
     async def user_games_list(self, user_id: int, **params) -> Dict:
         """列表带上 `authority` —— **这个数是谁数的**。
@@ -322,7 +338,11 @@ class RepositoryDispatcher:
                 return remote
             except (httpx.ConnectError, httpx.TimeoutException, httpx.HTTPStatusError) as e:
                 logger.warning("user_games_list remote failed, falling back to local: %s", e)
-        local = self._local_user_game_repo.list(user_id=user_id, **params)
+        from katrain.web.core.db import run_sync_db
+
+        local = await run_sync_db(
+            self._local_user_game_repo.list, user_id=user_id, target=self._local_user_game_repo, **params
+        )
         return {**local, "authority": "local_cache"} if isinstance(local, dict) else local
 
     async def user_games_get(self, game_id: str, user_id: int):
@@ -331,7 +351,9 @@ class RepositoryDispatcher:
                 return await self.remote_user_games.get_game(game_id)
             except (httpx.ConnectError, httpx.TimeoutException, httpx.HTTPStatusError) as e:
                 logger.warning("user_games_get remote failed, falling back to local: %s", e)
-        return self._local_user_game_repo.get(game_id, user_id)
+        from katrain.web.core.db import run_sync_db
+
+        return await run_sync_db(self._local_user_game_repo.get, game_id, user_id, target=self._local_user_game_repo)
 
     # ── Growth (跨设备的总数在云端;拿不到就退回本机缓存,**并说清是缓存**) ──
 
@@ -436,8 +458,16 @@ class RepositoryDispatcher:
             raise
 
     async def user_games_delete(self, game_id: str, user_id: int):
+        from katrain.web.core.db import run_sync_db
+
         result = await self._remote_only(lambda: self._remote_client.delete_user_game(game_id))
-        self._local_user_game_repo.delete(game_id, user_id, remote_confirmed=True)
+        await run_sync_db(
+            self._local_user_game_repo.delete,
+            game_id,
+            user_id,
+            remote_confirmed=True,
+            target=self._local_user_game_repo,
+        )
         return result
 
     # Membership writes never touch local balances or the offline sync queue.

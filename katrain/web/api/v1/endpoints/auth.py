@@ -137,7 +137,9 @@ async def get_user_from_token(token: str, repo: Any, box_sso: Any = None) -> Use
     except JWTError:
         raise credentials_exception
 
-    user_dict = repo.get_user_by_username(username)
+    from katrain.web.core.db import run_sync_db
+
+    user_dict = await run_sync_db(repo.get_user_by_username, username, target=repo)
     if user_dict is None:
         raise credentials_exception
     return User(**user_dict)
@@ -332,14 +334,20 @@ async def _require_bridge(request: Request, body, operation: str) -> tuple[Any, 
     client_host = request.client.host if request.client else None
     if settings.KATRAIN_IDENTITY_GO_SOCKET:
         from katrain.web.core.identity_go_client import verify_go_operation, IdentityGoUnavailable
+
         payload = await request.json()
-        if (client_host not in {"127.0.0.1", "::1"} or request.headers.get(BRIDGE_KEY_HEADER)
-                or set(payload) != {"generation", "operation_id"} or type(payload.get("generation")) is not int
-                or type(payload.get("operation_id")) is not str):
+        if (
+            client_host not in {"127.0.0.1", "::1"}
+            or request.headers.get(BRIDGE_KEY_HEADER)
+            or set(payload) != {"generation", "operation_id"}
+            or type(payload.get("generation")) is not int
+            or type(payload.get("operation_id")) is not str
+        ):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
         try:
-            approved = await verify_go_operation(settings.KATRAIN_IDENTITY_GO_SOCKET, body.operation_id,
-                                                 operation, body.generation)
+            approved = await verify_go_operation(
+                settings.KATRAIN_IDENTITY_GO_SOCKET, body.operation_id, operation, body.generation
+            )
         except IdentityGoUnavailable:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden") from None
         return state, approved
@@ -369,7 +377,11 @@ async def box_sso_bootstrap(request: Request, body: BoxBootstrapRequest) -> Any:
     if approved is not None:
         body.username = approved["username"]
         body.public_username = approved.get("public_username")
-    if not body.username or not body.username.strip() or (approved is None and (not body.remote_access_token or not body.remote_refresh_token)):
+    if (
+        not body.username
+        or not body.username.strip()
+        or (approved is None and (not body.remote_access_token or not body.remote_refresh_token))
+    ):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid bootstrap payload")
     _reject_generation_regress(state, body.generation)
     remote_client = getattr(request.app.state, "remote_client", None)

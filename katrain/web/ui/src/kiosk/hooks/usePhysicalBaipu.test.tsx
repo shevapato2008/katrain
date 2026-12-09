@@ -349,4 +349,325 @@ describe('physical transaction IO', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(20); });
     expect(ledClear).toHaveBeenCalledTimes(1);
   });
+  it('fires onMatched synchronously even while MOVE_PENDING LedAPI.clear is stalled', async () => {
+    const opts = base();
+    const { rerender } = renderHook(p => usePhysicalBaipu(p), { initialProps: opts });
+    await settle();
+    const id = setupId();
+
+    rerender({ ...opts, syncEvents: [ev(0, 'setup_complete', { setup_id: id })] });
+    await settle();
+
+    let finishClear!: (v: { connected: boolean }) => void;
+    ledClear.mockImplementationOnce(() => new Promise((r) => { finishClear = r; }));
+    ledClear.mockClear();
+
+    rerender({ ...opts, syncEvents: [ev(0, 'setup_complete', { setup_id: id }), ev(1, 'move_pending', { row: 1, col: 1 })] });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(ledClear).toHaveBeenCalledTimes(1);
+
+    // Emit move_confirmed BEFORE LedAPI.clear resolves -> onMatched must fire synchronously!
+    rerender({
+      ...opts,
+      syncEvents: [
+        ev(0, 'setup_complete', { setup_id: id }),
+        ev(1, 'move_pending', { row: 1, col: 1 }),
+        ev(2, 'move_confirmed', { row: 1, col: 1, color: 1 }),
+      ],
+    });
+    expect(opts.onMatched).toHaveBeenCalledTimes(1);
+
+    await act(async () => { finishClear({ connected: true }); });
+    await settle();
+  });
+  it('fast-advances monitorStep and next LED synchronously via subscribeVisionEvents without waiting for React re-render or duplicate reconciliation', async () => {
+    const monitorStep = vi.fn().mockResolvedValue(undefined);
+    (API as Record<string, unknown>).visionMonitorStep = monitorStep;
+    const listeners = new Set<(event: VisionSyncEvent) => void>();
+    const subscribe = (fn: (event: VisionSyncEvent) => void) => {
+      listeners.add(fn);
+      return () => { listeners.delete(fn); };
+    };
+    const emit = (e: VisionSyncEvent) => {
+      for (const fn of Array.from(listeners)) fn(e);
+    };
+    try {
+      const step0: BaipuStep = { kind: 'move', move_index: 0, property: 'B', row: 1, col: 1, color: 'B', removed: [], board_hash: 'h0' };
+      const step1: BaipuStep = { kind: 'move', move_index: 1, property: 'W', row: 0, col: 2, color: 'W', removed: [], board_hash: 'h1' };
+      const step2: BaipuStep = { kind: 'move', move_index: 2, property: 'B', row: 2, col: 0, color: 'B', removed: [], board_hash: 'h2' };
+      const board1 = empty();
+      board1[1][1] = 1;
+      const onMatched = vi.fn(); // Intentionally does not immediately advance k!
+      const opts0: PhysicalBaipuOptions = {
+        ...base(),
+        k: 0,
+        board: empty(),
+        step: step0,
+        next: { row: 1, col: 1, color: 1 },
+        nextStep: step1,
+        subscribeVisionEvents: subscribe,
+        onMatched,
+      };
+      const { rerender, result } = renderHook(p => usePhysicalBaipu(p), { initialProps: opts0 });
+      await settle();
+      const id = setupId();
+
+      emit(ev(0, 'setup_complete', { setup_id: id }));
+      await settle();
+      expect(result.current.phase).toBe('await');
+
+      monitorStep.mockClear();
+      ledPoints.mockClear();
+      ledClear.mockClear();
+
+      // Confirm move 0 directly over subscriber -> onMatched + step1 monitorStep + step1 LED fire immediately!
+      act(() => {
+        emit(ev(1, 'move_confirmed', { row: 1, col: 1, color: 1 }));
+        // Stale duplicate confirm on the same cell is safely ignored while optimistic await is active
+        emit(ev(2, 'move_confirmed', { row: 1, col: 1, color: 1 }));
+      });
+      expect(onMatched).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(monitorStep).toHaveBeenCalledTimes(1);
+      expect(monitorStep).toHaveBeenLastCalledWith({ armed: true, expected_board: board1 });
+      expect(ledPoints).toHaveBeenCalledTimes(1);
+      expect(ledPoints).toHaveBeenLastCalledWith([{ row: 0, col: 2, color: 'white' }]);
+      expect(ledClear).not.toHaveBeenCalled();
+
+      // When React commits k: 0 -> 1 cleanly, reconciliation MUST be a zero-op (no duplicate monitorStep/ledPoints)!
+      rerender({ ...opts0, k: 1, board: board1, step: step1, next: { row: 0, col: 2, color: 2 }, nextStep: step2 });
+      await settle();
+      expect(monitorStep).toHaveBeenCalledTimes(1);
+      expect(ledPoints).toHaveBeenCalledTimes(1);
+      expect(result.current.phase).toBe('await');
+
+      // Edge case: if user pauses at the reconciled boundary, PAUSE still reconciles cleanly!
+      rerender({ ...opts0, k: 1, board: board1, step: step1, next: { row: 0, col: 2, color: 2 }, nextStep: step2, paused: true });
+      await settle();
+      expect(pause).toHaveBeenLastCalledWith(true);
+    } finally {
+      delete (API as Record<string, unknown>).visionMonitorStep;
+    }
+  });
+  it('fast-advances only after postRemoved capture setup completes and falls back when nextStep has pre_removed', async () => {
+    const monitorStep = vi.fn().mockResolvedValue(undefined);
+    (API as Record<string, unknown>).visionMonitorStep = monitorStep;
+    try {
+      const capStep0: BaipuStep = { kind: 'move', move_index: 0, property: 'B', row: 1, col: 1, color: 'B', removed: [{ row: 0, col: 1 }], board_hash: 'h0' };
+      const preStep1: BaipuStep = { kind: 'move', move_index: 1, property: 'W', row: 0, col: 1, color: 'W', pre_removed: [{ row: 0, col: 1 }], removed: [], board_hash: 'h1' };
+      const simpleStep1: BaipuStep = { kind: 'move', move_index: 1, property: 'W', row: 0, col: 2, color: 'W', removed: [], board_hash: 'h1b' };
+      const board0 = empty();
+      board0[0][1] = 2;
+      const postBoard = empty();
+      postBoard[1][1] = 1;
+
+      const onMatched = vi.fn();
+      const opts: PhysicalBaipuOptions = {
+        ...base(),
+        k: 0,
+        board: board0,
+        step: capStep0,
+        next: { row: 1, col: 1, color: 1 },
+        nextStep: simpleStep1,
+        onMatched,
+      };
+      const { rerender, result } = renderHook(p => usePhysicalBaipu(p), { initialProps: opts });
+      await settle();
+
+      rerender({ ...opts, syncEvents: [ev(0, 'setup_complete', { setup_id: setupId() })] });
+      await settle();
+      monitorStep.mockClear();
+      ledPoints.mockClear();
+
+      // Confirm capture placement -> must enter 'post' removal setup and NOT call onMatched or simpleStep1 yet
+      rerender({ ...opts, syncEvents: [ev(0, 'setup_complete', { setup_id: setupId() }), ev(1, 'move_confirmed', { row: 1, col: 1, color: 1 })] });
+      await settle();
+      expect(onMatched).not.toHaveBeenCalled();
+      expect(result.current.stage).toBe('post');
+      expect(monitorStep).not.toHaveBeenCalled();
+
+      // Complete post removal -> onMatched + simpleStep1 fast-advance immediately!
+      const postSetupId = setupId();
+      rerender({
+        ...opts,
+        syncEvents: [ev(0, 'setup_complete', { setup_id: setupId() }), ev(1, 'move_confirmed', { row: 1, col: 1, color: 1 }), ev(2, 'setup_complete', { setup_id: postSetupId })],
+      });
+      expect(onMatched).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(monitorStep).toHaveBeenCalledWith({ armed: true, expected_board: postBoard });
+      expect(ledPoints).toHaveBeenLastCalledWith([{ row: 0, col: 2, color: 'white' }]);
+
+      // If nextStep requires pre_removed, fast-advance skips and lets reconciliation enter setup('pre')
+      const onMatched2 = vi.fn();
+      const optsPre: PhysicalBaipuOptions = {
+        ...base(),
+        k: 0,
+        board: empty(),
+        step: { kind: 'move', move_index: 0, property: 'B', row: 1, col: 1, color: 'B', removed: [], board_hash: 'h0' },
+        next: { row: 1, col: 1, color: 1 },
+        nextStep: preStep1,
+        onMatched: onMatched2,
+      };
+      const r2 = renderHook(p => usePhysicalBaipu(p), { initialProps: optsPre });
+      await settle();
+      const id2 = setupId();
+      r2.rerender({ ...optsPre, syncEvents: [ev(0, 'setup_complete', { setup_id: id2 })] });
+      await settle();
+      monitorStep.mockClear();
+      r2.rerender({ ...optsPre, syncEvents: [ev(0, 'setup_complete', { setup_id: id2 }), ev(1, 'move_confirmed', { row: 1, col: 1, color: 1 })] });
+      await settle();
+      expect(onMatched2).toHaveBeenCalledTimes(1);
+      expect(r2.result.current.phase).toBe('advancing');
+      expect(monitorStep).not.toHaveBeenCalled();
+    } finally {
+      delete (API as Record<string, unknown>).visionMonitorStep;
+    }
+  });
+  it('reconciles back cleanly when fast-advance is superseded by pause or undo before cursor commit', async () => {
+    const monitorStep = vi.fn().mockResolvedValue(undefined);
+    (API as Record<string, unknown>).visionMonitorStep = monitorStep;
+    const listeners = new Set<(event: VisionSyncEvent) => void>();
+    const subscribe = (fn: (event: VisionSyncEvent) => void) => {
+      listeners.add(fn);
+      return () => { listeners.delete(fn); };
+    };
+    const emit = (e: VisionSyncEvent) => {
+      for (const fn of Array.from(listeners)) fn(e);
+    };
+    try {
+      const step0: BaipuStep = { kind: 'move', move_index: 0, property: 'B', row: 1, col: 1, color: 'B', removed: [], board_hash: 'h0' };
+      const step1: BaipuStep = { kind: 'move', move_index: 1, property: 'W', row: 0, col: 2, color: 'W', removed: [], board_hash: 'h1' };
+      const board1 = empty();
+      board1[1][1] = 1;
+      const opts0: PhysicalBaipuOptions = {
+        ...base(),
+        k: 0,
+        board: empty(),
+        step: step0,
+        next: { row: 1, col: 1, color: 1 },
+        nextStep: step1,
+        subscribeVisionEvents: subscribe,
+        onMatched: vi.fn(),
+      };
+      const { rerender, result } = renderHook(p => usePhysicalBaipu(p), { initialProps: opts0 });
+      await settle();
+      emit(ev(0, 'setup_complete', { setup_id: setupId() }));
+      await settle();
+
+      act(() => emit(ev(1, 'move_confirmed', { row: 1, col: 1, color: 1 })));
+      await settle();
+
+      // Suppose user clicked Undo/reset at k=1 back to k=0 (revision bump) -> re-enters authoritative setup!
+      rerender({ ...opts0, k: 1, board: board1, step: step1, next: { row: 0, col: 2, color: 2 }, nextStep: undefined });
+      await settle();
+      setup.mockClear();
+      rerender({ ...opts0, k: 0, revision: 1 });
+      await settle();
+      expect(setup).toHaveBeenCalledTimes(1);
+      expect(result.current.phase).toBe('setup');
+    } finally {
+      delete (API as Record<string, unknown>).visionMonitorStep;
+    }
+  });
+  it('guards against double synchronous move_confirmed before React cursor commit and drops stale queued LEDs', async () => {
+    const monitorStep = vi.fn().mockResolvedValue(undefined);
+    (API as Record<string, unknown>).visionMonitorStep = monitorStep;
+
+    const listeners = new Set<(event: VisionSyncEvent) => void>();
+    const subscribe = (fn: (event: VisionSyncEvent) => void) => {
+      listeners.add(fn);
+      return () => { listeners.delete(fn); };
+    };
+    const emit = (e: VisionSyncEvent) => {
+      for (const fn of Array.from(listeners)) fn(e);
+    };
+
+    try {
+      const step0: BaipuStep = { kind: 'move', move_index: 0, property: 'B', row: 1, col: 1, color: 'B', removed: [], board_hash: 'h0' };
+      const step1: BaipuStep = { kind: 'move', move_index: 1, property: 'W', row: 0, col: 2, color: 'W', removed: [], board_hash: 'h1' };
+      const board1 = empty();
+      board1[1][1] = 1;
+      const onMatched = vi.fn();
+      const opts: PhysicalBaipuOptions = {
+        ...base(),
+        k: 0,
+        board: empty(),
+        step: step0,
+        next: { row: 1, col: 1, color: 1 },
+        nextStep: step1,
+        subscribeVisionEvents: subscribe,
+        onMatched,
+      };
+      const { rerender } = renderHook(p => usePhysicalBaipu(p), { initialProps: opts });
+      await settle();
+      emit(ev(0, 'setup_complete', { setup_id: setupId() }));
+      await settle();
+      monitorStep.mockClear();
+      ledPoints.mockClear();
+
+      // Double synchronous move_confirmed before React commits k -> 1:
+      // 1st advances optimistically to expected_board=board1 (pre-step1 state); 2nd must NOT fast-advance again!
+      act(() => {
+        emit(ev(1, 'move_confirmed', { row: 1, col: 1, color: 1 }));
+        emit(ev(2, 'move_confirmed', { row: 0, col: 2, color: 2 }));
+      });
+      await settle();
+      expect(onMatched).toHaveBeenCalledTimes(2);
+      expect(monitorStep).toHaveBeenCalledTimes(1);
+      expect(monitorStep).toHaveBeenCalledWith({ armed: true, expected_board: board1 });
+
+      // Settle at k=1, then hang PAUSE's RPC while a newer hintKey fast-path updates LEDs:
+      // the delayed queued PAUSE LED command must NOT overwrite the newer fast-path LEDs.
+      rerender({ ...opts, k: 1, board: board1, step: step1, next: { row: 0, col: 2, color: 2 }, nextStep: undefined });
+      await settle();
+      let resolvePause: (() => void) | null = null;
+      pause.mockImplementationOnce(() => new Promise<void>(resolve => { resolvePause = resolve; }));
+
+      rerender({
+        ...opts,
+        k: 1,
+        board: board1,
+        step: step1,
+        next: { row: 0, col: 2, color: 2 },
+        nextStep: undefined,
+        paused: true,
+        hintLeds: [{ row: 1, col: 1, color: 'white' }],
+        hintBlink: false,
+      });
+      await act(async () => { await slow(15); });
+      expect(resolvePause).not.toBeNull();
+
+      rerender({
+        ...opts,
+        k: 1,
+        board: board1,
+        step: step1,
+        next: { row: 0, col: 2, color: 2 },
+        nextStep: undefined,
+        paused: true,
+        hintLeds: [{ row: 2, col: 2, color: 'black' }],
+        hintBlink: false,
+      });
+      await act(async () => { await slow(15); });
+      expect(ledPoints).toHaveBeenLastCalledWith([{ row: 2, col: 2, color: 'black' }]);
+      ledPoints.mockClear();
+      ledClear.mockClear();
+
+      await act(async () => {
+        resolvePause?.();
+        await slow(20);
+      });
+      expect(ledPoints).not.toHaveBeenCalled();
+      expect(ledClear).not.toHaveBeenCalled();
+    } finally {
+      delete (API as Record<string, unknown>).visionMonitorStep;
+    }
+  });
 });

@@ -1,9 +1,13 @@
-import { memo, useId } from 'react';
+import { memo, useEffect, useId, useMemo, useState } from 'react';
 import {
+  type BoardStylePalette,
   getBoardStylePalette,
-  getBoardTextureDataUrl,
   getBoardTextureUrl,
+  getCachedScaledBoardTextureUrl,
+  preloadScaledBoardTextureUrl,
   stoneSpriteUrl,
+  type BoardStyleId,
+  type StoneStyleId,
   useBoardAppearance,
 } from '../../components/board/stoneAppearance';
 import { boardExtent, coordToXY, lineAt, starsFor, windowViewBox, type GoWindow } from './goBoard';
@@ -154,6 +158,120 @@ export function areGoBoardPropsEqual(prev: GoBoardSvgProps, next: GoBoardSvgProp
   );
 }
 
+const GoBoardStaticGrid = memo(function GoBoardStaticGrid({
+  size,
+  gridColor,
+  starColor,
+}: {
+  size: number;
+  gridColor: string;
+  starColor: string;
+}) {
+  const lines = [];
+  for (let i = 0; i < size; i += 1) {
+    const w = i === 0 || i === size - 1 ? EDGE_W : LINE_W;
+    lines.push(
+      <line key={`h${i}`} className="ln" x1={lineAt(0, U)} y1={lineAt(i, U)} x2={lineAt(size - 1, U)} y2={lineAt(i, U)} stroke={gridColor} strokeWidth={w} />,
+      <line key={`v${i}`} className="ln" x1={lineAt(i, U)} y1={lineAt(0, U)} x2={lineAt(i, U)} y2={lineAt(size - 1, U)} stroke={gridColor} strokeWidth={w} />,
+    );
+  }
+  return (
+    <>
+      {lines}
+      {starsFor(size).map(([x, y]) => (
+        <circle key={`s${x}-${y}`} className="star" cx={lineAt(x, U)} cy={lineAt(y, U)} r={STAR_R} fill={starColor} />
+      ))}
+    </>
+  );
+});
+
+const GoBoardStone = memo(function GoBoardStone({
+  c,
+  size,
+  isBlack,
+  stoneStyle,
+}: {
+  c: string;
+  size: number;
+  isBlack: boolean;
+  stoneStyle: StoneStyleId;
+}) {
+  const { x: col, y: row } = coordToXY(c, size);
+  const x = lineAt(col, U);
+  const y = lineAt(row, U);
+  return (
+    <g data-stone={isBlack ? 'b' : 'w'} data-at={c}>
+      {!isBlack && stoneStyle === 'jade-agate' && (
+        <circle
+          cx={x + STONE_R * 0.12}
+          cy={y + STONE_R * 0.12}
+          r={STONE_R * 0.86}
+          fill="rgba(255, 243, 210, 0.25)"
+        />
+      )}
+      <image href={stoneSpriteUrl(isBlack ? 'B' : 'W', size, col, row, stoneStyle)} x={x - STONE_R} y={y - STONE_R} width={STONE_R * 2} height={STONE_R * 2} />
+    </g>
+  );
+});
+
+const BoardTextureBackground = memo(function BoardTextureBackground({
+  W,
+  uid,
+  palette,
+  boardStyle,
+  hasInkPads,
+}: {
+  W: number;
+  uid: string;
+  palette: BoardStylePalette;
+  boardStyle: BoardStyleId;
+  hasInkPads: boolean;
+}) {
+  const rawUrl = getBoardTextureUrl(boardStyle);
+  const [textureHref, setTextureHref] = useState(() => getCachedScaledBoardTextureUrl(rawUrl));
+  useEffect(() => {
+    let active = true;
+    const immediate = getCachedScaledBoardTextureUrl(rawUrl);
+    setTextureHref(immediate);
+    if (immediate === rawUrl) {
+      void preloadScaledBoardTextureUrl(rawUrl).then((resolved) => {
+        if (active && resolved !== rawUrl) setTextureHref(resolved);
+      });
+    }
+    return () => { active = false; };
+  }, [rawUrl]);
+
+  if (hasInkPads) {
+    return (
+      <>
+        <defs>
+          <linearGradient id={`gw-${uid}`} x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stopColor={palette.woodFill} />
+            <stop offset="1" stopColor={palette.woodSecondary} />
+          </linearGradient>
+          <pattern id={`gr-${uid}`} patternUnits="userSpaceOnUse" x="0" y="0" width={W} height={W}>
+            <rect width={W} height={W} fill={`url(#gw-${uid})`} />
+            <image href={textureHref} x="0" y="0" width={W} height={W} preserveAspectRatio="none" />
+          </pattern>
+        </defs>
+        <rect width={W} height={W} fill={`url(#gr-${uid})`} />
+      </>
+    );
+  }
+  return (
+    <>
+      <defs>
+        <linearGradient id={`gw-${uid}`} x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stopColor={palette.woodFill} />
+          <stop offset="1" stopColor={palette.woodSecondary} />
+        </linearGradient>
+      </defs>
+      <rect width={W} height={W} fill={`url(#gw-${uid})`} />
+      <image href={textureHref} x="0" y="0" width={W} height={W} preserveAspectRatio="none" />
+    </>
+  );
+});
+
 function GoBoardSvgImpl({
   size = 19, black = [], white = [], last, ghost = [], ghostFor, pending, atari = [], remove = [], hint = [], muted = false, label,
   numbers, letters, shapes, highlights = [], window: win,
@@ -167,36 +285,10 @@ function GoBoardSvgImpl({
     return { x: lineAt(x, U), y: lineAt(y, U) };
   };
 
-  const lines = [];
-  for (let i = 0; i < size; i += 1) {
-    const w = i === 0 || i === size - 1 ? EDGE_W : LINE_W;
-    lines.push(
-      <line key={`h${i}`} className="ln" x1={lineAt(0, U)} y1={lineAt(i, U)} x2={lineAt(size - 1, U)} y2={lineAt(i, U)} stroke={palette.gridColor} strokeWidth={w} />,
-      <line key={`v${i}`} className="ln" x1={lineAt(i, U)} y1={lineAt(0, U)} x2={lineAt(i, U)} y2={lineAt(size - 1, U)} stroke={palette.gridColor} strokeWidth={w} />,
-    );
-  }
-
-  const stone = (c: string, isBlack: boolean) => {
-    const p = P(c);
-    const { x: col, y: row } = coordToXY(c, size);
-    return (
-      // `data-stone` / `data-at`:**给测试和几何闸用的把手**。子是绘制的图片,DOM 上问不出
-      // 「Q16 上有没有黑子」—— 没有把手就只能去数 circle,而数出来的数字换个装饰就变。
-      <g key={`${isBlack ? 'b' : 'w'}${c}`} data-stone={isBlack ? 'b' : 'w'} data-at={c}>
-        {!isBlack && stoneStyle === 'jade-agate' && (
-          <circle
-            cx={p.x + STONE_R * 0.12}
-            cy={p.y + STONE_R * 0.12}
-            r={STONE_R * 0.86}
-            fill="rgba(255, 243, 210, 0.25)"
-          />
-        )}
-        <image href={stoneSpriteUrl(isBlack ? 'B' : 'W', size, col, row, stoneStyle)} x={p.x - STONE_R} y={p.y - STONE_R} width={STONE_R * 2} height={STONE_R * 2} />
-      </g>
-    );
-  };
-
-  const blackSet = new Set(black);
+  const hasInkPads = Boolean(
+    (shapes && Object.keys(shapes).length > 0) || (letters && Object.keys(letters).length > 0),
+  );
+  const blackSet = useMemo(() => new Set(black), [black]);
   /** 子上的号和三角取**对比色**:黑子上白、白子上深。空点上的字/记号走墨色。 */
   const onBlack = (c: string) => blackSet.has(c);
 
@@ -214,35 +306,17 @@ function GoBoardSvgImpl({
       aria-label={label}
       aria-hidden={label ? undefined : true}
     >
-      <defs>
-        <linearGradient id={`gw-${uid}`} x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stopColor={palette.woodFill} />
-          <stop offset="1" stopColor={palette.woodSecondary} />
-        </linearGradient>
-        {/* 落子区的面 —— 见文件头 ③。`gr-` 这个名字不改:底下那个空点垫圆(`inkPad`)
-            也取它,垫圆和盘面**必须是同一块面**,否则字底下会露出一枚色块。
-            `patternUnits="userSpaceOnUse"` + 铺满全盘:只看一角的教程图(`window`)
-            取到的是那一角对应的那块木纹,而不是把整张图塞进一角。 */}
-        <pattern id={`gr-${uid}`} patternUnits="userSpaceOnUse" x="0" y="0" width={W} height={W}>
-          <rect width={W} height={W} fill={`url(#gw-${uid})`} />
-          <image href={getBoardTextureDataUrl(boardStyle)} x="0" y="0" width={W} height={W} preserveAspectRatio="none" />
-          <image href={getBoardTextureUrl(boardStyle)} x="0" y="0" width={W} height={W} preserveAspectRatio="none" />
-        </pattern>
-      </defs>
-      <rect width={W} height={W} fill={`url(#gr-${uid})`} />
-      {lines}
-      {starsFor(size).map(([x, y]) => (
-        <circle key={`s${x}-${y}`} className="star" cx={lineAt(x, U)} cy={lineAt(y, U)} r={STAR_R} fill={palette.starColor} />
-      ))}
+      <BoardTextureBackground W={W} uid={uid} palette={palette} boardStyle={boardStyle} hasInkPads={hasInkPads} />
+      <GoBoardStaticGrid size={size} gridColor={palette.gridColor} starColor={palette.starColor} />
       {ghost.map((c) => {
         const p = P(c);
         // `ghost--b` / `ghost--w` 只改颜色,几何一个字不动 —— 见 `ghostFor` 那段。
         const cls = ghostFor ? `ghost ghost--${ghostFor.toLowerCase()}` : 'ghost';
         return <circle key={`g${c}`} className={cls} cx={p.x} cy={p.y} r={STONE_R * 0.62} />;
       })}
-      {black.map((c) => stone(c, true))}
-      {white.map((c) => stone(c, false))}
-      {pending && stone(pending.at, pending.color === 'B')}
+      {black.map((c) => <GoBoardStone key={`b${c}`} c={c} size={size} isBlack stoneStyle={stoneStyle} />)}
+      {white.map((c) => <GoBoardStone key={`w${c}`} c={c} size={size} isBlack={false} stoneStyle={stoneStyle} />)}
+      {pending && <GoBoardStone key={`${pending.color === 'B' ? 'b' : 'w'}${pending.at}`} c={pending.at} size={size} isBlack={pending.color === 'B'} stoneStyle={stoneStyle} />}
       {pending && (() => {
         const p = P(pending.at);
         return <circle className={`pending-ring pending-ring--${pending.color.toLowerCase()}`} cx={p.x} cy={p.y} r={STONE_R * 0.55} />;

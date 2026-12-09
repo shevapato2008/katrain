@@ -138,3 +138,19 @@ describe('GoBoardSvg memoization', () => {
     }
   });
 });
+
+describe('GoBoardSvg software rasterization path', () => {
+  it('omits SVG <pattern> tiling when no inkPads are needed, preserving texture <image>, lines, and stars', () => {
+    const { container } = render(<GoBoardSvg black={['Q16']} white={['D4']} />);
+    expect(container.querySelector('pattern')).toBeNull();
+    expect(container.querySelectorAll('defs image, svg > image')).toHaveLength(1);
+    expect(container.querySelectorAll('line.ln')).toHaveLength(38);
+    expect(container.querySelectorAll('circle.star')).toHaveLength(9);
+  });
+
+  it('keeps SVG <pattern> for inkPad matching when shapes or letters are present', () => {
+    const { container } = render(<GoBoardSvg black={['Q16']} letters={{ F5: 'A' }} />);
+    expect(container.querySelector('pattern')).not.toBeNull();
+    expect(container.querySelectorAll('circle.pad')).toHaveLength(1);
+  });
+});

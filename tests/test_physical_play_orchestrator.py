@@ -1909,3 +1909,101 @@ def test_run_direct_cancel_never_swallows_cancellation_across_timeout_and_wake_b
                     await asyncio.wait({orch._task}, timeout=0.2)
 
     asyncio.run(run())
+
+
+def test_preempting_attention_on_board_advance_does_not_emit_redundant_clear():
+    led, vision, mgr = FakeLed(), FakeVision(), FakeManager()
+    orch = PhysicalPlayOrchestrator(
+        config=PhysicalPlayConfig(tick_interval_s=10.0, attention_timeout_s=3.0, hint_blink_period_s=0.02),
+        led=led,
+        vision=vision,
+        session_manager=mgr,
+        touch_led_activity=lambda: None,
+        clock=time.monotonic,
+    )
+
+    async def run():
+        st1 = {
+            **state([["B", [3, 15], None, 1]], current_node_id=1001),
+            "players_info": {
+                "B": {"player_type": "player:human"},
+                "W": {"player_type": "player:ai"},
+            },
+        }
+        sess = FakeSessionForBind(st1)
+        orch.on_bind("s1", sess)
+        vision.detected[3][3] = BLACK
+        await asyncio.sleep(0.02)
+
+        orch.show_attention([(4, 5)], source="vision")
+        await asyncio.sleep(0.02)
+        led.calls.clear()
+
+        st2 = {
+            **state([["B", [3, 15], None, 1], ["W", [4, 15], None, 2]], current_node_id=1002),
+            "players_info": {
+                "B": {"player_type": "player:human"},
+                "W": {"player_type": "player:ai"},
+            },
+        }
+        sess.katrain._state = st2
+        orch.on_game_state(st2, source=orch.binding_source)
+        await asyncio.sleep(0.02)
+        assert ("set_points", [{"row": 3, "col": 4, "color": "white"}]) in led.calls
+        assert ("clear",) not in led.calls
+        await orch.shutdown()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "mode_fields,expected_points",
+    [
+        # AI Play
+        (
+            {
+                "game_type": "ai",
+                "players_info": {"B": {"player_type": "player:human"}, "W": {"player_type": "player:ai"}},
+            },
+            [{"row": 3, "col": 15, "color": "white"}],
+        ),
+        # Golaxy remote engine plays W while both seats are marked human
+        (
+            {
+                "game_type": "golaxy",
+                "platform_engine_color": "W",
+                "players_info": {"B": {"player_type": "player:human"}, "W": {"player_type": "player:human"}},
+            },
+            [{"row": 3, "col": 15, "color": "white"}],
+        ),
+        # PvP Online / Lobby guides opponent (W when platform_my_color is B)
+        ({"game_type": "pvp_online", "platform_my_color": "B"}, [{"row": 3, "col": 15, "color": "white"}]),
+        ({"game_type": "pvp_lobby", "platform_my_color": "B"}, [{"row": 3, "col": 15, "color": "white"}]),
+        # Free play (both human, no AI/remote) emits no placement LEDs
+        (
+            {
+                "game_type": "free",
+                "players_info": {"B": {"player_type": "player:human"}, "W": {"player_type": "player:human"}},
+            },
+            None,
+        ),
+        # PvP Local keeps LEDs off during play
+        (
+            {
+                "game_type": "pvp_local",
+                "players_info": {"B": {"player_type": "player:human"}, "W": {"player_type": "player:human"}},
+            },
+            None,
+        ),
+    ],
+)
+def test_gameplay_modes_emit_expected_guidance_across_all_modes(mode_fields, expected_points):
+    orch, led, _, _ = _orch()
+    st = {**state([["W", [15, 15], None, 1]], current_node_id=2001), **mode_fields}
+    orch.on_game_state(st)
+    orch._tick_once()
+    set_calls = [c for c in led.calls if c[0] == "set_points"]
+    if expected_points is None:
+        assert set_calls == []
+    else:
+        assert set_calls[-1] == ("set_points", expected_points)

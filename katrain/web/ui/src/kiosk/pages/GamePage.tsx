@@ -248,7 +248,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
     setCountNotice('数子请求已超时');
   }, [centralRoom]);
   const session = useGameSession({ token: token ?? undefined, centralRoom, deferMoveSoundUntilPaint: true,
-    onCountRequest, onCountRejected, onCountTimeout });
+    paintSoundFrames: 1, onCountRequest, onCountRejected, onCountTimeout });
   const paid = usePaidPlayPosition({ gameState: session.gameState, sessionId, identityKey, status, token, isGuest, engineMode });
   useEffect(() => {
     const result = session.gameEndData?.result;
@@ -469,6 +469,8 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
     physicalPlay && visionLoaded !== false ? sessionId ?? null : null,
     geometry?.completeRecalibration,
     session.gameState?.game_id,
+    true,
+    { coalesceIdleSynced: true },
   );
   const hintConfirming = physicalPlay && visionSync.latestEvent?.type === 'move_pending';
   const confirmationRef = useRef({ active: false, epoch: 0 });
@@ -642,6 +644,29 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
     visionConnectedRef.current = visionSync.connected;
   }, [visionBindingKey, visionSync.connected, visionSync.syncEvents]);
 
+  const applySyncedAcknowledgement = useCallback((event: { seq?: number; type: string; data: Record<string, unknown> }) => {
+    if (typeof event.seq === 'number') {
+      if (lastProcessedVisionSeqRef.current !== null && event.seq <= lastProcessedVisionSeqRef.current) return;
+      lastProcessedVisionSeqRef.current = event.seq;
+    }
+    const expectedNodeId = event.type === 'synced' ? event.data.expected_node_id : undefined;
+    if (typeof expectedNodeId !== 'number') return;
+    if (!acknowledgedNodeIdsRef.current.has(expectedNodeId)) {
+      acknowledgedNodeIdsRef.current.add(expectedNodeId);
+      acknowledgedNodeOrderRef.current.push(expectedNodeId);
+      while (acknowledgedNodeOrderRef.current.length > 128) {
+        const expired = acknowledgedNodeOrderRef.current.shift();
+        if (expired !== undefined) acknowledgedNodeIdsRef.current.delete(expired);
+      }
+    }
+    setAiPlacementStatus((current) => current?.nodeId === expectedNodeId ? null : current);
+  }, []);
+
+  useEffect(() => {
+    if (typeof visionSync.subscribe !== 'function') return;
+    return visionSync.subscribe(applySyncedAcknowledgement);
+  }, [visionSync.subscribe, applySyncedAcknowledgement]);
+
   useEffect(() => {
     if (visionSync.syncEvents === ignoredVisionEventsRef.current) return;
     ignoredVisionEventsRef.current = null;
@@ -651,20 +676,9 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
         && (lastProcessedVisionSeqRef.current === null || event.seq > lastProcessedVisionSeqRef.current))
       .sort((a, b) => a.seq - b.seq);
     for (const event of newEvents) {
-      lastProcessedVisionSeqRef.current = event.seq;
-      const expectedNodeId = event.type === 'synced' ? event.data.expected_node_id : undefined;
-      if (typeof expectedNodeId !== 'number') continue;
-      if (!acknowledgedNodeIdsRef.current.has(expectedNodeId)) {
-        acknowledgedNodeIdsRef.current.add(expectedNodeId);
-        acknowledgedNodeOrderRef.current.push(expectedNodeId);
-        while (acknowledgedNodeOrderRef.current.length > 128) {
-          const expired = acknowledgedNodeOrderRef.current.shift();
-          if (expired !== undefined) acknowledgedNodeIdsRef.current.delete(expired);
-        }
-      }
-      setAiPlacementStatus((current) => current?.nodeId === expectedNodeId ? null : current);
+      applySyncedAcknowledgement(event);
     }
-  }, [visionSync.syncEvents]);
+  }, [visionSync.syncEvents, applySyncedAcknowledgement]);
 
   useEffect(() => {
     if (!session.physicalReminder) return;

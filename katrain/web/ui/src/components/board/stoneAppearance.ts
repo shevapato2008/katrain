@@ -903,6 +903,56 @@ export function getBoardTextureUrl(
 }
 
 const boardTextureDataUrlCache = new Map<BoardStyleId, string>();
+const scaledBoardTextureUrlCache = new Map<string, string>();
+const pendingScaledBoardTextureLoads = new Map<string, Promise<string>>();
+const SCALED_BOARD_TEXTURE_PX = 640;
+
+/** Returns a cached downsampled board texture URL if already decoded, falling back to `url`. */
+export function getCachedScaledBoardTextureUrl(url: string): string {
+  return scaledBoardTextureUrlCache.get(url) ?? url;
+}
+
+/** Downsamples a 2k wood texture once on an offscreen canvas so SVG software rasterizers avoid per-frame 2048px decoding. */
+export function preloadScaledBoardTextureUrl(url: string): Promise<string> {
+  const hit = scaledBoardTextureUrlCache.get(url);
+  if (hit) return Promise.resolve(hit);
+  const inflight = pendingScaledBoardTextureLoads.get(url);
+  if (inflight) return inflight;
+  if (typeof window === 'undefined' || typeof Image === 'undefined' || typeof document === 'undefined') {
+    return Promise.resolve(url);
+  }
+  const task = new Promise<string>((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = Math.min(SCALED_BOARD_TEXTURE_PX, img.naturalWidth || SCALED_BOARD_TEXTURE_PX);
+        const h = Math.min(SCALED_BOARD_TEXTURE_PX, img.naturalHeight || SCALED_BOARD_TEXTURE_PX);
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, w, h);
+          const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+          if (dataUrl && dataUrl.startsWith('data:image/')) {
+            scaledBoardTextureUrlCache.set(url, dataUrl);
+            resolve(dataUrl);
+            return;
+          }
+        }
+      } catch {
+        // Keep original URL if canvas encoding is unavailable
+      }
+      resolve(url);
+    };
+    img.onerror = () => resolve(url);
+    img.src = url;
+  }).finally(() => {
+    pendingScaledBoardTextureLoads.delete(url);
+  });
+  pendingScaledBoardTextureLoads.set(url, task);
+  return task;
+}
 
 export function getBoardTextureDataUrl(
   boardStyle: BoardStyleId | string | null = getActiveBoardStyle(),

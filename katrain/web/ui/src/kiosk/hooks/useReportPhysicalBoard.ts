@@ -282,15 +282,20 @@ export function useReportPhysicalBoard(options: UseReportPhysicalBoardOptions): 
     [state.steps, state.stepIndex, boardSize],
   );
 
-  const visionSync = useVisionSync(null, undefined, undefined, state.enabled && cameraReady);
+  const visionSync = useVisionSync(null, undefined, undefined, state.enabled && cameraReady, { publishEvents: 'none' });
+  const nextStep = state.steps && state.stepIndex + 1 < state.steps.length
+    ? state.steps[state.stepIndex + 1]
+    : undefined;
   const physical = usePhysicalBaipu({
     enabled: state.enabled && cameraReady && !!state.steps,
     visionConnected: visionSync.connected,
     syncEvents: visionSync.syncEvents,
+    subscribeVisionEvents: visionSync.subscribe,
     identity: `${identity}:physical`,
     revision: state.reconcileRevision,
     k: state.stepIndex,
     step: currentStep,
+    nextStep,
     board,
     next: nextStone,
     paused,

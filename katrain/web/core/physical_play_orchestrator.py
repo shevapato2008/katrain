@@ -877,6 +877,7 @@ class PhysicalPlayOrchestrator:
         return cells
 
     def _apply_points(self, points: List[Dict]) -> None:
+        self._apply_seq = getattr(self, "_apply_seq", 0) + 1
         if points == self._last_points:
             return
         if self._led is not None:
@@ -1230,17 +1231,25 @@ class PhysicalPlayOrchestrator:
         self._attention_source = None
         restore = self._attention_restore_points
         self._attention_restore_points = []
-        # Clear violet output and its vision mask before restoring ordinary lamps.
+        # Reset cached LED state so subsequent tick replaces violet directly, falling
+        # back to an explicit clear only if the tick had nothing to apply.
         self._last_points = None
-        self._apply_points([])
         if self._session_id is None:
+            self._apply_points([])
             return
+        before_seq = getattr(self, "_apply_seq", 0)
         if self.PAUSE_REASON_AWAITING_REMOVAL in self._pause_reasons:
             self._tick_awaiting_removal()
+            if getattr(self, "_apply_seq", 0) == before_seq:
+                self._apply_points([])
         elif not self._suspended:
             self._tick_once()
+            if getattr(self, "_apply_seq", 0) == before_seq:
+                self._apply_points([])
         elif restore and self.PAUSE_REASON_GAME_OVER not in self._pause_reasons:
             self._apply_points(restore)
+        else:
+            self._apply_points([])
         self._wake()
 
     async def _blink(

@@ -1,5 +1,5 @@
 import { knownRank, presentPlayerRank } from '../utils/playerRank';
-import { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from 'react';
+import { memo, useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from 'react';
 import { useParams, useLocation } from 'react-router-dom';
 import { Button, Dialog, DialogActions, DialogContent, DialogTitle, Typography } from '@mui/material';
 
@@ -310,7 +310,7 @@ const BaipuSessionPage = ({ collect }: { collect: boolean }) => {
   const hint = useBaipuHint({ steps, k, boardSize, meta, sessionKey: sessionIdentity });
   useEffect(() => { setTrying(false); }, [sessionIdentity]);
 
-  const visionSync = useVisionSync(null);
+  const visionSync = useVisionSync(null, undefined, undefined, true, { publishEvents: 'none' });
   const nextStone: NextStone | null = useMemo(() => {
     if (!isPlaceable || !currentStep || currentStep.row == null || currentStep.col == null || !currentStep.color) return null;
     return { row: currentStep.row, col: currentStep.col, color: currentStep.color === 'B' ? 1 : 2 };
@@ -320,10 +320,12 @@ const BaipuSessionPage = ({ collect }: { collect: boolean }) => {
     enabled: camera && phase === 'guiding' && resumePrompt === null,
     visionConnected: visionSync.connected,
     syncEvents: visionSync.syncEvents,
+    subscribeVisionEvents: visionSync.subscribe,
     identity: `${identityKey ?? (isGuest ? 'guest' : 'unresolved')}:${source}`,
     revision: reconcileRevision,
     k,
     step: currentStep,
+    nextStep: steps[k + 1],
     board: visionBoard,
     next: nextStone,
     paused: trying || hint.open,
@@ -413,11 +415,12 @@ const BaipuSessionPage = ({ collect }: { collect: boolean }) => {
   }, []);
 
   // Keep complete rows and the latest placed move visible when the rail changes height.
+  const layoutMetricsRef = useRef<{ rowHeight: number; padding: number; visibleRows: number; maxHeight: string } | null>(null);
   useLayoutEffect(() => {
     const body = nowRef.current?.closest<HTMLElement>('.mvrows');
     const fold = body?.closest<HTMLElement>('.kiosk-fold');
     if (!body || !fold) return;
-    const alignRows = () => {
+    const measureAndApply = () => {
       const head = fold.querySelector<HTMLElement>('.kiosk-fold__head');
       const rowHeight = nowRef.current?.getBoundingClientRect().height ?? 0;
       const available = fold.clientHeight - (head?.offsetHeight ?? 0);
@@ -425,11 +428,18 @@ const BaipuSessionPage = ({ collect }: { collect: boolean }) => {
       const style = getComputedStyle(body);
       const padding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
       const visibleRows = Math.max(1, Math.floor((available - padding) / rowHeight));
-      body.style.maxHeight = `${visibleRows * rowHeight + padding}px`;
+      const maxHeight = `${visibleRows * rowHeight + padding}px`;
+      layoutMetricsRef.current = { rowHeight, padding, visibleRows, maxHeight };
+      if (body.style.maxHeight !== maxHeight) body.style.maxHeight = maxHeight;
       body.scrollTop = Math.max(0, (Math.floor((k - 1) / 2) - visibleRows + 1) * rowHeight);
     };
-    alignRows();
-    const observer = new ResizeObserver(alignRows);
+    const cached = layoutMetricsRef.current;
+    if (cached && body.style.maxHeight === cached.maxHeight) {
+      body.scrollTop = Math.max(0, (Math.floor((k - 1) / 2) - cached.visibleRows + 1) * cached.rowHeight);
+    } else {
+      measureAndApply();
+    }
+    const observer = new ResizeObserver(measureAndApply);
     observer.observe(fold);
     return () => observer.disconnect();
   }, [k, phase, railTab]);
@@ -1126,13 +1136,32 @@ const BaipuSessionPage = ({ collect }: { collect: boolean }) => {
   );
 };
 
-/** 着法表一行:回合号 + 黑 + 白。当前那一手高亮,并把 ref 交出去好滚到视野里。 */
-function BaipuMoveRow({ row, k, nowRef, passLabel }: {
-  row: { n: number; b: string | null; w: string | null; bAt: number; wAt: number };
+type BaipuMoveRowData = { n: number; b: string | null; w: string | null; bAt: number; wAt: number };
+
+export interface BaipuMoveRowProps {
+  row: BaipuMoveRowData;
   k: number;
   nowRef: React.MutableRefObject<HTMLSpanElement | null>;
   passLabel: string;
-}) {
+}
+
+const cellStatus = (at: number, k: number): number => {
+  if (at < 0) return 0; // empty
+  if (at === k - 1) return 3; // now
+  return at < k ? 2 : 1; // 2 = done, 1 = future
+};
+
+// eslint-disable-next-line react-refresh/only-export-components
+export function areBaipuMoveRowPropsEqual(prev: BaipuMoveRowProps, next: BaipuMoveRowProps): boolean {
+  if (prev.row !== next.row || prev.passLabel !== next.passLabel || prev.nowRef !== next.nowRef) return false;
+  return (
+    cellStatus(prev.row.bAt, prev.k) === cellStatus(next.row.bAt, next.k)
+    && cellStatus(prev.row.wAt, prev.k) === cellStatus(next.row.wAt, next.k)
+  );
+}
+
+/** 着法表一行:回合号 + 黑 + 白。当前那一手高亮,并把 ref 交出去好滚到视野里。 */
+export const BaipuMoveRow = memo(function BaipuMoveRow({ row, k, nowRef, passLabel }: BaipuMoveRowProps) {
   const cell = (label: string | null, at: number) => {
     if (at < 0) return <span className="mv" />;
     // 「已经摆过的」= 下标 < k。当前那一手(下标 k)还没摆,不算。
@@ -1151,6 +1180,6 @@ function BaipuMoveRow({ row, k, nowRef, passLabel }: {
       {cell(row.w, row.wAt)}
     </>
   );
-}
+}, areBaipuMoveRowPropsEqual);
 
 export default BaipuSessionPage;

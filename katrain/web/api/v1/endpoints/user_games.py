@@ -90,17 +90,22 @@ async def list_user_games(
     # 没有 dispatcher = 这台机器就是权威(普通服务端 / 本机跑的 web UI)。
     # `authority` 这一格的口径和 `growth/summary` 那个完全一致,三档同名 ——
     # 屏上那句「本机 N 局 / 共 N 局」靠它才说得出真话。
+    from katrain.web.core.db import run_sync_db
+
     repo = request.app.state.user_game_repo
+    local = await run_sync_db(
+        repo.list,
+        user_id=current_user.id,
+        page=page,
+        page_size=page_size,
+        category=category,
+        source=source,
+        sort=sort,
+        q=q,
+        target=repo,
+    )
     return {
-        **repo.list(
-            user_id=current_user.id,
-            page=page,
-            page_size=page_size,
-            category=category,
-            source=source,
-            sort=sort,
-            q=q,
-        ),
+        **local,
         "authority": "this_node",
     }
 
@@ -114,8 +119,10 @@ async def create_user_game(
     if game_in.game_type == "ai_ladder_ranked":
         raise HTTPException(status_code=400, detail="Ranked AI games can only be recorded by the game server")
 
+    from katrain.web.core.db import run_sync_db
+
     repo = request.app.state.user_game_repo
-    if game_in.id and repo.is_ai_ladder_game_id_reserved(game_in.id):
+    if game_in.id and await run_sync_db(repo.is_ai_ladder_game_id_reserved, game_in.id, target=repo):
         raise HTTPException(status_code=409, detail="game_id is reserved for a pending ranked AI game")
 
     # Board mode: route through dispatcher (online → remote, offline → local + sync queue)
@@ -126,7 +133,8 @@ async def create_user_game(
         )
 
     try:
-        return repo.create(
+        return await run_sync_db(
+            repo.create,
             user_id=current_user.id,
             sgf_content=game_in.sgf_content,
             source=game_in.source,
@@ -148,6 +156,7 @@ async def create_user_game(
             origin_device_id=game_in.origin_device_id,
             event=game_in.event,
             game_date=game_in.game_date,
+            target=repo,
         )
     except ProtectedReportGameError as exc:
         raise HTTPException(
@@ -175,8 +184,10 @@ async def get_user_game(
             raise HTTPException(status_code=404, detail="Game not found")
         return game
 
+    from katrain.web.core.db import run_sync_db
+
     repo = request.app.state.user_game_repo
-    game = repo.get(game_id, current_user.id)
+    game = await run_sync_db(repo.get, game_id, current_user.id, target=repo)
     if not game:
         raise HTTPException(status_code=404, detail="Game not found")
     return game
@@ -189,9 +200,12 @@ async def update_user_game(
     game_in: UserGameUpdate,
     current_user: User = Depends(require_writable_user),
 ):
+    from katrain.web.core.db import run_sync_db
+
     repo = request.app.state.user_game_repo
     try:
-        game = repo.update(
+        game = await run_sync_db(
+            repo.update,
             game_id,
             current_user.id,
             updated_at=game_in.updated_at,
@@ -201,6 +215,7 @@ async def update_user_game(
             player_white=game_in.player_white,
             result=game_in.result,
             move_count=game_in.move_count,
+            target=repo,
         )
     except ProtectedRankedGameError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -225,9 +240,11 @@ async def delete_user_game(
     if dispatcher is not None:
         return await _dispatch_remote_only(lambda: dispatcher.user_games_delete(game_id, current_user.id))
 
+    from katrain.web.core.db import run_sync_db
+
     repo = request.app.state.user_game_repo
     try:
-        deleted = repo.delete(game_id, current_user.id)
+        deleted = await run_sync_db(repo.delete, game_id, current_user.id, target=repo)
     except ActiveReportGameError as exc:
         raise HTTPException(status_code=409, detail={"code": "report_in_progress", "message": str(exc)}) from exc
     except (ProtectedLibraryGameError, ProtectedRankedGameError) as exc:
@@ -248,15 +265,19 @@ async def get_analysis(
     limit: int = 400,
     current_user: User = Depends(get_current_user),
 ):
+    from katrain.web.core.db import run_sync_db
+
     guard_user_has_no_pending_ranked_game(request.app, current_user, "saved analysis")
     # Verify ownership
     game_repo = request.app.state.user_game_repo
-    game = game_repo.get(game_id, current_user.id)
+    game = await run_sync_db(game_repo.get, game_id, current_user.id, target=game_repo)
     if not game:
         raise HTTPException(status_code=404, detail="Game not found")
 
     analysis_repo = request.app.state.user_game_analysis_repo
-    return analysis_repo.get_analysis(game_id, start_move=start_move, limit=limit)
+    return await run_sync_db(
+        analysis_repo.get_analysis, game_id, start_move=start_move, limit=limit, target=analysis_repo
+    )
 
 
 @router.get("/{game_id}/analysis/{move_number}")
@@ -266,15 +287,17 @@ async def get_move_analysis(
     move_number: int,
     current_user: User = Depends(get_current_user),
 ):
+    from katrain.web.core.db import run_sync_db
+
     guard_user_has_no_pending_ranked_game(request.app, current_user, "saved analysis")
     # Verify ownership
     game_repo = request.app.state.user_game_repo
-    game = game_repo.get(game_id, current_user.id)
+    game = await run_sync_db(game_repo.get, game_id, current_user.id, target=game_repo)
     if not game:
         raise HTTPException(status_code=404, detail="Game not found")
 
     analysis_repo = request.app.state.user_game_analysis_repo
-    record = analysis_repo.get_move_analysis(game_id, move_number)
+    record = await run_sync_db(analysis_repo.get_move_analysis, game_id, move_number, target=analysis_repo)
     if not record:
         raise HTTPException(status_code=404, detail="Analysis not found for this move")
     return record
@@ -296,10 +319,12 @@ async def save_analysis_from_session(
     current_user: User = Depends(require_writable_user),
 ):
     """Extract analysis from an active research session and persist to user_game_analysis."""
+    from katrain.web.core.db import run_sync_db
+
     guard_user_has_no_pending_ranked_game(request.app, current_user, "save session analysis")
     # Verify game ownership
     game_repo = request.app.state.user_game_repo
-    game = game_repo.get(game_id, current_user.id)
+    game = await run_sync_db(game_repo.get, game_id, current_user.id, target=game_repo)
     if not game:
         raise HTTPException(status_code=404, detail="Game not found")
 
@@ -316,34 +341,39 @@ async def save_analysis_from_session(
     with session.lock:
         analysis_data = session.katrain._do_extract_analysis()
 
-    # Persist each node's analysis
+    # Persist each node's analysis off the asyncio event loop
     analysis_repo = request.app.state.user_game_analysis_repo
-    with analysis_repo.session_factory() as db:
-        try:
+
+    def _persist_analysis() -> int:
+        with analysis_repo.session_factory() as db:
             analysis_repo.assert_generic_analysis_allowed(db, game_id)
-        except ProtectedReportAnalysisError as exc:
-            raise HTTPException(status_code=409, detail={"code": "analysis_requires_paid_report"}) from exc
-    saved_count = 0
-    for entry in analysis_data:
-        if entry.get("status") != "complete":
-            continue
-        analysis_repo.upsert(
-            game_id=game_id,
-            move_number=entry["move_number"],
-            status=entry.get("status"),
-            winrate=entry.get("winrate"),
-            score_lead=entry.get("score_lead"),
-            visits=entry.get("visits"),
-            top_moves=json.dumps(entry.get("top_moves")) if entry.get("top_moves") else None,
-            ownership=json.dumps(entry.get("ownership")) if entry.get("ownership") else None,
-            move=entry.get("move"),
-            actual_player=entry.get("actual_player"),
-            delta_score=entry.get("delta_score"),
-            delta_winrate=entry.get("delta_winrate"),
-            is_brilliant=entry.get("is_brilliant", False),
-            is_mistake=entry.get("is_mistake", False),
-            is_questionable=entry.get("is_questionable", False),
-        )
-        saved_count += 1
+        saved = 0
+        for entry in analysis_data:
+            if entry.get("status") != "complete":
+                continue
+            analysis_repo.upsert(
+                game_id=game_id,
+                move_number=entry["move_number"],
+                status=entry.get("status"),
+                winrate=entry.get("winrate"),
+                score_lead=entry.get("score_lead"),
+                visits=entry.get("visits"),
+                top_moves=json.dumps(entry.get("top_moves")) if entry.get("top_moves") else None,
+                ownership=json.dumps(entry.get("ownership")) if entry.get("ownership") else None,
+                move=entry.get("move"),
+                actual_player=entry.get("actual_player"),
+                delta_score=entry.get("delta_score"),
+                delta_winrate=entry.get("delta_winrate"),
+                is_brilliant=entry.get("is_brilliant", False),
+                is_mistake=entry.get("is_mistake", False),
+                is_questionable=entry.get("is_questionable", False),
+            )
+            saved += 1
+        return saved
+
+    try:
+        saved_count = await run_sync_db(_persist_analysis, target=analysis_repo)
+    except ProtectedReportAnalysisError as exc:
+        raise HTTPException(status_code=409, detail={"code": "analysis_requires_paid_report"}) from exc
 
     return {"game_id": game_id, "saved_moves": saved_count, "total_moves": len(analysis_data)}

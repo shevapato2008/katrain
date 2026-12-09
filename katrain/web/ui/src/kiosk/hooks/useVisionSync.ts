@@ -32,6 +32,13 @@ export interface VisionSyncEvent {
   sessionless?: boolean;
 }
 
+export interface UseVisionSyncOptions {
+  /** Whether incoming WS events trigger React state updates (`all`) or dispatch only to `subscribe()` listeners (`none`). */
+  publishEvents?: 'all' | 'none';
+  /** Skip redundant React state updates for consecutive identical `synced` frames (listeners still receive every event). */
+  coalesceIdleSynced?: boolean;
+}
+
 export interface VisionSyncState {
   syncEvents: VisionSyncEvent[];
   latestEvent: VisionSyncEvent | null;
@@ -42,6 +49,8 @@ export interface VisionSyncState {
   connected: boolean;
   bindState: 'idle' | 'preparing' | 'ready' | 'error';
   retryBind: () => Promise<boolean>;
+  /** Subscribe synchronously to incoming filtered WS events without requiring a React page re-render. */
+  subscribe: (listener: (event: VisionSyncEvent) => void) => () => void;
 }
 
 // ---- Hook ------------------------------------------------------------------
@@ -53,7 +62,15 @@ export function useVisionSync(
   onBound?: (sessionId: string) => void | Promise<void>,
   gameId?: string | number | null,
   enabled = true,
+  options?: UseVisionSyncOptions,
 ): VisionSyncState {
+  const publishEvents = options?.publishEvents ?? 'all';
+  const coalesceIdleSynced = options?.coalesceIdleSynced ?? false;
+  const publishEventsRef = useRef(publishEvents);
+  publishEventsRef.current = publishEvents;
+  const coalesceIdleSyncedRef = useRef(coalesceIdleSynced);
+  coalesceIdleSyncedRef.current = coalesceIdleSynced;
+
   const [syncEvents, setSyncEvents] = useState<VisionSyncEvent[]>([]);
   const [latestEvent, setLatestEvent] = useState<VisionSyncEvent | null>(null);
   const [setupProgress, setSetupProgress] = useState<{ matched: number; total: number; missing: Array<[number, number]>; extra: Array<[number, number, number]> } | null>(null);
@@ -67,6 +84,12 @@ export function useVisionSync(
   const previousGameRef = useRef({ sessionId, gameId });
   const retryBindRef = useRef<() => Promise<boolean>>(async () => false);
   const retryBind = useCallback(() => retryBindRef.current(), []);
+  const listenersRef = useRef(new Set<(event: VisionSyncEvent) => void>());
+  const lastPublishedEventRef = useRef<VisionSyncEvent | null>(null);
+  const subscribe = useCallback((listener: (event: VisionSyncEvent) => void) => {
+    listenersRef.current.add(listener);
+    return () => { listenersRef.current.delete(listener); };
+  }, []);
 
   const onBoundRef = useRef(onBound);
   useEffect(() => { onBoundRef.current = onBound; }, [onBound]);
@@ -84,6 +107,27 @@ export function useVisionSync(
       if (parsed.session_id && parsed.session_id !== sessionIdRef.current) return;
       if (parsed.game_id && gameIdRef.current != null && gameIdRef.current !== '' && String(parsed.game_id) !== String(gameIdRef.current)) return;
       const evt: VisionSyncEvent = { ...parsed, seq: nextSeqRef.current++ };
+
+      for (const listener of Array.from(listenersRef.current)) {
+        try {
+          listener(evt);
+        } catch (err) {
+          console.error('Vision sync listener failed', err);
+        }
+      }
+
+      if (publishEventsRef.current === 'none') return;
+
+      const prevPublished = lastPublishedEventRef.current;
+      const isDuplicateSynced = coalesceIdleSyncedRef.current
+        && evt.type === 'synced'
+        && prevPublished?.type === 'synced'
+        && (prevPublished.data?.expected_node_id ?? null) === (evt.data?.expected_node_id ?? null)
+        && (prevPublished.data?.recovery_id ?? null) === (evt.data?.recovery_id ?? null)
+        && (prevPublished.data?.ok ?? true) === (evt.data?.ok ?? true);
+      if (isDuplicateSynced) return;
+
+      lastPublishedEventRef.current = evt;
       setLatestEvent(evt);
       setSyncEvents(prev => {
         const next = [...prev, evt];
@@ -183,6 +227,7 @@ export function useVisionSync(
       if (sessionId) {
         API.visionUnbind().catch((err) => console.error('Vision unbind failed during cleanup', err));
       }
+      lastPublishedEventRef.current = null;
       setSyncEvents([]);
       setLatestEvent(null);
       setSetupProgress(null);
@@ -197,6 +242,7 @@ export function useVisionSync(
     const previous = previousGameRef.current;
     previousGameRef.current = { sessionId, gameId };
     if (sessionId && previous.sessionId === sessionId && previous.gameId !== gameId) {
+      lastPublishedEventRef.current = null;
       setLatestEvent(null);
       setSyncEvents([]);
       setSetupProgress(null);
@@ -206,5 +252,5 @@ export function useVisionSync(
     }
   }, [sessionId, gameId, enabled]);
 
-  return { syncEvents, latestEvent, setupProgress, isSetupComplete, connected, bindState, retryBind };
+  return { syncEvents, latestEvent, setupProgress, isSetupComplete, connected, bindState, retryBind, subscribe };
 }

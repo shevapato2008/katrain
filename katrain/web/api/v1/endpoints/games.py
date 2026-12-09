@@ -40,17 +40,20 @@ async def list_active_multiplayer_games(
         except PvpBoxRemoteError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+    from katrain.web.core.db import run_sync_db
+
     manager = request.app.state.session_manager
     user_repo = request.app.state.user_repo
     sessions = manager.list_active_multiplayer_sessions()
 
-    all_users = user_repo.list_users()
+    all_users = await run_sync_db(user_repo.list_users, target=user_repo)
     users_by_id = {u["id"]: u["username"] for u in all_users}
     public_names_by_id = {u["id"]: u.get("public_username") for u in all_users}
     ids = {
         user_id for s in sessions for user_id in (s.player_b_id, s.player_w_id) if user_id is not None and user_id > 0
     }
-    ranks = human_ladder_rungs(request.app.state.session_factory, ids)
+    session_factory = getattr(request.app.state, "session_factory", None)
+    ranks = await run_sync_db(human_ladder_rungs, session_factory, ids, target=session_factory)
     labels = {level.rung: level.rank_label for level in playable_rungs()}
     runtime = getattr(request.app.state, "pvp_lobby_bots", None)
     bots_by_id = {row["id"]: row for row in runtime.public_online_rows()} if runtime is not None else {}

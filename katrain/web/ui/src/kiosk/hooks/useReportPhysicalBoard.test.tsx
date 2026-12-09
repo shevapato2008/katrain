@@ -233,7 +233,7 @@ describe('useReportPhysicalBoard', () => {
     expect(result.current.statusLabel).toBeNull();
     expect(result.current.notice).toBeNull();
     expect(mockBaipuLoad).not.toHaveBeenCalled();
-    expect(mockUseVisionSync).toHaveBeenLastCalledWith(null, undefined, undefined, false);
+    expect(mockUseVisionSync).toHaveBeenLastCalledWith(null, undefined, undefined, false, { publishEvents: 'none' });
     expect(lastPhysicalOpts?.enabled).toBe(false);
 
     await act(async () => {
@@ -245,7 +245,7 @@ describe('useReportPhysicalBoard', () => {
     expect(mockBaipuLoad).toHaveBeenCalledWith({ sgf: opts.sgf });
     expect(result.current.enabled).toBe(true);
     expect(result.current.statusLabel).toBe('实体盘 · 待摆 黑 Q16');
-    expect(mockUseVisionSync).toHaveBeenLastCalledWith(null, undefined, undefined, true);
+    expect(mockUseVisionSync).toHaveBeenLastCalledWith(null, undefined, undefined, true, { publishEvents: 'none' });
     expect(lastPhysicalOpts?.enabled).toBe(true);
     expect((lastPhysicalOpts as PhysicalBaipuOptions & { hintBlink?: boolean })?.hintBlink).toBe(false);
     expect(lastPhysicalOpts?.paused).toBe(false);
@@ -585,5 +585,23 @@ describe('useReportPhysicalBoard', () => {
     expect(result.current.notice).toMatchObject({ kind: 'setup', canRelight: true });
     act(() => result.current.relight());
     expect(mockRelight).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses publishEvents: none and passes nextStep + subscribeVisionEvents to usePhysicalBaipu', async () => {
+    const mockSubscribe = vi.fn(() => () => {});
+    mockVisionSyncState = { ...mockVisionSyncState, subscribe: mockSubscribe };
+    const { result } = renderHook((p) => useReportPhysicalBoard(p), { initialProps: defaultOptions() });
+
+    await act(async () => {
+      result.current.toggle();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(mockUseVisionSync).toHaveBeenCalledWith(null, undefined, undefined, true, { publishEvents: 'none' });
+    expect(lastPhysicalOpts?.subscribeVisionEvents).toBe(mockSubscribe);
+    expect(lastPhysicalOpts?.nextStep?.row).toBe(15);
+    expect(lastPhysicalOpts?.nextStep?.col).toBe(3);
   });
 });

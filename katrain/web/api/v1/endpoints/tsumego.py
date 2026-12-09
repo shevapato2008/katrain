@@ -1,15 +1,15 @@
 """Tsumego API endpoints."""
 
+import inspect
 import logging
 from typing import Optional, List, Literal
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import func
-from sqlalchemy.orm import Session
 from pydantic import BaseModel
 
-from katrain.web.core.db import get_db
+from katrain.web.core.db import SessionLocal, get_db, run_sync_db
 from katrain.web.core.models_db import TsumegoProblem, UserTsumegoProgress
 from katrain.web.core.tsumego_progress_repo import merge_tsumego_progress
 from katrain.web.core.repository import RemoteServiceUnavailableError
@@ -120,43 +120,72 @@ def level_sort_key(level: str) -> tuple:
     return (2, 0)
 
 
+async def _run_tsumego_db(request: Request, fn):
+    override = request.app.dependency_overrides.get(get_db)
+    if override is not None:
+        raw = override()
+        if inspect.isgenerator(raw):
+            db = next(raw)
+            try:
+                result = await run_sync_db(fn, db, target=db)
+            except BaseException as exc:
+                try:
+                    raw.throw(exc)
+                except StopIteration:
+                    pass
+                raise
+            else:
+                try:
+                    next(raw)
+                except StopIteration:
+                    pass
+                return result
+            finally:
+                raw.close()
+        return await run_sync_db(fn, raw, target=raw)
+
+    def _work():
+        with SessionLocal() as db:
+            return fn(db)
+
+    return await run_sync_db(_work, target=SessionLocal)
+
+
 @router.get("/levels", response_model=List[LevelInfo])
-async def get_levels(request: Request, db: Session = Depends(get_db)):
+async def get_levels(request: Request):
     """Get all available difficulty levels with category counts."""
     # Board mode: delegate to repository dispatcher (online → remote; cloud unreachable → 503, see _board_read)
     dispatcher = getattr(request.app.state, "repository_dispatcher", None)
     if dispatcher is not None:
         return await _board_read(dispatcher.tsumego_get_levels)
 
-    rows = (
-        db.query(
-            TsumegoProblem.level,
-            TsumegoProblem.category,
-            func.count(TsumegoProblem.id),
+    def _read(db):
+        rows = (
+            db.query(
+                TsumegoProblem.level,
+                TsumegoProblem.category,
+                func.count(TsumegoProblem.id),
+            )
+            .group_by(TsumegoProblem.level, TsumegoProblem.category)
+            .all()
         )
-        .group_by(TsumegoProblem.level, TsumegoProblem.category)
-        .all()
-    )
-
-    # Aggregate into {level: {category: count}}
-    levels: dict[str, dict[str, int]] = {}
-    for level, category, count in rows:
-        levels.setdefault(level, {})[category] = count
-
-    result = []
-    for level, categories in sorted(levels.items(), key=lambda x: level_sort_key(x[0])):
-        result.append(
+        levels: dict[str, dict[str, int]] = {}
+        for level, category, count in rows:
+            levels.setdefault(level, {})[category] = count
+        return [
             LevelInfo(
                 level=level,
                 categories=categories,
                 total=sum(categories.values()),
             )
-        )
-    return result
+            for level, categories in sorted(levels.items(), key=lambda x: level_sort_key(x[0]))
+        ]
+
+    return await _run_tsumego_db(request, _read)
 
 
 @router.get("/levels/{level}/categories", response_model=List[CategoryInfo])
-async def get_categories(request: Request, level: str, db: Session = Depends(get_db)):
+async def get_categories(request: Request, level: str):
     """Get categories for a specific difficulty level."""
     # Board mode: categories are included in levels response from remote
     dispatcher = getattr(request.app.state, "repository_dispatcher", None)
@@ -172,35 +201,35 @@ async def get_categories(request: Request, level: str, db: Session = Depends(get
                 ]
         raise HTTPException(status_code=404, detail=f"Level {level} not found")
 
-    level = level.lower()
+    level_key = level.lower()
 
-    rows = (
-        db.query(
-            TsumegoProblem.category,
-            func.count(TsumegoProblem.id),
+    def _read(db):
+        rows = (
+            db.query(
+                TsumegoProblem.category,
+                func.count(TsumegoProblem.id),
+            )
+            .filter(TsumegoProblem.level == level_key)
+            .group_by(TsumegoProblem.category)
+            .all()
         )
-        .filter(TsumegoProblem.level == level)
-        .group_by(TsumegoProblem.category)
-        .all()
-    )
+        if not rows:
+            raise HTTPException(status_code=404, detail=f"Level {level_key} not found")
+        category_names = {
+            "life-death": "死活题",
+            "tesuji": "手筋题",
+            "endgame": "官子题",
+        }
+        return [
+            CategoryInfo(
+                category=cat,
+                name=category_names.get(cat, cat),
+                count=count,
+            )
+            for cat, count in rows
+        ]
 
-    if not rows:
-        raise HTTPException(status_code=404, detail=f"Level {level} not found")
-
-    category_names = {
-        "life-death": "死活题",
-        "tesuji": "手筋题",
-        "endgame": "官子题",
-    }
-
-    return [
-        CategoryInfo(
-            category=cat,
-            name=category_names.get(cat, cat),
-            count=count,
-        )
-        for cat, count in rows
-    ]
+    return await _run_tsumego_db(request, _read)
 
 
 @router.get("/levels/{level}/problems", response_model=ProblemListResponse)
@@ -209,31 +238,33 @@ async def get_all_problems(
     level: str,
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
-    db: Session = Depends(get_db),
 ):
     """Get problems for a level with pagination (slim response for list views)."""
     dispatcher = getattr(request.app.state, "repository_dispatcher", None)
     if dispatcher is not None:
         return await _board_read(lambda: dispatcher.tsumego_get_all_problems(level, page, page_size))
 
-    level = level.lower()
+    level_key = level.lower()
 
-    query = db.query(TsumegoProblem).filter(TsumegoProblem.level == level)
-    total = query.count()
+    def _read(db):
+        query = db.query(TsumegoProblem).filter(TsumegoProblem.level == level_key)
+        total = query.count()
+        if total == 0:
+            raise HTTPException(status_code=404, detail=f"Level {level_key} not found")
+        problems = (
+            query.order_by(TsumegoProblem.category, TsumegoProblem.id)
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+            .all()
+        )
+        return ProblemListResponse(
+            items=[ProblemListItem(id=p.id, category=p.category, hint=p.hint) for p in problems],
+            total=total,
+            page=page,
+            page_size=page_size,
+        )
 
-    if total == 0:
-        raise HTTPException(status_code=404, detail=f"Level {level} not found")
-
-    problems = (
-        query.order_by(TsumegoProblem.category, TsumegoProblem.id).offset((page - 1) * page_size).limit(page_size).all()
-    )
-
-    return ProblemListResponse(
-        items=[ProblemListItem(id=p.id, category=p.category, hint=p.hint) for p in problems],
-        total=total,
-        page=page,
-        page_size=page_size,
-    )
+    return await _run_tsumego_db(request, _read)
 
 
 @router.get("/levels/{level}/categories/{category}", response_model=List[ProblemSummary])
@@ -243,52 +274,50 @@ async def get_problems(
     category: str,
     offset: int = Query(0, ge=0),
     limit: int = Query(20, ge=1, le=1000),
-    db: Session = Depends(get_db),
 ):
     """Get problems for a level/category with pagination."""
     dispatcher = getattr(request.app.state, "repository_dispatcher", None)
     if dispatcher is not None:
         return await _board_read(lambda: dispatcher.tsumego_get_problems(level, category, offset, limit))
 
-    level = level.lower()
+    level_key = level.lower()
 
-    problems = (
-        db.query(TsumegoProblem)
-        .filter(TsumegoProblem.level == level, TsumegoProblem.category == category)
-        .order_by(TsumegoProblem.id)
-        .offset(offset)
-        .limit(limit)
-        .all()
-    )
-
-    if not problems and offset == 0:
-        # Check if level/category exist at all
-        exists = (
-            db.query(TsumegoProblem.id)
-            .filter(TsumegoProblem.level == level, TsumegoProblem.category == category)
-            .first()
+    def _read(db):
+        problems = (
+            db.query(TsumegoProblem)
+            .filter(TsumegoProblem.level == level_key, TsumegoProblem.category == category)
+            .order_by(TsumegoProblem.id)
+            .offset(offset)
+            .limit(limit)
+            .all()
         )
-        if not exists:
-            raise HTTPException(status_code=404, detail=f"Level {level} / category {category} not found")
+        if not problems and offset == 0:
+            exists = (
+                db.query(TsumegoProblem.id)
+                .filter(TsumegoProblem.level == level_key, TsumegoProblem.category == category)
+                .first()
+            )
+            if not exists:
+                raise HTTPException(status_code=404, detail=f"Level {level_key} / category {category} not found")
+        return [
+            ProblemSummary(
+                id=p.id,
+                level=p.level,
+                category=p.category,
+                hint=p.hint,
+                initialBlack=p.initial_black or [],
+                initialWhite=p.initial_white or [],
+            )
+            for p in problems
+        ]
 
-    return [
-        ProblemSummary(
-            id=p.id,
-            level=p.level,
-            category=p.category,
-            hint=p.hint,
-            initialBlack=p.initial_black or [],
-            initialWhite=p.initial_white or [],
-        )
-        for p in problems
-    ]
+    return await _run_tsumego_db(request, _read)
 
 
 @router.get("/problems/{problem_id}", response_model=ProblemDetail, response_model_exclude_unset=True)
 async def get_problem(
     request: Request,
     problem_id: str,
-    db: Session = Depends(get_db),
     board_variant: Optional[Literal["kiosk19"]] = None,
 ):
     """Get full problem details including SGF content."""
@@ -303,20 +332,22 @@ async def get_problem(
             return adapt_tsumego_detail(result)
         return result
 
-    problem = db.query(TsumegoProblem).filter(TsumegoProblem.id == problem_id).first()
-    if not problem:
-        raise HTTPException(status_code=404, detail=f"Problem {problem_id} not found")
+    def _read(db):
+        problem = db.query(TsumegoProblem).filter(TsumegoProblem.id == problem_id).first()
+        if not problem:
+            raise HTTPException(status_code=404, detail=f"Problem {problem_id} not found")
+        return ProblemDetail(
+            id=problem.id,
+            level=problem.level,
+            category=problem.category,
+            hint=problem.hint,
+            boardSize=problem.board_size,
+            initialBlack=problem.initial_black or [],
+            initialWhite=problem.initial_white or [],
+            sgfContent=problem.sgf_content or "",
+        )
 
-    result = ProblemDetail(
-        id=problem.id,
-        level=problem.level,
-        category=problem.category,
-        hint=problem.hint,
-        boardSize=problem.board_size,
-        initialBlack=problem.initial_black or [],
-        initialWhite=problem.initial_white or [],
-        sgfContent=problem.sgf_content or "",
-    )
+    result = await _run_tsumego_db(request, _read)
     if board_variant == "kiosk19":
         from katrain.web.content.board_variants import adapt_tsumego_detail
 
@@ -329,7 +360,6 @@ async def get_progress(
     request: Request,
     response: Response,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
 ):
     """Get current user's progress on all problems."""
     # Board mode: online → remote; offline → local SQLite cache.
@@ -356,19 +386,21 @@ async def get_progress(
         response.headers[PROGRESS_AUTHORITY_HEADER] = "cloud"
         return remote
 
-    progress_list = db.query(UserTsumegoProgress).filter(UserTsumegoProgress.user_id == current_user.id).all()
+    def _read_direct_progress(db):
+        progress_list = db.query(UserTsumegoProgress).filter(UserTsumegoProgress.user_id == current_user.id).all()
+        result = {}
+        for p in progress_list:
+            result[p.problem_id] = ProgressData(
+                problemId=p.problem_id,
+                completed=p.completed,
+                attempts=p.attempts,
+                firstCompletedAt=p.first_completed_at.isoformat() if p.first_completed_at else None,
+                lastAttemptAt=p.last_attempt_at.isoformat() if p.last_attempt_at else None,
+                lastDuration=p.last_duration,
+            )
+        return result
 
-    result = {}
-    for p in progress_list:
-        result[p.problem_id] = ProgressData(
-            problemId=p.problem_id,
-            completed=p.completed,
-            attempts=p.attempts,
-            firstCompletedAt=p.first_completed_at.isoformat() if p.first_completed_at else None,
-            lastAttemptAt=p.last_attempt_at.isoformat() if p.last_attempt_at else None,
-            lastDuration=p.last_duration,
-        )
-    return result
+    return await _run_tsumego_db(request, _read_direct_progress)
 
 
 @router.post("/progress/{problem_id}")
@@ -377,7 +409,6 @@ async def update_progress(
     problem_id: str,
     data: ProgressUpdate,
     current_user: User = Depends(require_writable_user),
-    db: Session = Depends(get_db),
 ):
     """Update user's progress on a specific problem."""
     # Board mode: online → remote; offline → local write + sync-queue enqueue
@@ -385,47 +416,48 @@ async def update_progress(
     if dispatcher is not None:
         return await dispatcher.tsumego_update_progress(current_user.id, problem_id, data.model_dump())
 
-    # Verify problem exists
-    problem = db.query(TsumegoProblem).filter(TsumegoProblem.id == problem_id).first()
-    if not problem:
-        raise HTTPException(status_code=404, detail=f"Problem {problem_id} not found")
+    payload = data.model_dump()
 
-    progress = (
-        db.query(UserTsumegoProgress)
-        .filter(UserTsumegoProgress.user_id == current_user.id, UserTsumegoProgress.problem_id == problem_id)
-        .first()
-    )
+    def _write_direct_db(db) -> dict:
+        problem = db.query(TsumegoProblem).filter(TsumegoProblem.id == problem_id).first()
+        if not problem:
+            raise HTTPException(status_code=404, detail=f"Problem {problem_id} not found")
 
-    # Field-level merge rules live in core.tsumego_progress_repo so the local
-    # offline repo and this direct-DB path stay in lockstep.
-    existing = None
-    if progress:
-        existing = {
-            "completed": progress.completed,
-            "attempts": progress.attempts,
-            "last_duration": progress.last_duration,
-            "first_completed_at": progress.first_completed_at,
-            "last_attempt_at": progress.last_attempt_at,
-        }
-    merged = merge_tsumego_progress(existing, data.model_dump())
-
-    if progress:
-        progress.completed = merged["completed"]
-        progress.attempts = merged["attempts"]
-        progress.last_duration = merged["last_duration"]
-        progress.first_completed_at = merged["first_completed_at"]
-        progress.last_attempt_at = merged["last_attempt_at"]
-    else:
-        progress = UserTsumegoProgress(
-            user_id=current_user.id,
-            problem_id=problem_id,
-            completed=merged["completed"],
-            attempts=merged["attempts"],
-            last_duration=merged["last_duration"],
-            first_completed_at=merged["first_completed_at"],
-            last_attempt_at=merged["last_attempt_at"],
+        progress = (
+            db.query(UserTsumegoProgress)
+            .filter(UserTsumegoProgress.user_id == current_user.id, UserTsumegoProgress.problem_id == problem_id)
+            .first()
         )
-        db.add(progress)
+        existing = None
+        if progress:
+            existing = {
+                "completed": progress.completed,
+                "attempts": progress.attempts,
+                "last_duration": progress.last_duration,
+                "first_completed_at": progress.first_completed_at,
+                "last_attempt_at": progress.last_attempt_at,
+            }
+        merged = merge_tsumego_progress(existing, payload)
 
-    db.commit()
-    return {"success": True}
+        if progress:
+            progress.completed = merged["completed"]
+            progress.attempts = merged["attempts"]
+            progress.last_duration = merged["last_duration"]
+            progress.first_completed_at = merged["first_completed_at"]
+            progress.last_attempt_at = merged["last_attempt_at"]
+        else:
+            progress = UserTsumegoProgress(
+                user_id=current_user.id,
+                problem_id=problem_id,
+                completed=merged["completed"],
+                attempts=merged["attempts"],
+                last_duration=merged["last_duration"],
+                first_completed_at=merged["first_completed_at"],
+                last_attempt_at=merged["last_attempt_at"],
+            )
+            db.add(progress)
+
+        db.commit()
+        return {"success": True}
+
+    return await _run_tsumego_db(request, _write_direct_db)

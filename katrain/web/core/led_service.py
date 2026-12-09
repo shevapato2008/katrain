@@ -872,6 +872,7 @@ class LedService:
 
     def _run_batch(self, batch: _Batch) -> None:
         errors: List[str] = []
+        superseded_non_strict = False
         shown_at = None
         if batch.deadline is None:
             batch.deadline = self._clock() + _STRICT_TIMEOUT
@@ -885,22 +886,26 @@ class LedService:
                 if batch.io_started:
                     self._close_serial()
                 break
+            with self._intent_lock, self._usb_lock:
+                superseded = (
+                    batch.request_revision is not None and batch.request_revision != self._reference_request_revision
+                ) or (batch.guidance_revision is not None and batch.guidance_revision != self._guidance_revision)
+            if superseded:
+                if batch.event is not None:
+                    errors.append("display request replaced")
+                else:
+                    superseded_non_strict = True
+                    log.debug("LED non-strict batch superseded cleanly")
+                break
+            if batch.generation is not None and batch.generation != self._generation:
+                errors.append("connection changed")
+                break
             # As in the open handshake, each display command needs its own
             # response. A buffered prior ACK cannot certify the final SHOW.
             # Preserve an unfinished LINK line for the existing ACK parser;
             # discarding its buffered tail would leave framing out of sync.
             if not self._link_partial_line:
                 self._drain_prewrite_input()
-            with self._intent_lock, self._usb_lock:
-                superseded = (
-                    batch.request_revision is not None and batch.request_revision != self._reference_request_revision
-                ) or (batch.guidance_revision is not None and batch.guidance_revision != self._guidance_revision)
-            if superseded:
-                errors.append("display request replaced")
-                break
-            if batch.generation is not None and batch.generation != self._generation:
-                errors.append("connection changed")
-                break
             batch.io_started = True
             ok, resp = self._send_and_ack(
                 cmd,
@@ -941,10 +946,11 @@ class LedService:
             # log line (and last_errors, also updated in _finish) is the only
             # remaining exit. MAX_ON / ERR range and friends all land here.
             log.warning("LED batch reported %d firmware error(s): %s", len(errors), "; ".join(errors[:5]))
-        if not errors and batch.guidance_revision == self._guidance_revision:
+        succeeded = not errors and not superseded_non_strict
+        if succeeded and batch.guidance_revision == self._guidance_revision:
             # A frame sent while Board A was down must be refreshed after UP.
             self._recovery_needed = self.is_board_connected() is False
-        self._finish(batch, ok=not errors, shown_at=None if errors else shown_at, errors=errors)
+        self._finish(batch, ok=succeeded, shown_at=shown_at if succeeded else None, errors=errors)
 
     def _batch_remaining(self, batch: _Batch) -> float:
         return min(batch.deadline - self._clock(), batch.real_deadline - time.monotonic())

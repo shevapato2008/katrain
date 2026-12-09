@@ -2428,3 +2428,38 @@ def test_guidance_state_updates_only_after_hardware_show_ack_and_clears_on_recov
         assert recovered_state["points"] == [{"row": 10, "col": 10, "color": "black"}]
     finally:
         service._close_serial()
+
+
+def test_non_strict_supersession_skips_drain_and_avoids_firmware_error_log(caplog):
+    svc, serial, _ = _link_service(_link_line())
+    drain_calls = 0
+    orig_drain = svc._drain_prewrite_input
+
+    def spy_drain():
+        nonlocal drain_calls
+        drain_calls += 1
+        return orig_drain()
+
+    svc._drain_prewrite_input = spy_drain
+    try:
+        svc.set_points([{"row": 3, "col": 3, "color": "black"}], strict=False)
+        first = svc._queue.get_nowait()
+        # Brightness update (or newer move lamp) supersedes batch 1 before it runs.
+        svc.set_guidance_scale(0.5)
+        second = svc._queue.get_nowait()
+
+        with caplog.at_level(logging.WARNING, logger="katrain_web"):
+            svc._run_batch(first)
+
+        assert first.result["ok"] is False
+        assert first.result["errors"] == []
+        assert svc.last_errors == []
+        assert drain_calls == 0
+        assert not any("firmware error" in rec.message for rec in caplog.records)
+
+        serial.written.clear()
+        svc._run_batch(second)
+        assert second.result["ok"] is True
+        assert any(line.startswith("SETI") for line in serial.written)
+    finally:
+        svc._close_serial()

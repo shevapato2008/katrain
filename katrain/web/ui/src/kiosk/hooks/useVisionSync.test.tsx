@@ -137,3 +137,73 @@ it('ignores vision_status and pong control frames without mutating syncEvents or
   });
   expect(result.current.latestEvent?.seq).toBe(1);
 });
+
+it('delivers events synchronously to subscribe() with zero React re-renders when publishEvents is none', async () => {
+  vi.stubGlobal('WebSocket', Socket);
+  let renders = 0;
+  const received: Array<{ seq: number; type: string }> = [];
+  const { result, unmount } = renderHook(() => {
+    renders += 1;
+    return useVisionSync(null, undefined, undefined, true, { publishEvents: 'none' });
+  });
+  await act(async () => {});
+  const unsub = result.current.subscribe((evt) => {
+    received.push({ seq: evt.seq, type: evt.type });
+  });
+  const rendersAfterMount = renders;
+
+  act(() => {
+    Socket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'synced', data: { expected_node_id: 1 } }) });
+    Socket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'move_pending', data: { row: 3, col: 3, color: 1 } }) });
+    Socket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'move_confirmed', data: { row: 3, col: 3, color: 1 } }) });
+  });
+
+  expect(received).toEqual([
+    { seq: 0, type: 'synced' },
+    { seq: 1, type: 'move_pending' },
+    { seq: 2, type: 'move_confirmed' },
+  ]);
+  expect(renders).toBe(rendersAfterMount);
+  expect(result.current.latestEvent).toBeNull();
+  expect(result.current.syncEvents).toEqual([]);
+  unsub();
+  unmount();
+});
+
+it('coalesces consecutive identical synced events when coalesceIdleSynced is enabled while still notifying subscribers', async () => {
+  vi.stubGlobal('WebSocket', Socket);
+  let renders = 0;
+  const subscribed: string[] = [];
+  const { result } = renderHook(() => {
+    renders += 1;
+    return useVisionSync('a', undefined, 'g1', true, { coalesceIdleSynced: true });
+  });
+  await act(async () => {});
+  result.current.subscribe((evt) => subscribed.push(`${evt.type}:${evt.seq}`));
+
+  act(() => {
+    Socket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'synced', data: { expected_node_id: 5 } }) });
+  });
+  const rendersAfterFirstSynced = renders;
+  expect(result.current.latestEvent?.seq).toBe(0);
+
+  act(() => {
+    Socket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'synced', data: { expected_node_id: 5 } }) });
+    Socket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'synced', data: { expected_node_id: 5 } }) });
+  });
+  expect(renders).toBe(rendersAfterFirstSynced);
+  expect(subscribed).toEqual(['synced:0', 'synced:1', 'synced:2']);
+
+  // Node advance, recovery_id change, or non-synced event resumes publishing to React state.
+  act(() => {
+    Socket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'synced', data: { expected_node_id: 5, recovery_id: 'rec-2' } }) });
+  });
+  expect(result.current.latestEvent?.seq).toBe(3);
+  expect(renders).toBe(rendersAfterFirstSynced + 1);
+
+  act(() => {
+    Socket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'synced', data: { expected_node_id: 6 } }) });
+  });
+  expect(result.current.latestEvent?.seq).toBe(4);
+  expect(renders).toBe(rendersAfterFirstSynced + 2);
+});

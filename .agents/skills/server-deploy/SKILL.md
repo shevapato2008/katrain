@@ -1,16 +1,30 @@
 ---
 name: server-deploy
 description: >
-  Rebuild and restart the production Docker services (KataGo GPU engines, KaTrain web/cron,
-  and the MinIO object-storage stack for tutorial media). Use when deploying code changes to
-  the server, restarting services after updates, bringing up/​migrating tutorial media storage,
-  or troubleshooting containers. Triggers on: deploy, 部署, restart services, rebuild docker,
-  重启服务, 重新部署, server update, 更新服务器, minio, 对象存储, 媒体存储, storage backend.
+  Use when releasing features through the 4-step integration and deployment workflow,
+  rebuilding or restarting Docker services (KataGo GPU engines, KaTrain web/cron, MinIO
+  object storage), migrating tutorial media storage, or auditing and cleaning stale
+  containers and unused old images on test/dev (home-ubuntu) or prod (ucloud-v100).
+  Triggers on: deploy, release, 4-step deploy, 四步部署, 部署, 发布, restart services,
+  rebuild docker, 重启服务, 重新部署, server update, 更新服务器, minio, 对象存储,
+  媒体存储, storage backend, old images, disk watermark, 清理旧镜像, 清理磁盘.
 ---
 
 # Server Deploy
 
-Rebuild and restart the production Docker services for KaTrain, KataGo, and tutorial media storage.
+Release, rebuild, restart, and clean up the KaTrain Docker services (KataGo, KaTrain web/cron, and MinIO tutorial media storage) across `home-ubuntu` (test/dev) and `ucloud-v100` (production).
+
+## Four-Step Integration & Release Workflow
+
+When integrating and releasing a feature or fix across environments, execute these 4 steps in order:
+
+1. **Sync & verify feature branch**: Fetch the latest `develop`, merge `develop` into the feature branch, resolve conflicts, verify the combined result (tests/build), commit, and push the feature branch.
+2. **Merge into `develop`**: Merge the verified feature branch into `develop` and push `develop`.
+3. **Update parent submodule pointer**: Advance `smartbox-software/vendor/katrain` to the published `develop` commit, then commit and push the parent repository's submodule pointer while preserving unrelated working-tree changes.
+4. **Deploy to both servers, verify, and clean up**: Deploy the integrated release to **both** `home-ubuntu` (test/dev) and `ucloud-v100` (production) following the Execution Steps below, verify service health and representative Galaxy/kiosk pages, and complete **Step 9 (stale container & old image cleanup)** on every updated server.
+
+- For RK3562 hardware (`rk3562-v2-local`), always compile `katrain.so` via `python3 scripts/build_rk3562_katrain_so.py --ref <develop-sha>` so `ccache` and `--jobs=8` are used.
+- Report published commits and the deployed version. A deployed feature branch alone is NOT a completed integration into `develop`.
 
 ## Service Architecture
 
@@ -206,16 +220,45 @@ curl -s -o /dev/null -w 'asset %{http_code}\n' -H 'Range: bytes=0-1023' \
   "http://localhost:8001/api/v1/tutorials/assets/<some/known/key>.mp4"   # expect 206
 ```
 
+### 9. Post-deploy disk, stale container & old image cleanup (REQUIRED on both test/dev and prod)
+
+Every deployment on **both `home-ubuntu` (test/dev) and `ucloud-v100` (production)** MUST finish with a stale container and unused image check/cleanup after Step 8 health checks pass. Repeated overlay/backup-container deploys lock obsolete layers in `/var/lib/containerd` and push root disk usage past Elasticsearch's 85% / 90% / 95% watermarks.
+
+1. **Inspect current disk and Docker usage** on the target server:
+   ```bash
+   df -h /
+   docker system df
+   ```
+2. **Clean stale exited backup containers** (`*-membership-backup-*`, `*-backup-*`, `*-before-*`, `*-daily-old-*`, `*-daily-shadow-*`), retaining **at most the single newest rollback backup container** per upgraded service (`web`, `cron`) and never touching any `running` container:
+   ```bash
+   # List non-running containers newest-first before removing obsolete ones
+   docker ps -a --filter "status=exited" --filter "status=created" --format "{{.CreatedAt}}\t{{.Names}}\t{{.Image}}" | sort -r
+   # Remove old exited backup containers (keep at most newest 1 rollback container per service)
+   docker rm <obsolete_exited_container_names...>
+   ```
+3. **Prune unreferenced/dangling old images and build cache**:
+   ```bash
+   docker image prune -a -f
+   docker builder prune -f
+   ```
+   > ⚠️ **NEVER run `docker volume prune`**, and **NEVER** stop or remove running containers (`katrain-*`, `katago-*`, `deploy-es-*`, Postgres, or MinIO).
+4. **Clean release staging leftovers and cap systemd journal size** once verification succeeds:
+   - Remove completed temporary staging directories in `/tmp` / `/var/tmp` created by the deployment (`cloud-release-*`, `release-*`, etc.).
+   - If `journalctl --disk-usage` exceeds `500M`, run `journalctl --vacuum-size=200M`.
+5. **Post-cleanup gate**: Verify `df -h /` stays comfortably below **75%** (safely under Elasticsearch's 85% low / 90% high disk watermarks), all running containers remain healthy, and `/api/v1/health` still returns `200`.
+
 ## Selective Deployment
 
-- **KataGo changes only**: steps 2-4
-- **KaTrain code/frontend changes only**: steps 0-1, 7-8
-- **Cron-only changes**: step 0, then `docker compose "${KATRAIN_COMPOSE_FILES[@]}" up -d --build katrain-cron`, followed by the actual collector/receiver checks above.
-- **First MinIO bring-up**: step 5, then step 6 (full migration), then recreate web/cron (step 7)
+- **KataGo changes only**: steps 2-4, then step 9 (cleanup)
+- **KaTrain code/frontend changes only**: steps 0-1, 7-9
+- **Cron-only changes**: step 0, then `docker compose "${KATRAIN_COMPOSE_FILES[@]}" up -d --build katrain-cron`, followed by the actual collector/receiver checks above and step 9 (cleanup).
+- **First MinIO bring-up**: step 5, then step 6 (full migration), then recreate web/cron (step 7), verify (step 8), and step 9 (cleanup)
 - **New tutorial assets generated** (write-through already uploads on `s3`; on `local` MinIO isn't touched): re-run step 6 to sync
-- **Flip to s3 (Stage B)**: set `MEDIA_PUBLIC_BASE_URL` + `KATRAIN_STORAGE_BACKEND=s3` in `.env`, then step 7
+- **Flip to s3 (Stage B)**: set `MEDIA_PUBLIC_BASE_URL` + `KATRAIN_STORAGE_BACKEND=s3` in `.env`, then step 7-9
 
 ## Troubleshooting
+
+- **ES `high disk watermark [90%] exceeded` / `/var/lib/containerd` bloated**: Old `Exited` deploy backup containers are pinning obsolete image layers on disk. Keep at most the newest 1 rollback container per service and run step 9 cleanup.
 
 - **Tutorial videos 404 / won't play after flipping to s3**: `KATRAIN_S3_PUBLIC_BASE_URL` not
   reachable from the browser. Either MinIO isn't exposed (jump-host route missing) or the URL is

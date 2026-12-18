@@ -200,3 +200,184 @@ def test_restart_during_inflight_does_not_corrupt_availability(server):
         assert engine.available is True  # generation guard blocked the stale write
     finally:
         engine.shutdown(finish=False)
+
+
+def _recv_http_request(conn):
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = conn.recv(4096)
+        if not chunk:
+            return buf
+        buf += chunk
+    header_bytes, body = buf.split(b"\r\n\r\n", 1)
+    content_length = 0
+    for line in header_bytes.split(b"\r\n")[1:]:
+        if line.lower().startswith(b"content-length:"):
+            content_length = int(line.split(b":", 1)[1].strip())
+            break
+    while len(body) < content_length:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        body += chunk
+    return header_bytes + b"\r\n\r\n" + body
+
+
+def test_post_json_retries_once_on_stale_keepalive_disconnect():
+    import socket
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.settimeout(5.0)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    port = srv.getsockname()[1]
+    seen_connections = 0
+    post_count = 0
+    retry_request_bytes = b""
+
+    def serve():
+        nonlocal seen_connections, post_count, retry_request_bytes
+        conn1, _ = srv.accept()
+        conn1.settimeout(5.0)
+        seen_connections += 1
+        _recv_http_request(conn1)
+        post_count += 1
+        body1 = json.dumps({"id": "q1", "moveInfos": [{"move": "D4", "visits": 1}], "rootInfo": {"visits": 1}}).encode()
+        conn1.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+            + str(len(body1)).encode()
+            + b"\r\n\r\n"
+            + body1
+        )
+        # Wait for the 2nd pooled request bytes on conn1, then drop before responding -> RemoteDisconnected
+        _recv_http_request(conn1)
+        post_count += 1
+        conn1.close()
+
+        conn2, _ = srv.accept()
+        conn2.settimeout(5.0)
+        seen_connections += 1
+        retry_request_bytes = _recv_http_request(conn2)
+        post_count += 1
+        body2 = json.dumps({"id": "q2", "moveInfos": [{"move": "Q16", "visits": 1}], "rootInfo": {"visits": 1}}).encode()
+        conn2.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+            + str(len(body2)).encode()
+            + b"\r\n\r\n"
+            + body2
+        )
+        conn2.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    engine = _make_engine(port, timeout=2.0)
+    engine._session.trust_env = False
+    try:
+        r1 = engine._post_json({"id": "q1", "moves": []})
+        assert r1["id"] == "q1"
+        r2 = engine._post_json({"id": "q2", "moves": []})
+        assert r2["id"] == "q2"
+        assert r2["moveInfos"][0]["move"] == "Q16"
+        assert seen_connections == 2
+        assert post_count == 3
+        assert engine.available is True
+        assert b"connection: close" in retry_request_bytes.lower()
+    finally:
+        engine.shutdown(finish=False)
+        srv.close()
+        t.join(timeout=2.0)
+
+
+def test_post_json_does_not_retry_http_500_or_timeout(server):
+    calls = 0
+    engine = _make_engine(server, timeout=0.2)
+    engine._session.trust_env = False
+    orig_post = engine._session.post
+
+    def counted_post(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_post(*args, **kwargs)
+
+    engine._session.post = counted_post
+    try:
+        _Handler.status = 500
+        with pytest.raises(RuntimeError, match="HTTP 500"):
+            engine._post_json({"id": "e500", "moves": []})
+        assert calls == 1
+
+        calls = 0
+        _Handler.status = 200
+        _Handler.delay = 0.8
+        with pytest.raises(Exception):
+            engine._post_json({"id": "etimeout", "moves": []})
+        assert calls == 1
+    finally:
+        engine.shutdown(finish=False)
+
+
+def test_post_json_does_not_retry_connection_refused():
+    import socket
+    import requests
+
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    unused_port = s.getsockname()[1]
+    s.close()
+
+    calls = 0
+    engine = _make_engine(unused_port, timeout=1.0)
+    engine._session.trust_env = False
+    orig_post = engine._session.post
+
+    def counted_post(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_post(*args, **kwargs)
+
+    engine._session.post = counted_post
+    try:
+        with pytest.raises(requests.exceptions.ConnectionError):
+            engine._post_json({"id": "erefused", "moves": []})
+        assert calls == 1
+    finally:
+        engine.shutdown(finish=False)
+
+
+def test_human_style_strategy_retries_once_on_transient_query_error():
+    from types import SimpleNamespace
+    from katrain.core.ai import HumanStyleStrategy
+    from katrain.core.constants import OUTPUT_INFO
+
+    calls = 0
+    logs = []
+
+    class FakeEngine:
+        has_human_model = True
+
+        def check_alive(self, exception_if_dead=False):
+            return True
+
+        def request_analysis(self, cn, callback, error_callback=None, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                error_callback({"error": "HTTP analysis request failed: RemoteDisconnected"})
+            else:
+                callback({"humanPolicy": [0.9] + [0.0] * 361, "moveInfos": [{"move": "A19"}]}, False)
+
+    node = SimpleNamespace(player="W", next_player="W")
+    game = SimpleNamespace(
+        board_size=(19, 19),
+        current_node=node,
+        engines={"W": FakeEngine()},
+        katrain=SimpleNamespace(log=lambda msg, level=None: logs.append((msg, level))),
+        manual_score=None,
+    )
+    strat = HumanStyleStrategy(game, {"human_kyu_rank": 1, "modern_style": False})
+    move, thoughts = strat.generate_move()
+    assert calls == 2
+    assert move.coords is not None
+    assert "A19" in move.gtp() or thoughts
+    assert ("[HumanStyleStrategy] Retrying failed/empty human analysis query once", OUTPUT_INFO) in logs

@@ -1,6 +1,8 @@
 import sys
+import http.client
 import requests
 from requests.adapters import HTTPAdapter
+import urllib3.exceptions
 import logging
 import copy
 import json
@@ -33,6 +35,39 @@ from katrain.core.utils import find_package_resource, json_truncate_arrays
 
 class HttpCapabilityError(ValueError):
     pass
+
+
+def _is_stale_connection_error(exc: BaseException) -> bool:
+    """Return True only when an idle pooled HTTP socket closed before a response arrived."""
+    stack = [exc]
+    seen = set()
+    stale = False
+    stale_types = (
+        http.client.RemoteDisconnected,
+        urllib3.exceptions.ProtocolError,
+        ConnectionResetError,
+        BrokenPipeError,
+    )
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, (requests.exceptions.Timeout, ConnectionRefusedError, requests.exceptions.HTTPError)):
+            return False
+        if isinstance(cur, stale_types):
+            stale = True
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        if cur.__context__ is not None:
+            stack.append(cur.__context__)
+        reason = getattr(cur, "reason", None)
+        if isinstance(reason, BaseException):
+            stack.append(reason)
+        for arg in getattr(cur, "args", ()):
+            if isinstance(arg, BaseException):
+                stack.append(arg)
+    return stale
 
 
 def _is_capability_schema_one(value):
@@ -949,7 +984,20 @@ class KataGoHttpEngine(BaseEngine):
         # cap is adequate; a true total deadline would require an extra cancellation
         # layer that plain blocking requests cannot provide.
         timeout = (min(3.05, self.http_timeout), self.http_timeout)
-        response = session.post(url, json=payload, headers=self._headers, timeout=timeout)
+        response = None
+        for attempt in range(2):
+            headers = self._headers if attempt == 0 else {**(self._headers or {}), "Connection": "close"}
+            try:
+                response = session.post(url, json=payload, headers=headers, timeout=timeout)
+                break
+            except Exception as exc:
+                if attempt == 0 and _is_stale_connection_error(exc):
+                    self.katrain.log(
+                        f"KataGo HTTP pooled connection closed before response ({exc}); retrying once on fresh connection",
+                        OUTPUT_INFO,
+                    )
+                    continue
+                raise
         if response.status_code >= 400:
             raise RuntimeError(f"HTTP {response.status_code}")
         return response.json()

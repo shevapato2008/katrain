@@ -1715,35 +1715,47 @@ class HumanStyleStrategy(AIStrategy):
         engine = self.game.engines[self.cn.player]
         self.game.katrain.log(f"[HumanStyleStrategy] Using engine for player {self.cn.player}", OUTPUT_DEBUG)
 
-        self.game.katrain.log(f"[HumanStyleStrategy] Requesting analysis with human profile settings", OUTPUT_DEBUG)
-        engine.request_analysis(
-            self.cn,
-            callback=set_analysis,
-            error_callback=set_error,
-            priority=PRIORITY_EXTRA_AI_QUERY,
-            visits=1,  # human SL move is chosen from humanPolicy (network output, search-independent); 1 visit keeps play fast
-            include_policy=True,
-            extra_settings=override_settings,
-        )
-        self.game.katrain.log(f"[HumanStyleStrategy] Analysis request sent, waiting for results", OUTPUT_DEBUG)
+        for attempt in range(2):
+            analysis = None
+            error = False
+            self.game.katrain.log(
+                f"[HumanStyleStrategy] Requesting analysis with human profile settings (attempt {attempt + 1}/2)",
+                OUTPUT_DEBUG,
+            )
+            engine.request_analysis(
+                self.cn,
+                callback=set_analysis,
+                error_callback=set_error,
+                priority=PRIORITY_EXTRA_AI_QUERY,
+                visits=1,  # human SL move is chosen from humanPolicy (network output, search-independent); 1 visit keeps play fast
+                include_policy=True,
+                extra_settings=override_settings,
+            )
+            self.game.katrain.log(f"[HumanStyleStrategy] Analysis request sent, waiting for results", OUTPUT_DEBUG)
 
-        # Wait for analysis to complete
-        wait_count = 0
-        while not (error or analysis):
-            import time
+            # Wait for analysis to complete
+            wait_count = 0
+            while not (error or analysis):
+                time.sleep(0.01)
+                wait_count += 1
+                if wait_count % 100 == 0:  # Log every 1 second
+                    self.game.katrain.log(
+                        f"[HumanStyleStrategy] Still waiting for analysis results ({wait_count/100:.1f}s)", OUTPUT_DEBUG
+                    )
+                engine.check_alive(exception_if_dead=True)
 
-            time.sleep(0.01)
-            wait_count += 1
-            if wait_count % 100 == 0:  # Log every 1 second
+            self.game.katrain.log(
+                f"[HumanStyleStrategy] Finished waiting for analysis (attempt {attempt + 1}/2), error={error}, analysis received={analysis is not None}",
+                OUTPUT_DEBUG,
+            )
+            if not error and analysis:
+                break
+            if attempt == 0:
                 self.game.katrain.log(
-                    f"[HumanStyleStrategy] Still waiting for analysis results ({wait_count/100:.1f}s)", OUTPUT_DEBUG
+                    "[HumanStyleStrategy] Retrying failed/empty human analysis query once",
+                    OUTPUT_INFO,
                 )
-            engine.check_alive(exception_if_dead=True)
-
-        self.game.katrain.log(
-            f"[HumanStyleStrategy] Finished waiting for analysis, error={error}, analysis received={analysis is not None}",
-            OUTPUT_DEBUG,
-        )
+                time.sleep(0.15)
 
         if error or not analysis:
             self.game.katrain.log(f"[HumanStyleStrategy] Analysis failed or returned empty", OUTPUT_DEBUG)

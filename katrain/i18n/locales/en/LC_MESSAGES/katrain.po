@@ -14320,7 +14320,7 @@ msgid "auth:account_label"
 msgstr "Account"
 
 msgid "auth:new_password_invalid"
-msgstr "Password must be at least 15 characters"
+msgstr "Password must be at least 6 characters with a letter and a number"
 
 msgid "auth:password_too_long"
 msgstr "Password is too long. Shorten it"
@@ -14532,3 +14532,39 @@ msgstr "Move confirmation failed. Please check the board or resample."
 
 msgid "vision:review_resample_failed"
 msgstr "Failed to resample. Please try again."
+
+msgid "auth:new_password_hint"
+msgstr "At least 6 characters, including a letter and a number"
+
+msgid "auth:forgot_password"
+msgstr "Forgot password?"
+
+msgid "auth:reset_title"
+msgstr "Reset password"
+
+msgid "auth:reset_challenge_invalid"
+msgstr "Invalid verification code or this phone cannot reset a password. Request a new code."
+
+msgid "auth:reset_submit"
+msgstr "Reset password & sign in"
+
+msgid "auth:reset_submitting"
+msgstr "Resetting…"
+
+msgid "auth:reset_success"
+msgstr "Password reset and signed in"
+
+msgid "auth:reset_back_login"
+msgstr "Back to sign in"
+
+msgid "auth:bind_banner_label"
+msgstr "Phone binding notice"
+
+msgid "auth:bind_banner_text"
+msgstr "Bind your phone for SMS sign-in and password recovery. Get 20 points on first verification."
+
+msgid "auth:bind_banner_cta"
+msgstr "Bind now"
+
+msgid "auth:bind_banner_dismiss"
+msgstr "Not now"

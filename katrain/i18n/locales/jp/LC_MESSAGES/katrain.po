@@ -13642,7 +13642,7 @@ msgid "auth:account_label"
 msgstr "アカウント"
 
 msgid "auth:new_password_invalid"
-msgstr "パスワードは15文字以上で入力してください"
+msgstr "パスワードは英字と数字を含む6文字以上で入力してください"
 
 msgid "auth:password_too_long"
 msgstr "パスワードが長すぎます。短くしてください"
@@ -13832,3 +13832,39 @@ msgstr "着手の確認に失敗しました。盤面を確認するか再認識
 
 msgid "vision:review_resample_failed"
 msgstr "再認識に失敗しました。もう一度お試しください"
+
+msgid "auth:new_password_hint"
+msgstr "英字と数字を含む6文字以上"
+
+msgid "auth:forgot_password"
+msgstr "パスワードをお忘れですか？"
+
+msgid "auth:reset_title"
+msgstr "パスワードをリセット"
+
+msgid "auth:reset_challenge_invalid"
+msgstr "認証コードが無効か、この番号ではパスワードをリセットできません。再取得してください"
+
+msgid "auth:reset_submit"
+msgstr "パスワードをリセットしてログイン"
+
+msgid "auth:reset_submitting"
+msgstr "リセット中…"
+
+msgid "auth:reset_success"
+msgstr "パスワードをリセットしてログインしました"
+
+msgid "auth:reset_back_login"
+msgstr "ログインに戻る"
+
+msgid "auth:bind_banner_label"
+msgstr "電話番号連携のお知らせ"
+
+msgid "auth:bind_banner_text"
+msgstr "電話番号を連携するとSMSログインとパスワード再設定が使えます。初回認証で20ポイント"
+
+msgid "auth:bind_banner_cta"
+msgstr "今すぐ連携"
+
+msgid "auth:bind_banner_dismiss"
+msgstr "あとで"

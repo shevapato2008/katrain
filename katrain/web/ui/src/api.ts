@@ -486,12 +486,14 @@ export interface AuthToken {
   refresh_token?: string;
   token_type: string;
 }
-export interface PhoneChallengeRequest { phone: string; purpose: 'login'; flow_id: string; }
+export interface PhoneChallengeRequest { phone: string; purpose: 'login' | 'reset'; flow_id: string; }
+export interface PhonePasswordChallengeRequest { phone: string; purpose: 'login'; flow_id: string; }
 export interface PhoneChallenge { challenge_id: string; retry_after: number; expires_in: number; delivery: 'sent' | 'unknown'; }
 export interface PhoneLoginRequest { challenge_id: string; code: string; flow_id: string; }
 export interface PhoneRegisterRequest extends PhoneLoginRequest { public_username: string; password: string; }
 export interface PhoneContinueRequest extends PhoneLoginRequest { public_username: string; current_password?: string | null; }
 export interface PhonePasswordRequest extends PhoneLoginRequest { new_password: string; }
+export interface PhoneResetPasswordRequest extends PhoneLoginRequest { new_password: string; }
 export type PhoneSignupGrantCredits = 0 | 2000 | 5000;
 export const isPhoneSignupGift = (credits: unknown): credits is Exclude<PhoneSignupGrantCredits, 0> => credits === 2000 || credits === 5000;
 export interface PhoneRegisterToken extends AuthToken { signup_grant_credits: PhoneSignupGrantCredits; }
@@ -507,7 +509,7 @@ export interface PhoneAuthErrorDetail { code: PhoneAuthErrorCode; retry_after?: 
 
 // Auth errors carry only structured classifications, never raw upstream bodies
 // (which may contain private request data).
-async function phoneAuthPost<T>(path: string, payload: PhoneChallengeRequest | PhoneLoginRequest | PhoneRegisterRequest | PhoneContinueRequest, signal?: AbortSignal): Promise<T> {
+async function phoneAuthPost<T>(path: string, payload: PhoneChallengeRequest | PhoneLoginRequest | PhoneRegisterRequest | PhoneContinueRequest | PhoneResetPasswordRequest, signal?: AbortSignal): Promise<T> {
   if (isStrictBoxKiosk) throw new ApiError(403, 'Direct login disabled', { code: 'identity_changed' });
   const response = await fetch(`/api/v1/auth/phone/${path}`, {
     method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal,
@@ -522,7 +524,7 @@ async function phoneAuthPost<T>(path: string, payload: PhoneChallengeRequest | P
 
 // Private operations use the caller's captured credential, with no mutable
 // localStorage fallback. Cookie-only sessions retain same-origin credentials.
-async function privatePhoneRequest<T>(path: string, token: string | null, signal?: AbortSignal, payload?: PhoneBindChallengeRequest | PhoneBindRequest | PhoneChallengeRequest | PhonePasswordRequest): Promise<T> {
+async function privatePhoneRequest<T>(path: string, token: string | null, signal?: AbortSignal, payload?: PhoneBindChallengeRequest | PhoneBindRequest | PhonePasswordChallengeRequest | PhonePasswordRequest): Promise<T> {
   if (isStrictBoxKiosk) throw new ApiError(403, 'Use launcher account', { code: 'bind_not_allowed' });
   const response = await fetch(`/api/v1/auth/phone/${path}`, {
     method: payload ? 'POST' : 'GET', credentials: 'same-origin', cache: 'no-store', signal,
@@ -679,8 +681,9 @@ export const API = {
   createPhoneChallenge: (payload: PhoneChallengeRequest, signal?: AbortSignal): Promise<PhoneChallenge> => phoneAuthPost('challenges', payload, signal),
   phoneLogin: (payload: PhoneLoginRequest, signal?: AbortSignal): Promise<AuthToken> => phoneAuthPost('login', payload, signal),
   phoneContinue: (payload: PhoneContinueRequest, signal?: AbortSignal): Promise<PhoneRegisterToken> => phoneAuthPost('continue', payload, signal),
+  phoneResetPassword: (payload: PhoneResetPasswordRequest, signal?: AbortSignal): Promise<AuthToken> => phoneAuthPost('reset-password', payload, signal),
   phonePassword: (payload: PhonePasswordRequest, token: string | null, signal?: AbortSignal): Promise<void> => privatePhoneRequest('password', token, signal, payload),
-  createPhonePasswordChallenge: (payload: PhoneChallengeRequest, token: string | null, signal?: AbortSignal): Promise<PhoneChallenge> => privatePhoneRequest('challenges', token, signal, payload),
+  createPhonePasswordChallenge: (payload: PhonePasswordChallengeRequest, token: string | null, signal?: AbortSignal): Promise<PhoneChallenge> => privatePhoneRequest('challenges', token, signal, payload),
   phoneRegister: (payload: PhoneRegisterRequest, signal?: AbortSignal): Promise<PhoneRegisterToken> => phoneAuthPost('register', payload, signal),
   phoneStatus: (token: string | null, signal?: AbortSignal): Promise<PhoneBindingStatus> => privatePhoneRequest('status', token, signal),
   createPhoneBindChallenge: (payload: PhoneBindChallengeRequest, token: string | null, signal?: AbortSignal): Promise<PhoneChallenge> => privatePhoneRequest('challenges', token, signal, payload),

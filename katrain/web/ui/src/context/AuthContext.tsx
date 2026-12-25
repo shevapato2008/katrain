@@ -1,5 +1,5 @@
 import { createContext, useContext, useState, useEffect, useCallback, useRef, type ReactNode } from 'react';
-import { API, ApiError, type AuthToken, type PhoneLoginRequest, type PhoneRegisterRequest, type PhoneContinueRequest, type PhoneRegisterToken } from '../api';
+import { API, ApiError, type AuthToken, type PhoneLoginRequest, type PhoneRegisterRequest, type PhoneContinueRequest, type PhoneResetPasswordRequest, type PhoneRegisterToken } from '../api';
 import { setKioskIdentity } from '../kiosk/storage/kioskActivityStorage';
 
 // Define User type matching backend response
@@ -32,6 +32,7 @@ interface AuthContextType {
     loginPhone: (request: PhoneLoginRequest, signal?: AbortSignal) => Promise<void>;
     continuePhone: (request: PhoneContinueRequest, signal?: AbortSignal) => Promise<Pick<PhoneRegisterToken, 'signup_grant_credits'>>;
     registerPhone: (request: PhoneRegisterRequest, signal?: AbortSignal) => Promise<Pick<PhoneRegisterToken, 'signup_grant_credits'>>;
+    resetPasswordPhone: (request: PhoneResetPasswordRequest, signal?: AbortSignal) => Promise<void>;
     logout: () => Promise<void>;
     token: string | null;
     // True for the shared zero-persistence `guest` account (box-SSO guest mode).
@@ -244,6 +245,10 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
         return { signup_grant_credits: candidate.signup_grant_credits };
     };
 
+    const resetPasswordPhone = async (request: PhoneResetPasswordRequest, signal?: AbortSignal) => {
+        await authenticatePhone(candidateSignal => API.phoneResetPassword(request, candidateSignal), signal);
+    };
+
     const logout = useCallback(async () => {
         invalidatePending();
         // Remove identity before awaiting network cleanup so private children unmount now.
@@ -279,7 +284,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
         <AuthContext.Provider
             value={{ user, isAuthenticated: !!user, isLoading, status, retry,
                 identityKey: user ? user.uuid ?? `${user.id}:${user.username}` : null,
-                login, loginPhone, continuePhone, registerPhone, logout, token, isGuest, isStrictBoxKiosk }}
+                login, loginPhone, continuePhone, registerPhone, resetPasswordPhone, logout, token, isGuest, isStrictBoxKiosk }}
         >
             {children}
         </AuthContext.Provider>

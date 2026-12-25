@@ -8871,7 +8871,7 @@ msgid "auth:account_label"
 msgstr "Konto"
 
 msgid "auth:new_password_invalid"
-msgstr "Das Passwort muss mindestens 15 Zeichen lang sein"
+msgstr "Das Passwort muss mindestens 6 Zeichen sowie Buchstaben und Zahlen enthalten"
 
 msgid "auth:password_too_long"
 msgstr "Das Passwort ist zu lang. Bitte kürzen"

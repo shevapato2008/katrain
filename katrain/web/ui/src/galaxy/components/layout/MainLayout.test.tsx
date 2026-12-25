@@ -6,6 +6,9 @@ import BoardPageShell from '../board/BoardPageShell';
 import MainLayout from './MainLayout';
 
 vi.mock('./GalaxyTopBar', () => ({ default: () => <header>TOP</header> }));
+vi.mock('../../../features/auth/PhoneBindBanner', () => ({
+  default: () => <div data-testid="phone-bind-banner-stub" style={{ flex: 'none' }}>BANNER</div>,
+}));
 vi.mock('./GalaxyBottomNav', () => ({
   default: () => <nav data-testid="galaxy-bottom-nav-stub">BOTTOM</nav>,
   GALAXY_BOTTOM_NAV_HEIGHT: 64,
@@ -60,6 +63,10 @@ describe('MainLayout mobile board pages', () => {
 
     const main = screen.getByTestId('galaxy-main');
     const shell = screen.getByTestId('board-page-shell');
+    const banner = screen.getByTestId('phone-bind-banner-stub');
+    expect(banner).toHaveStyle({ flex: 'none' });
+    expect(banner.parentElement?.className).toContain('galaxy-root');
+    expect(banner.nextElementSibling).toBe(main.parentElement);
 
     // 底部导航那 64px 只留一份，且留在 shell 上 —— main 不许再留一份。
     expect(main).toHaveStyle({ paddingBottom: 0 });

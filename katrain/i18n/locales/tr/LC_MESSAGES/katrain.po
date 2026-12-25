@@ -8795,7 +8795,7 @@ msgid "auth:account_label"
 msgstr "Hesap"
 
 msgid "auth:new_password_invalid"
-msgstr "Parola en az 15 karakter olmalıdır"
+msgstr "Parola en az 6 karakter olmalı ve harf ile rakam içermelidir"
 
 msgid "auth:password_too_long"
 msgstr "Parola çok uzun. Kısaltın"

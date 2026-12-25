@@ -8852,7 +8852,7 @@ msgid "auth:account_label"
 msgstr "Compte"
 
 msgid "auth:new_password_invalid"
-msgstr "Le mot de passe doit comporter au moins 15 caractères"
+msgstr "Le mot de passe doit comporter au moins 6 caractères avec une lettre et un chiffre"
 
 msgid "auth:password_too_long"
 msgstr "Le mot de passe est trop long. Raccourcissez-le"

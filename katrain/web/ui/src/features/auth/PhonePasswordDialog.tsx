@@ -18,7 +18,7 @@ const messages: Record<string, [string, string]> = {
   otp_locked: ['auth:otp_locked', '验证码错误次数过多，请稍后再试'],
   sms_unavailable: ['auth:bind_sms_unavailable', '短信服务暂不可用，请稍后重试'],
   sms_rejected: ['auth:bind_sms_rejected', '短信发送被拒绝，请稍后重试'],
-  invalid_password: ['auth:new_password_invalid', '密码至少15个字符'],
+  invalid_password: ['auth:new_password_invalid', '密码至少6位，且需同时包含字母和数字'],
   password_too_long: ['auth:password_too_long', '密码过长，请缩短'],
   phone_verification_required: ['auth:password_phone_mismatch', 'Use the phone currently linked to this account.'],
   identity_changed: ['auth:otp_identity_changed', '登录身份已变化，请重新开始'],
@@ -149,7 +149,8 @@ function PasswordForm({ onClose, kiosk }: Pick<Props, 'onClose' | 'kiosk'>) {
               {sending ? t('auth:otp_sending', '发送中…') : remaining ? t('auth:otp_retry', '{seconds}秒后重发').replace('{seconds}', String(remaining)) : t('auth:otp_send', '获取验证码')}
             </Button></Box>
           <TextField fullWidth type="password" autoComplete="new-password" label={t('auth:password_new', 'New password')} value={password}
-            onChange={event => { retire(); setPassword(event.target.value); setError(''); }} error={error === 'invalid_password' || error === 'password_too_long'} />
+            onChange={event => { retire(); setPassword(event.target.value); setError(''); }} error={error === 'invalid_password' || error === 'password_too_long'}
+            helperText={t('auth:new_password_hint', '至少6位，且同时包含字母和数字')} />
           {message && <Alert severity="error">{t(...message)}</Alert>}
           {challenge && !error && <Typography variant="body2" color="text.secondary" role="status">
             {expired ? t('auth:otp_challenge_expired', '验证码已过期，请重新获取') : challenge.delivery === 'unknown' ? t('auth:otp_unknown', '发送状态未确认；若收到验证码仍可验证。请等待冷却结束后再决定是否重发。') : t('auth:otp_requested', '验证码已请求，有效期5分钟，请查看短信。')}

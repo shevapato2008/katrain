@@ -5,6 +5,7 @@ import GalaxyBottomNav from './GalaxyBottomNav';
 import IcpFooter from './IcpFooter';
 import GalaxySidebar from './GalaxySidebar';
 import GalaxyTopBar from './GalaxyTopBar';
+import PhoneBindBanner from '../../../features/auth/PhoneBindBanner';
 import { useGalaxySidebar } from './useGalaxySidebar';
 
 const MainLayoutChrome = () => {
@@ -17,6 +18,7 @@ const MainLayoutChrome = () => {
       sx={{ width: '100vw', height: '100dvh', overflow: 'hidden', display: 'flex', flexDirection: 'column', bgcolor: 'background.default' }}
     >
       <GalaxyTopBar />
+      <PhoneBindBanner />
       <Box sx={{ position: 'relative', display: 'flex', flex: 1, minHeight: 0 }}>
         {!mobile && <GalaxySidebar sidebarState={sidebarState} />}
         <Box

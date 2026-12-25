@@ -13608,7 +13608,7 @@ msgid "auth:account_label"
 msgstr "帳號"
 
 msgid "auth:new_password_invalid"
-msgstr "密碼至少15個字元"
+msgstr "密碼至少6位，且需同時包含字母和數字"
 
 msgid "auth:password_too_long"
 msgstr "密碼過長，請縮短"
@@ -13798,3 +13798,39 @@ msgstr "落子確認未通過，請重新核對或重新辨識"
 
 msgid "vision:review_resample_failed"
 msgstr "重新辨識失敗，請再試一次"
+
+msgid "auth:new_password_hint"
+msgstr "至少6位，且同時包含字母和數字"
+
+msgid "auth:forgot_password"
+msgstr "忘記密碼？"
+
+msgid "auth:reset_title"
+msgstr "重設密碼"
+
+msgid "auth:reset_challenge_invalid"
+msgstr "驗證碼無效或此手機號碼暫不支援重設，請重新取得"
+
+msgid "auth:reset_submit"
+msgstr "重設密碼並登入"
+
+msgid "auth:reset_submitting"
+msgstr "重設中…"
+
+msgid "auth:reset_success"
+msgstr "密碼已重設並登入"
+
+msgid "auth:reset_back_login"
+msgstr "返回登入"
+
+msgid "auth:bind_banner_label"
+msgstr "手機號碼綁定提示"
+
+msgid "auth:bind_banner_text"
+msgstr "綁定手機號碼，支援簡訊登入與找回密碼，首次驗證送20積分"
+
+msgid "auth:bind_banner_cta"
+msgstr "立即綁定"
+
+msgid "auth:bind_banner_dismiss"
+msgstr "暫不"

@@ -8679,7 +8679,7 @@ msgid "auth:account_label"
 msgstr "Cuenta"
 
 msgid "auth:new_password_invalid"
-msgstr "La contraseña debe tener al menos 15 caracteres"
+msgstr "La contraseña debe tener al menos 6 caracteres e incluir una letra y un número"
 
 msgid "auth:password_too_long"
 msgstr "La contraseña es demasiado larga. Acórtala"

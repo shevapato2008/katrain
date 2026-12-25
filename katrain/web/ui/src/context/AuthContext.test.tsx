@@ -164,6 +164,16 @@ describe('AuthContext', () => {
     expect(result.current.user?.username).toBe('u_canonical');
     expect(localStorage.getItem('token')).toBe('otp-token');
   });
+  nonStrictIt('confirms resetPasswordPhone through canonical /me and stores the new token', async () => {
+    mockFetch.mockImplementation((input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith('/phone/reset-password') ? okJson({ access_token: 'reset-token', token_type: 'bearer' }) :
+        hasAuthHeader(init) ? okJson({ ...meResponse, username: 'u_reset' }) : notOk());
+    const { result } = renderHook(() => useAuth(), { wrapper: AuthProvider });
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    await act(async () => { await result.current.resetPasswordPhone({ challenge_id: 'reset-ch', code: '123456', flow_id: 'b'.repeat(32), new_password: 'resetpass1' }); });
+    expect(result.current.user?.username).toBe('u_reset');
+    expect(localStorage.getItem('token')).toBe('reset-token');
+  });
   afterEach(() => vi.useRealTimers());
   beforeEach(() => {
     vi.restoreAllMocks();

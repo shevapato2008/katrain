@@ -1,5 +1,5 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { stoneSpriteUrl } from '../../components/board/stoneAppearance';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
@@ -131,8 +131,8 @@ describe('OGS annotation alignment', () => {
   });
 });
 
-it("lets pointer events pass through translated board axis bands", () => {
-  const css = readFileSync(resolve(__dirname, "./ogs-course.css"), "utf8");
-  const rule = css.match(/\.kiosk \.u-ogs \.ogs-board-axis\{([^}]+)\}/);
+it('lets pointer events pass through translated board axis bands', () => {
+  const css = readFileSync(resolve(__dirname, './ogs-course.css'), 'utf8');
+  const rule = css.match(/\.kiosk \.u-ogs \.ogs-board-axis\s*\{([^}]+)\}/);
   expect(rule?.[1]).toMatch(/pointer-events\s*:\s*none/);
 });

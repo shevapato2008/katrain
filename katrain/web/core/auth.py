@@ -20,11 +20,20 @@ def get_password_hash(password):
     return pwd_context.hash(password)
 
 
+def _normalize_token_version(token_version: int | None) -> int | None:
+    if token_version is None:
+        return None
+    if type(token_version) is not int or token_version < 0:
+        raise ValueError("Invalid token_version")
+    return token_version
+
+
 def create_access_token(
     data: dict,
     expires_delta: Optional[timedelta] = None,
     *,
     box_generation: int | None = None,
+    token_version: int | None = None,
 ):
     to_encode = data.copy()
     if expires_delta:
@@ -34,17 +43,32 @@ def create_access_token(
     to_encode.update({"exp": expire, "type": "access"})
     if box_generation is not None:
         to_encode["box_generation"] = box_generation
+    tv = _normalize_token_version(token_version)
+    if tv is None:
+        to_encode.setdefault("tv", 0)
+    else:
+        to_encode["tv"] = tv
     encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
     return encoded_jwt
 
 
-def create_refresh_token(data: dict, expires_delta: Optional[timedelta] = None):
+def create_refresh_token(
+    data: dict,
+    expires_delta: Optional[timedelta] = None,
+    *,
+    token_version: int | None = None,
+):
     to_encode = data.copy()
     if expires_delta:
         expire = datetime.utcnow() + expires_delta
     else:
         expire = datetime.utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
     to_encode.update({"exp": expire, "type": "refresh"})
+    tv = _normalize_token_version(token_version)
+    if tv is None:
+        to_encode.setdefault("tv", 0)
+    else:
+        to_encode["tv"] = tv
     encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
     return encoded_jwt
 
@@ -198,6 +222,7 @@ class SQLAlchemyUserRepository(UserRepository):
         # post-deploy operation via validate_kifu_album_foreign_keys().
         migrations.migrate_kifu_catalog_schema(engine)
         migrations.add_missing_columns(engine)
+        migrations.migrate_token_version_schema(engine)
         migrations.migrate_membership_schema(engine)
         migrations.backfill_ai_ladder_decisions(engine)
         migrations.verify_kifu_album_identity_indexes(engine)
@@ -429,4 +454,5 @@ class SQLAlchemyUserRepository(UserRepository):
             "is_admin": bool(user_obj.is_admin),
             "avatar_url": user_obj.avatar_url,
             "created_at": user_obj.created_at,
+            "token_version": int(user_obj.token_version or 0),
         }

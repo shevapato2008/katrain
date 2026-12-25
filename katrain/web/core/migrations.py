@@ -74,6 +74,138 @@ PROTECTED_TABLES = (
     | {AI_LADDER_LEGACY_TABLE, "tutorial_media_tasks", "tutorial_figures", "users", "report_tasks", "baipu_history"}
 )
 
+def _normalize_check_sql(sqltext: str | None) -> str:
+    sql = (sqltext or "").lower()
+    sql = re.sub(r"::\s*character\s+varying(?:\s*\[\s*\])?", "", sql)
+    sql = re.sub(r"::\s*text(?:\s*\[\s*\])?", "", sql)
+    sql = re.sub(r"::\s*varchar(?:\s*\[\s*\])?", "", sql)
+    return re.sub(r"\s+", " ", sql).strip()
+
+
+def _strip_outer_parens(expr: str) -> str:
+    s = expr.strip()
+    while s.startswith("(") and s.endswith(")"):
+        depth = 0
+        balanced = True
+        for i, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < len(s) - 1:
+                    balanced = False
+                    break
+        if not balanced:
+            break
+        s = s[1:-1].strip()
+    return s
+
+
+def _split_top_level(expr: str, keyword: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    in_quote = False
+    start = 0
+    pattern = re.compile(rf"\b{keyword}\b")
+    i = 0
+    while i < len(expr):
+        ch = expr[i]
+        if ch == "'":
+            in_quote = not in_quote
+        elif not in_quote:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                match = pattern.match(expr, i)
+                if match and (i == 0 or not expr[i - 1].isalnum()):
+                    parts.append(expr[start:i].strip())
+                    start = match.end()
+                    i = start
+                    continue
+        i += 1
+    parts.append(expr[start:].strip())
+    return parts
+
+
+def _parse_purpose_predicate(expr: str) -> set[str] | None:
+    sql = _strip_outer_parens(expr)
+    if re.search(r"(!=|<>|\bnot\b)", sql):
+        return None
+    sql = re.sub(r"\(\s*purpose\s*\)", "purpose", sql)
+    match_eq = re.fullmatch(r"purpose\s*=\s*'([a-z]+)'", sql)
+    if match_eq:
+        return {match_eq.group(1)}
+    match_in = re.fullmatch(r"purpose\s+in\s*\(\s*('[a-z]+'(?:\s*,\s*'[a-z]+')*)\s*\)", sql)
+    if match_in:
+        return set(re.findall(r"'([a-z]+)'", match_in.group(1)))
+    match_any = re.fullmatch(r"purpose\s*=\s*any\s*\(\s*(.+)\s*\)", sql)
+    if match_any:
+        inner = _strip_outer_parens(match_any.group(1))
+        match_arr = re.fullmatch(r"array\s*\[\s*('[a-z]+'(?:\s*,\s*'[a-z]+')*)\s*\]", inner)
+        if match_arr:
+            return set(re.findall(r"'([a-z]+)'", match_arr.group(1)))
+    return None
+
+
+def _sms_challenge_purpose_allows_reset(sqltext: str | None) -> bool:
+    purposes = _parse_purpose_predicate(_normalize_check_sql(sqltext))
+    return purposes == {"login", "bind", "reset"}
+
+
+def _sms_challenge_purpose_is_legacy(sqltext: str | None) -> bool:
+    purposes = _parse_purpose_predicate(_normalize_check_sql(sqltext))
+    return purposes == {"login", "bind"}
+
+
+def _parse_sms_challenge_actor_pairs(sqltext: str | None) -> tuple[set[str], set[str]] | None:
+    sql = _strip_outer_parens(_normalize_check_sql(sqltext))
+    if not sql or re.search(r"(!=|<>|\bnot\b(?!\s+null\b))", sql):
+        return None
+    branches = _split_top_level(sql, "or")
+    if len(branches) != 2:
+        return None
+    null_purposes: set[str] | None = None
+    non_null_purposes: set[str] | None = None
+    for branch in branches:
+        branch_sql = _strip_outer_parens(branch)
+        conjuncts = _split_top_level(branch_sql, "and")
+        if len(conjuncts) != 2:
+            return None
+        purposes: set[str] | None = None
+        actor_kind: str | None = None
+        for item in conjuncts:
+            part = re.sub(r"\(\s*bind_user_id\s*\)", "bind_user_id", _strip_outer_parens(item))
+            if part == "bind_user_id is null":
+                actor_kind = "null"
+            elif part == "bind_user_id is not null":
+                actor_kind = "not_null"
+            else:
+                purposes = _parse_purpose_predicate(part)
+        if purposes is None or actor_kind is None:
+            return None
+        if actor_kind == "null":
+            if null_purposes is not None:
+                return None
+            null_purposes = purposes
+        else:
+            if non_null_purposes is not None:
+                return None
+            non_null_purposes = purposes
+    if null_purposes is None or non_null_purposes is None:
+        return None
+    return null_purposes, non_null_purposes
+
+
+def _sms_challenge_actor_allows_reset(sqltext: str | None) -> bool:
+    return _parse_sms_challenge_actor_pairs(sqltext) == ({"login", "reset"}, {"bind"})
+
+
+def _sms_challenge_actor_is_legacy(sqltext: str | None) -> bool:
+    return _parse_sms_challenge_actor_pairs(sqltext) == ({"login"}, {"bind"})
+
+
 def verify_phone_auth_schema(engine):
     """Refuse partial/incorrect authentication DDL instead of silently repairing it."""
     inspector = inspect(engine)
@@ -119,6 +251,12 @@ def verify_phone_auth_schema(engine):
                 actual_sql = re.sub(r"[\s()]+", "", actual_checks[constraint.name] or "").lower()
                 expected_sql = re.sub(r"[\s()]+", "", str(constraint.sqltext)).lower()
                 if actual_sql != expected_sql:
+                    raise RuntimeError("Invalid phone authentication schema: check constraint drift")
+            elif isinstance(constraint, CheckConstraint) and constraint.name == "ck_sms_challenge_purpose":
+                if not _sms_challenge_purpose_allows_reset(actual_checks[constraint.name]):
+                    raise RuntimeError("Invalid phone authentication schema: check constraint drift")
+            elif isinstance(constraint, CheckConstraint) and constraint.name == "ck_sms_challenge_actor":
+                if not _sms_challenge_actor_allows_reset(actual_checks[constraint.name]):
                     raise RuntimeError("Invalid phone authentication schema: check constraint drift")
         for index in expected.indexes:
             if not any(
@@ -171,11 +309,120 @@ def verify_phone_auth_schema(engine):
                 raise RuntimeError("Invalid phone authentication schema: unvalidated constraint/index")
 
 
+SMS_CHALLENGE_PURPOSE_SQL = "purpose IN ('login', 'bind', 'reset')"
+SMS_CHALLENGE_ACTOR_SQL = (
+    "(purpose IN ('login', 'reset') AND bind_user_id IS NULL) OR "
+    "(purpose = 'bind' AND bind_user_id IS NOT NULL)"
+)
+SMS_CHALLENGE_STATE_SQL = (
+    "state IN ('pending', 'sent', 'unknown', 'rejected', 'superseded', 'consumed')"
+)
+
+
+def _upgrade_sqlite_sms_challenges(engine) -> None:
+    expected_table = models_db.Base.metadata.tables["sms_challenges"]
+    expected_cols = [col.name for col in expected_table.columns]
+    col_list = ", ".join(f'"{name}"' for name in expected_cols)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+        inspector = inspect(conn)
+        if not inspector.has_table("sms_challenges"):
+            return
+        actual_checks = {item["name"]: item["sqltext"] for item in inspector.get_check_constraints("sms_challenges")}
+        purpose_sql = actual_checks.get("ck_sms_challenge_purpose")
+        actor_sql = actual_checks.get("ck_sms_challenge_actor")
+        purpose_ok = _sms_challenge_purpose_allows_reset(purpose_sql)
+        actor_ok = _sms_challenge_actor_allows_reset(actor_sql)
+        if purpose_ok and actor_ok:
+            return
+        actual_cols = {col["name"] for col in inspector.get_columns("sms_challenges")}
+        if actual_cols != set(expected_cols):
+            return
+        if not (purpose_ok or _sms_challenge_purpose_is_legacy(purpose_sql)):
+            return
+        if not (actor_ok or _sms_challenge_actor_is_legacy(actor_sql)):
+            return
+
+        old_count = conn.execute(text('SELECT COUNT(*) FROM "sms_challenges"')).scalar_one()
+        conn.execute(text('DROP INDEX IF EXISTS "ix_sms_challenge_phone"'))
+        conn.execute(text('DROP TABLE IF EXISTS "sms_challenges_new"'))
+        conn.execute(
+            text(
+                f"""
+                CREATE TABLE "sms_challenges_new" (
+                    id VARCHAR(64) NOT NULL PRIMARY KEY,
+                    phone_e164 VARCHAR(16) NOT NULL,
+                    purpose VARCHAR(16) NOT NULL,
+                    flow_digest VARCHAR(64) NOT NULL,
+                    bind_user_id INTEGER,
+                    code_digest VARCHAR(64) NOT NULL,
+                    expires_at DATETIME NOT NULL,
+                    state VARCHAR(16) NOT NULL,
+                    consumed_at DATETIME,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                    CONSTRAINT ck_sms_challenge_purpose CHECK ({SMS_CHALLENGE_PURPOSE_SQL}),
+                    CONSTRAINT ck_sms_challenge_state CHECK ({SMS_CHALLENGE_STATE_SQL}),
+                    CONSTRAINT ck_sms_challenge_actor CHECK ({SMS_CHALLENGE_ACTOR_SQL})
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(f'INSERT INTO "sms_challenges_new" ({col_list}) SELECT {col_list} FROM "sms_challenges"')
+        )
+        new_count = conn.execute(text('SELECT COUNT(*) FROM "sms_challenges_new"')).scalar_one()
+        if new_count != old_count:
+            raise RuntimeError("sms_challenges rebuild row count mismatch")
+        conn.execute(text('DROP TABLE "sms_challenges"'))
+        conn.execute(text('ALTER TABLE "sms_challenges_new" RENAME TO "sms_challenges"'))
+        conn.execute(text('CREATE INDEX "ix_sms_challenge_phone" ON "sms_challenges" ("phone_e164")'))
+
+
+def _upgrade_postgres_sms_challenges(engine) -> None:
+    with engine.begin() as conn:
+        # Distinct advisory lock ID (NOT 706364764, used by migrate_public_username_schema).
+        conn.execute(text("SELECT pg_advisory_xact_lock(706364765)"))
+        inspector = inspect(conn)
+        if not inspector.has_table("sms_challenges"):
+            return
+        actual_checks = {item["name"]: item["sqltext"] for item in inspector.get_check_constraints("sms_challenges")}
+        purpose_sql = actual_checks.get("ck_sms_challenge_purpose")
+        actor_sql = actual_checks.get("ck_sms_challenge_actor")
+        purpose_ok = _sms_challenge_purpose_allows_reset(purpose_sql)
+        actor_ok = _sms_challenge_actor_allows_reset(actor_sql)
+        if purpose_ok and actor_ok:
+            return
+        if not (purpose_ok or _sms_challenge_purpose_is_legacy(purpose_sql)):
+            return
+        if not (actor_ok or _sms_challenge_actor_is_legacy(actor_sql)):
+            return
+        if not purpose_ok:
+            conn.execute(text('ALTER TABLE "sms_challenges" DROP CONSTRAINT "ck_sms_challenge_purpose"'))
+            conn.execute(
+                text(
+                    'ALTER TABLE "sms_challenges" ADD CONSTRAINT "ck_sms_challenge_purpose" '
+                    f"CHECK ({SMS_CHALLENGE_PURPOSE_SQL})"
+                )
+            )
+        if not actor_ok:
+            conn.execute(text('ALTER TABLE "sms_challenges" DROP CONSTRAINT "ck_sms_challenge_actor"'))
+            conn.execute(
+                text(
+                    'ALTER TABLE "sms_challenges" ADD CONSTRAINT "ck_sms_challenge_actor" '
+                    f"CHECK ({SMS_CHALLENGE_ACTOR_SQL})"
+                )
+            )
+
+
 def migrate_phone_auth_schema(engine):
-    """Only create the five owned tables; existing malformed tables fail closed."""
+    """Create the five owned tables and upgrade legacy sms_challenges CHECKs for 'reset'."""
     models_db.Base.metadata.create_all(
         bind=engine, tables=[models_db.Base.metadata.tables[name] for name in sorted(PHONE_AUTH_TABLES)]
     )
+    if engine.dialect.name == "sqlite":
+        _upgrade_sqlite_sms_challenges(engine)
+    elif engine.dialect.name == "postgresql":
+        _upgrade_postgres_sms_challenges(engine)
     verify_phone_auth_schema(engine)
 
 
@@ -1657,6 +1904,46 @@ MEMBERSHIP_CHECKS = {
     },
     "report_tasks": {"ck_report_task_generation": "generation IS NOT NULL AND generation >= 0"},
 }
+
+
+def migrate_token_version_schema(engine) -> None:
+    """Idempotently add users.token_version >= 0 with default 0."""
+    if engine.dialect.name not in {"postgresql", "sqlite"}:
+        raise RuntimeError("Token version migration requires PostgreSQL or SQLite")
+    tables = set(inspect(engine).get_table_names())
+    if "users" not in tables:
+        return
+    with engine.begin() as conn:
+        inspector = inspect(conn)
+        columns = {column["name"]: column for column in inspector.get_columns("users")}
+        if "token_version" not in columns:
+            conn.execute(text('ALTER TABLE "users" ADD COLUMN "token_version" INTEGER NOT NULL DEFAULT 0'))
+        conn.execute(text('UPDATE "users" SET "token_version" = 0 WHERE "token_version" IS NULL'))
+        if engine.dialect.name == "postgresql":
+            current = next(c for c in inspect(conn).get_columns("users") if c["name"] == "token_version")
+            if current.get("default") not in {"0", "'0'::integer"}:
+                conn.execute(text('ALTER TABLE "users" ALTER COLUMN "token_version" SET DEFAULT 0'))
+            if current["nullable"]:
+                conn.execute(text('ALTER TABLE "users" ALTER COLUMN "token_version" SET NOT NULL'))
+            existing_checks = {check["name"] for check in inspect(conn).get_check_constraints("users")}
+            if "ck_user_token_version" not in existing_checks:
+                conn.execute(
+                    text('ALTER TABLE "users" ADD CONSTRAINT "ck_user_token_version" CHECK (token_version >= 0)')
+                )
+        else:
+            invalid = conn.execute(text('SELECT 1 FROM "users" WHERE "token_version" < 0 LIMIT 1')).first()
+            if invalid:
+                raise RuntimeError("Invalid legacy users.token_version value")
+            for event in ("INSERT", "UPDATE"):
+                trigger = f"ck_user_token_version_{event.lower()}"
+                conn.execute(text(f'DROP TRIGGER IF EXISTS "{trigger}"'))
+                conn.execute(
+                    text(
+                        f'CREATE TRIGGER "{trigger}" BEFORE {event} ON "users" '
+                        'WHEN NEW."token_version" IS NULL OR NEW."token_version" < 0 '
+                        "BEGIN SELECT RAISE(ABORT, 'ck_user_token_version'); END"
+                    )
+                )
 
 
 def migrate_membership_schema(engine) -> None:

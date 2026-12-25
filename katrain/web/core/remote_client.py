@@ -503,6 +503,9 @@ class RemoteAPIClient:
     async def phone_continue(self, data: Dict[str, Any]) -> RemoteLoginCandidate:
         return await self._login_candidate("/api/v1/auth/phone/continue", data)
 
+    async def phone_reset_password(self, data: Dict[str, Any]) -> RemoteLoginCandidate:
+        return await self._login_candidate("/api/v1/auth/phone/reset-password", data)
+
     async def phone_password(self, data: Dict[str, Any], *, expected_user_id) -> None:
         await self._identity_bound_request(
             "POST", "/api/v1/auth/phone/password", json=data, expected_user_id=expected_user_id

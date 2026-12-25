@@ -51,7 +51,7 @@ async def test_http_phone_signup_and_return_login_share_one_pg_claim_and_grant(m
                 "code": sender.calls[-1][1],
                 "flow_id": FLOW,
                 "public_username": "真实棋手",
-                "password": "a-long-password-with-Unicode-棋",
+                "password": "a-long-password-1-Unicode-棋",
             },
         )
         assert login.status_code == 200 and login.json()["signup_grant_credits"] == 2000
@@ -122,7 +122,7 @@ async def test_database_failure_rolls_back_signup_and_is_private_at_http_boundar
             "code": sender.calls[-1][1],
             "flow_id": FLOW,
             "public_username": "真实棋手",
-            "password": "a-long-password-with-Unicode-棋",
+            "password": "a-long-password-1-Unicode-棋",
         }
         monkeypatch.setattr(billing, "apply_adjustment", fail_after_ledger_write)
         failure = await client.post("/api/v1/auth/phone/register", json=payload)

@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Dict, Hashable, List, Optional
 
 log = logging.getLogger("katrain_web")
@@ -99,6 +100,10 @@ class LedServiceConfig:
     max_bright: int = 255
     handshake_timeout: float = 2.0
     lut_path: Optional[str] = None
+    expected_board: str = "go"
+    physical_board_path: Optional[str] = None
+    camera_board_path: Optional[str] = None
+    skip_board_match: Optional[bool] = None
 
 
 @dataclass(eq=False)
@@ -130,6 +135,7 @@ _WRITE_TIMEOUT = 0.2
 _LINK_LINE = re.compile(
     r"LINK cc=(OPEN|RD|RA) cc_raw=\d+ cc_mv=\d+ "
     r"ack=(OK|WEAK|ABSENT) ack_raw=\d+ ack_mv=\d+ link=(UP|DOWN|CABLE_ONLY)"
+    r"(?: board=(go|chess|xiangqi|unknown|none))?"
 )
 
 
@@ -221,7 +227,8 @@ class LedService:
         self._last_reconnect = 0.0
         self._last_errors: List[str] = []
         # One immutable snapshot keeps HTTP readers independent of serial I/O.
-        self._board_link = None  # (monotonic timestamp, link, cc, ack)
+        self._board_link = None  # (monotonic timestamp, link, cc, ack, hw_board)
+        self._last_polled_board_connected = False
         self._next_link_poll = 0.0
         self._link_response_pending = False
         self._link_partial_line = False
@@ -519,13 +526,63 @@ class LedService:
         """Board B transport only; capture transactions retain this meaning."""
         return self._connected
 
-    def board_status(self) -> Dict:
-        """Read cached Board A power acknowledgement; never query serial here."""
+    def _effective_link_snapshot(self):
         snapshot = self._board_link
         if not self._connected or snapshot is None or self._clock() - snapshot[0] > _LINK_MAX_AGE:
-            return {"connected": None, "board_link": None, "cc": None, "ack": None}
-        _, link, cc, ack = snapshot
-        return {"connected": link == "UP", "board_link": link, "cc": cc, "ack": ack}
+            return None
+        return snapshot
+
+    def _resolve_board_state(self):
+        # Lazy import keeps leaf spec_from_file_location imports from loading katrain.web.
+        from katrain.web.core.board_identity import resolve_board_identity
+
+        state_path = Path(self.config.physical_board_path) if self.config.physical_board_path else None
+        cam_path = Path(self.config.camera_board_path) if self.config.camera_board_path else None
+        snapshot = self._effective_link_snapshot()
+        if snapshot is None:
+            identity = resolve_board_identity(
+                expected_board=self.config.expected_board,
+                link_up=False,
+                hw_board=None,
+                camera_state_path=cam_path,
+                skip_match=self.config.skip_board_match,
+                state_path=state_path,
+            )
+            return None, None, None, None, identity
+        _, link, cc, ack, hw_board = snapshot
+        link_up = link == "UP"
+        identity = resolve_board_identity(
+            expected_board=self.config.expected_board,
+            link_up=link_up,
+            hw_board=hw_board,
+            camera_state_path=cam_path,
+            skip_match=self.config.skip_board_match,
+            state_path=state_path,
+        )
+        matched = link_up and identity.matched
+        return matched, link, cc, ack, identity
+
+    def _is_board_mismatch(self) -> bool:
+        snapshot = self._effective_link_snapshot()
+        if snapshot is None or snapshot[1] != "UP":
+            return False
+        _, _, _, _, identity = self._resolve_board_state()
+        return not identity.matched
+
+    def board_status(self) -> Dict:
+        """Read cached Board A power acknowledgement; never query serial here."""
+        matched, link, cc, ack, _identity = self._resolve_board_state()
+        return {"connected": matched, "board_link": link, "cc": cc, "ack": ack}
+
+    def board_identity(self) -> Dict:
+        """Read resolved physical board identity metadata; never query serial here."""
+        _matched, _link, _cc, _ack, identity = self._resolve_board_state()
+        return {
+            "expected_board": identity.expected_board,
+            "detected_board": identity.detected_board,
+            "board_source": identity.source,
+            "board_matched": identity.matched,
+        }
 
     def is_board_connected(self) -> Optional[bool]:
         return self.board_status()["connected"]
@@ -779,6 +836,10 @@ class LedService:
             self._register_reference_request(batch)
             if self._usb_request is not None or self._usb_close_failed or self._stop.is_set():
                 return self._usb_rejected()
+            if not batch.final_dark and self._is_board_mismatch():
+                self._last_errors = ["board_mismatch"]
+                self._recovery_needed = bool(self._last_guidance)
+                return {"ok": False, "connected": False, "shown_at": None, "errors": ["board_mismatch"]}
         log.info("[DIAG-LED] submit %d leds", sum(1 for c in commands if c.startswith("SETI")))
         batch.guidance_revision = guidance_revision
         if strict:
@@ -877,6 +938,11 @@ class LedService:
         if batch.deadline is None:
             batch.deadline = self._clock() + _STRICT_TIMEOUT
             batch.real_deadline = time.monotonic() + _STRICT_TIMEOUT
+        if not batch.final_dark and self._is_board_mismatch():
+            with self._intent_lock:
+                self._recovery_needed = bool(self._last_guidance)
+            self._finish(batch, ok=False, shown_at=None, errors=["board_mismatch"])
+            return
         for index, cmd in enumerate(batch.commands):
             if self._usb_paused():
                 errors.append("USB recovery")
@@ -1056,7 +1122,11 @@ class LedService:
 
     def _poll_board_link(self) -> None:
         """Worker-only standalone LINK read with a total 200 ms timeout budget."""
-        was_down = self._board_link is not None and self._board_link[1] != "UP"
+        from katrain.web.core.board_identity import HARDWARE_BOARD_NAMES
+
+        was_disconnected = self._board_link is not None and (
+            self._board_link[1] != "UP" or not self._last_polled_board_connected
+        )
         self._board_link = None
         port = self._serial
         previous_timeout = getattr(port, "timeout", None)
@@ -1083,11 +1153,12 @@ class LedService:
                     self._link_response_pending = False
                     match = _LINK_LINE.fullmatch(line)
                     if match:
-                        cc, ack, link = match.groups()
+                        cc, ack, link, raw_board = match.groups()
                         # Mirror v7 firmware: ACK OK wins even when CC is OPEN.
                         expected = "UP" if ack == "OK" else "DOWN" if cc == "OPEN" else "CABLE_ONLY"
                         if link == expected:
-                            self._board_link = (self._clock(), link, cc, ack)
+                            hw_board = raw_board if raw_board in HARDWARE_BOARD_NAMES else None
+                            self._board_link = (self._clock(), link, cc, ack, hw_board)
                     break
                 if line.startswith("ERR"):
                     self._link_response_pending = False
@@ -1104,7 +1175,33 @@ class LedService:
                 self._close_serial()
                 return
         connected = self.is_board_connected()
+        snapshot = self._effective_link_snapshot()
+        link = snapshot[1] if snapshot is not None else None
         if connected is not True:
+            need_blackout = False
+            if connected is False and link == "UP":
+                with self._intent_lock, self._usb_lock:
+                    need_blackout = (
+                        self._last_polled_board_connected
+                        or bool(self._shown_points)
+                        or self._hint_lighting is not None
+                    )
+            if need_blackout and self._serial is not None and not self._stop.is_set() and not self._usb_paused():
+                blackout_deadline = self._clock() + self.config.handshake_timeout
+                blackout_real_deadline = time.monotonic() + self.config.handshake_timeout
+                try:
+                    for cmd in ("CLEAR", "SHOW"):
+                        if not self._link_partial_line:
+                            self._drain_prewrite_input()
+                        ok, _ = self._send_and_ack(
+                            cmd,
+                            deadline=blackout_deadline,
+                            real_deadline=blackout_real_deadline,
+                        )
+                        if not ok:
+                            break
+                finally:
+                    port.timeout = previous_timeout
             with self._intent_lock, self._usb_lock:
                 if connected is False:
                     if self._hint_lighting is not None:
@@ -1112,9 +1209,13 @@ class LedService:
                     if self._hint_handoff is not None:
                         self._hint_takeover_dark_ack = None
                         self._invalidate_reference_lighting()
+                    if need_blackout:
+                        self._clear_shown_guidance_locked()
+                        self._invalidate_reference_lighting()
                 self._recovery_needed = bool(self._last_guidance)
         else:
-            self._recover_guidance(reconnected=was_down)
+            self._recover_guidance(reconnected=was_disconnected)
+        self._last_polled_board_connected = connected is True
 
     def _recover_guidance(self, *, reconnected: bool = False) -> None:
         # Recovery is a fresh full frame from the current intent. Never replay
@@ -1388,6 +1489,7 @@ class LedService:
             self._clear_shown_guidance_locked()
         self._recovery_needed = bool(self._last_guidance)
         self._board_link = None
+        self._last_polled_board_connected = False
         self._link_response_pending = False
         self._link_partial_line = False
         if self._serial is not None:

@@ -155,3 +155,39 @@ class TestLedEndpoints:
             "ack": None,
             "last_errors": [],
         }
+
+    def test_status_merges_board_identity_when_supported(self):
+        fake = FakeLed(board_connected=False)
+        fake.board_status = lambda: {"connected": False, "board_link": "UP", "cc": "RD", "ack": "OK"}
+        fake.board_identity = lambda: {
+            "expected_board": "go",
+            "detected_board": "chess",
+            "board_source": "hardware",
+            "board_matched": False,
+        }
+        assert _client(fake).get("/led/status").json() == {
+            "connected": False,
+            "board_link": "UP",
+            "cc": "RD",
+            "ack": "OK",
+            "expected_board": "go",
+            "detected_board": "chess",
+            "board_source": "hardware",
+            "board_matched": False,
+            "transport_connected": True,
+            "last_errors": [],
+        }
+
+    def test_mismatch_blocked_set_points_skips_vision_notification(self):
+        class BlockedLed(FakeLed):
+            def set_points(self, points, *, strict=False):
+                self.calls.append(("set_points", points, strict))
+                return {"ok": False, "connected": False, "shown_at": None, "errors": ["board_mismatch"]}
+
+        vision = FakeVision()
+        c = _client(BlockedLed(connected=True, board_connected=False), vision)
+        r1 = c.post("/led/point", json={"row": 3, "col": 4, "color": "black"})
+        r2 = c.post("/led/points", json={"points": [{"row": 8, "col": 9, "color": "white"}]})
+        assert r1.status_code == 200 and r1.json()["errors"] == ["board_mismatch"]
+        assert r2.status_code == 200 and r2.json()["errors"] == ["board_mismatch"]
+        assert vision.lit == []

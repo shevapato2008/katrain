@@ -2670,12 +2670,152 @@ def test_board_mismatch_blocks_already_queued_batch_in_run_batch(tmp_path, monke
     serial.written.clear()
     svc._run_batch(batch)
     assert serial.written == []
-    assert batch.result == {"ok": False, "connected": True, "shown_at": None, "errors": ["board_mismatch"]}
+    assert batch.result == {"ok": False, "connected": False, "shown_at": None, "errors": ["board_mismatch"]}
     assert svc.last_errors == ["board_mismatch"]
     assert svc._recovery_needed is True
 
 
-def test_skip_board_match_allows_mismatched_board(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reject_kind", ["rgb", "strict_points"])
+def test_board_mismatch_rejected_batch_preserves_reference_dark_and_allows_claim_hint(
+    reject_kind, tmp_path, monkeypatch
+):
+    monkeypatch.delenv("SMARTBOX_PHYSICAL_BOARD", raising=False)
+    monkeypatch.delenv("SMARTBOX_LED_SKIP_BOARD_MATCH", raising=False)
+    monkeypatch.delenv("SMARTBOX_CAMERA_BOARD_PATH", raising=False)
+    state_file = tmp_path / "physical_board.json"
+    state_file.write_text(json.dumps({"board": "go"}), encoding="utf-8")
+    clock = FakeClock()
+    serial = LinkSerial(f"{_link_line('RD', 'OK', 'UP')} board=unknown", clock)
+    svc = LedService(
+        LedServiceConfig(enabled=True, serial_port="fake", physical_board_path=str(state_file)),
+        clock=clock,
+    )
+    svc._serial = serial
+    svc._connected = True
+    svc._poll_board_link()
+
+    # Establish proven dark reference lighting on the current generation.
+    svc.clear(strict=False)
+    svc._run_batch(svc._queue.get_nowait())
+    dark_before = svc.reference_lighting_snapshot()
+    req_gen_before = svc._reference_request_generation
+    assert dark_before.all_dark is True
+
+    # Flip to mismatched board (no poll blackout) and try a rejected write.
+    state_file.write_text(json.dumps({"board": "chess"}), encoding="utf-8")
+    assert svc.is_board_connected() is False
+    if reject_kind == "rgb":
+        res = svc.set_rgb_points([{"row": 1, "col": 1, "rgb": [255, 0, 0]}], strict=False)
+    else:
+        res = svc.set_points([{"row": 2, "col": 2, "color": "black"}], strict=True)
+    assert res == {"ok": False, "connected": False, "shown_at": None, "errors": ["board_mismatch"]}
+    assert svc.reference_lighting_snapshot().all_dark is True
+    assert svc.reference_lighting_snapshot().request_revision == dark_before.request_revision
+    assert svc._reference_request_generation == req_gen_before
+
+    # Flip back to matching Go board: claim_hint() must succeed.
+    state_file.write_text(json.dumps({"board": "go"}), encoding="utf-8")
+    assert svc.is_board_connected() is True
+    hint = svc.claim_hint("ranked-after-reject")
+    assert hint is not None
+    svc.release_hint(hint)
+
+
+@pytest.mark.parametrize("reject_kind", ["rgb", "strict_points"])
+def test_board_mismatch_rejected_before_any_clear_does_not_stamp_generation(
+    reject_kind, tmp_path, monkeypatch
+):
+    monkeypatch.delenv("SMARTBOX_PHYSICAL_BOARD", raising=False)
+    monkeypatch.delenv("SMARTBOX_LED_SKIP_BOARD_MATCH", raising=False)
+    monkeypatch.delenv("SMARTBOX_CAMERA_BOARD_PATH", raising=False)
+    clock = FakeClock()
+    serial = LinkSerial(f"{_link_line('RD', 'OK', 'UP')} board=chess", clock)
+    svc = LedService(
+        LedServiceConfig(enabled=True, serial_port="fake", physical_board_path=str(tmp_path / "missing.json")),
+        clock=clock,
+    )
+    svc._serial = serial
+    svc._connected = True
+    svc._poll_board_link()
+    assert svc._reference_request_generation is None
+
+    if reject_kind == "rgb":
+        res = svc.set_rgb_points([{"row": 1, "col": 1, "rgb": [255, 0, 0]}], strict=False)
+    else:
+        res = svc.set_points([{"row": 2, "col": 2, "color": "black"}], strict=True)
+    assert res == {"ok": False, "connected": False, "shown_at": None, "errors": ["board_mismatch"]}
+    assert svc._reference_request_generation is None
+
+    # Swap back to matching Go board: claim_hint() must succeed.
+    serial.response = f"{_link_line('RD', 'OK', 'UP')} board=go"
+    svc._poll_board_link()
+    assert svc.is_board_connected() is True
+    hint = svc.claim_hint("ranked-after-hw-swap")
+    assert hint is not None
+    svc.release_hint(hint)
+
+
+def test_board_mismatch_blocks_right_after_start_before_first_link_poll(tmp_path, monkeypatch):
+    monkeypatch.delenv("SMARTBOX_PHYSICAL_BOARD", raising=False)
+    monkeypatch.delenv("SMARTBOX_LED_SKIP_BOARD_MATCH", raising=False)
+    monkeypatch.delenv("SMARTBOX_CAMERA_BOARD_PATH", raising=False)
+    state_file = tmp_path / "physical_board.json"
+    state_file.write_text(json.dumps({"board": "chess"}), encoding="utf-8")
+    clock = FakeClock()
+    serial = LinkSerial(f"{_link_line('RD', 'OK', 'UP')} board=go", clock)
+    svc = LedService(
+        LedServiceConfig(
+            enabled=True,
+            serial_port=f"led-{uuid.uuid4().hex}",
+            physical_board_path=str(state_file),
+        ),
+        serial_factory=lambda: serial,
+        clock=clock,
+    )
+    svc.start()
+    try:
+        assert svc.is_connected() is True
+        # No LINK poll yet: board_status()["connected"] stays None for usb_hub_recovery waiting_link.
+        assert svc._board_link is None
+        assert svc.board_status()["connected"] is None
+        res = svc.set_points([{"row": 3, "col": 3, "color": "black"}], strict=False)
+        assert res == {"ok": False, "connected": False, "shown_at": None, "errors": ["board_mismatch"]}
+    finally:
+        svc.stop()
+
+
+@pytest.mark.parametrize("mode", ["link_timeout", "legacy_firmware"])
+def test_board_mismatch_blocks_when_link_snapshot_is_none(mode, tmp_path, monkeypatch):
+    monkeypatch.delenv("SMARTBOX_PHYSICAL_BOARD", raising=False)
+    monkeypatch.delenv("SMARTBOX_LED_SKIP_BOARD_MATCH", raising=False)
+    monkeypatch.delenv("SMARTBOX_CAMERA_BOARD_PATH", raising=False)
+    state_file = tmp_path / "physical_board.json"
+    state_file.write_text(json.dumps({"board": "chess"}), encoding="utf-8")
+    clock = FakeClock()
+    if mode == "legacy_firmware":
+        serial = LinkSerial("ERR cmd", clock)
+    else:
+        serial = LinkSerial(f"{_link_line('RD', 'OK', 'UP')} board=go", clock)
+    svc = LedService(
+        LedServiceConfig(enabled=True, serial_port="fake", physical_board_path=str(state_file)),
+        clock=clock,
+    )
+    svc._serial = serial
+    svc._connected = True
+    if mode == "link_timeout":
+        svc._poll_board_link()
+        # Expire cached LINK snapshot to simulate transient LINK timeout / stale cache.
+        clock.advance(_led_service._LINK_MAX_AGE + 1.0)
+    else:
+        svc._poll_board_link()
+
+    assert svc._effective_link_snapshot() is None
+    assert svc.board_status()["connected"] is None
+    res = svc.set_points([{"row": 5, "col": 5, "color": "white"}], strict=False)
+    assert res == {"ok": False, "connected": False, "shown_at": None, "errors": ["board_mismatch"]}
+
+
+def test_skip_board_match_allows_mismatched_board(tmp_path, monkeypatch, caplog):
     monkeypatch.delenv("SMARTBOX_PHYSICAL_BOARD", raising=False)
     monkeypatch.delenv("SMARTBOX_LED_SKIP_BOARD_MATCH", raising=False)
     monkeypatch.delenv("SMARTBOX_CAMERA_BOARD_PATH", raising=False)
@@ -2692,13 +2832,16 @@ def test_skip_board_match_allows_mismatched_board(tmp_path, monkeypatch):
     )
     svc._serial = serial
     svc._connected = True
-    svc._poll_board_link()
-    assert svc.is_board_connected() is True
-    assert svc.board_identity() == {
-        "expected_board": "go",
-        "detected_board": "chess",
-        "board_source": "hardware",
-        "board_matched": True,
-    }
-    res = svc.set_points([{"row": 3, "col": 3, "color": "black"}], strict=False)
-    assert res["ok"] is True
+    with caplog.at_level(logging.WARNING, logger="katrain_web"):
+        svc._poll_board_link()
+        assert svc.is_board_connected() is True
+        assert svc.board_identity() == {
+            "expected_board": "go",
+            "detected_board": "chess",
+            "board_source": "hardware",
+            "board_matched": True,
+        }
+        res = svc.set_points([{"row": 3, "col": 3, "color": "black"}], strict=False)
+        assert res["ok"] is True
+    skip_warnings = [r for r in caplog.records if "skip_board_match" in r.message]
+    assert len(skip_warnings) == 1

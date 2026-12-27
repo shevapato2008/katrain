@@ -126,6 +126,7 @@ class ReferenceLightingSnapshot:
 
 _SENTINEL = object()
 _USB_WAKE = object()
+_UNSET = object()
 _LINK_TIMEOUT = 0.2
 _LINK_INTERVAL = 2.0
 _LINK_RETRY_INTERVAL = 10.0
@@ -268,6 +269,7 @@ class LedService:
         self._shown_points: List[Dict] = []
         self._shown_revision = 0
         self._shown_at: Optional[float] = None
+        self._skip_warned = False
 
     def _clear_shown_guidance_locked(self) -> None:
         """Caller holds _usb_lock; clear published ACKed guidance and bump revision."""
@@ -532,20 +534,31 @@ class LedService:
             return None
         return snapshot
 
-    def _resolve_board_state(self):
+    def _effective_skip_board_match(self) -> bool:
+        from katrain.web.core.board_identity import skip_board_match_enabled
+
+        skip = skip_board_match_enabled() if self.config.skip_board_match is None else bool(self.config.skip_board_match)
+        if skip and not self._skip_warned:
+            self._skip_warned = True
+            log.warning("LED board identity matching is disabled (skip_board_match=True)")
+        return skip
+
+    def _resolve_board_state(self, snapshot=_UNSET):
         # Lazy import keeps leaf spec_from_file_location imports from loading katrain.web.
         from katrain.web.core.board_identity import resolve_board_identity
 
         state_path = Path(self.config.physical_board_path) if self.config.physical_board_path else None
         cam_path = Path(self.config.camera_board_path) if self.config.camera_board_path else None
-        snapshot = self._effective_link_snapshot()
+        skip_match = self._effective_skip_board_match()
+        if snapshot is _UNSET:
+            snapshot = self._effective_link_snapshot()
         if snapshot is None:
             identity = resolve_board_identity(
                 expected_board=self.config.expected_board,
                 link_up=False,
                 hw_board=None,
                 camera_state_path=cam_path,
-                skip_match=self.config.skip_board_match,
+                skip_match=skip_match,
                 state_path=state_path,
             )
             return None, None, None, None, identity
@@ -556,17 +569,34 @@ class LedService:
             link_up=link_up,
             hw_board=hw_board,
             camera_state_path=cam_path,
-            skip_match=self.config.skip_board_match,
+            skip_match=skip_match,
             state_path=state_path,
         )
         matched = link_up and identity.matched
         return matched, link, cc, ack, identity
 
     def _is_board_mismatch(self) -> bool:
-        snapshot = self._effective_link_snapshot()
-        if snapshot is None or snapshot[1] != "UP":
+        if not self._connected:
             return False
-        _, _, _, _, identity = self._resolve_board_state()
+        snapshot = self._effective_link_snapshot()
+        if snapshot is not None:
+            if snapshot[1] != "UP":
+                return False
+            _, _, _, _, identity = self._resolve_board_state(snapshot)
+            return not identity.matched
+        # Lazy import keeps leaf spec_from_file_location imports from loading katrain.web.
+        from katrain.web.core.board_identity import resolve_board_identity
+
+        state_path = Path(self.config.physical_board_path) if self.config.physical_board_path else None
+        cam_path = Path(self.config.camera_board_path) if self.config.camera_board_path else None
+        identity = resolve_board_identity(
+            expected_board=self.config.expected_board,
+            link_up=True,
+            hw_board=None,
+            camera_state_path=cam_path,
+            skip_match=self._effective_skip_board_match(),
+            state_path=state_path,
+        )
         return not identity.matched
 
     def board_status(self) -> Dict:
@@ -833,13 +863,14 @@ class LedService:
             batch.hint_handoff = self._hint_handoff
             batch.hint_display = hint_display
             batch.display_points = [dict(p) for p in display_points] if display_points is not None else None
-            self._register_reference_request(batch)
             if self._usb_request is not None or self._usb_close_failed or self._stop.is_set():
+                self._register_reference_request(batch)
                 return self._usb_rejected()
             if not batch.final_dark and self._is_board_mismatch():
                 self._last_errors = ["board_mismatch"]
                 self._recovery_needed = bool(self._last_guidance)
                 return {"ok": False, "connected": False, "shown_at": None, "errors": ["board_mismatch"]}
+            self._register_reference_request(batch)
         log.info("[DIAG-LED] submit %d leds", sum(1 for c in commands if c.startswith("SETI")))
         batch.guidance_revision = guidance_revision
         if strict:
@@ -941,7 +972,7 @@ class LedService:
         if not batch.final_dark and self._is_board_mismatch():
             with self._intent_lock:
                 self._recovery_needed = bool(self._last_guidance)
-            self._finish(batch, ok=False, shown_at=None, errors=["board_mismatch"])
+            self._finish(batch, ok=False, shown_at=None, errors=["board_mismatch"], connected=False)
             return
         for index, cmd in enumerate(batch.commands):
             if self._usb_paused():
@@ -1275,7 +1306,7 @@ class LedService:
         self._link_partial_line = self._link_partial_line or bool(data)
         return b""
 
-    def _finish(self, batch, *, ok: bool, shown_at, errors: List[str]) -> None:
+    def _finish(self, batch, *, ok: bool, shown_at, errors: List[str], connected: Optional[bool] = None) -> None:
         if batch is _SENTINEL or not isinstance(batch, _Batch):
             # Not a real batch of commands (nothing was actually attempted), so
             # there is no outcome to record — leave last_errors as-is.
@@ -1317,7 +1348,12 @@ class LedService:
             if self._current_batch is batch:
                 self._current_batch = None
             self._last_errors = list(errors)
-            batch.result = {"ok": ok, "connected": self._connected, "shown_at": shown_at, "errors": errors}
+            batch.result = {
+                "ok": ok,
+                "connected": self._connected if connected is None else connected,
+                "shown_at": shown_at,
+                "errors": errors,
+            }
             if batch.event is not None:
                 batch.event.set()
 

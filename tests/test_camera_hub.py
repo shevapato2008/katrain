@@ -1400,6 +1400,33 @@ def test_reader_throttles_mjpg_decode_while_draining_grab(monkeypatch):
     assert grabs2 == 5
     assert retrieves2 == 5
 
+    # 10 FPS camera (0.10s per grab > 0.08s interval) must decode every frame without halving to 5 FPS
+    cam_10fps = CameraManager(device_id=0, warmup_seconds=0.0, min_decode_interval_s=0.08)
+    cam_10fps._last_demand = clock.now
+    stop3 = threading.Event()
+    grabs3 = 0
+    retrieves3 = 0
+
+    class SlowSplitCap:
+        def grab(self):
+            nonlocal grabs3
+            grabs3 += 1
+            clock.now += 0.10
+            if grabs3 == 6:
+                stop3.set()
+            return True
+
+        def retrieve(self):
+            nonlocal retrieves3
+            retrieves3 += 1
+            # Simulate 15ms MJPG decode latency; must not skew VSYNC cadence
+            clock.now += 0.015
+            return True, np.full((4, 4, 3), retrieves3, dtype=np.uint8)
+
+    cam_10fps._read_frames(SlowSplitCap(), stop3)
+    assert grabs3 == 6
+    assert retrieves3 == 6
+
 
 def test_reader_bypasses_decode_throttle_for_fresh_waiters_and_unthrottled_burst(monkeypatch):
     import cv2

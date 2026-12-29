@@ -619,21 +619,9 @@ class CameraManager:
                 controls = self._controls_snapshot_locked()
                 explicit_exposure = self._explicit_exposure
                 explicit_auto_exposure = self._explicit_auto_exposure
-                bypass_throttle = (
-                    bool(self._pending_controls)
-                    or self._fresh_waiters > 0
-                    or self._unthrottled_frames_remaining > 0
-                    or bool(self._fresh_after and self._frame_ts <= self._fresh_after)
-                    or self._latest_frame is None
-                )
-                last_decode_ts = self._last_decode_ts
             can_split_decode = callable(grab) and callable(retrieve)
-            if (
-                can_split_decode
-                and not bypass_throttle
-                and self._min_decode_interval_s > 0.0
-                and (now - last_decode_ts) < self._min_decode_interval_s
-            ):
+            grabbed_at: float | None = None
+            if can_split_decode:
                 try:
                     ok = grab()
                 except cv2.error as exc:
@@ -644,21 +632,35 @@ class CameraManager:
                     logger.warning("Camera %s grab failed", self._device_id)
                     self._mark_disconnected()
                     return
-                continue
-            try:
-                if can_split_decode:
-                    ok = grab()
-                    if not ok:
-                        logger.warning("Camera %s grab failed", self._device_id)
-                        self._mark_disconnected()
-                        return
+                grabbed_at = time.monotonic()
+                with self._controls_lock, self._frame_lock:
+                    bypass_throttle = (
+                        bool(self._pending_controls)
+                        or self._fresh_waiters > 0
+                        or self._unthrottled_frames_remaining > 0
+                        or bool(self._fresh_after and self._frame_ts <= self._fresh_after)
+                        or self._latest_frame is None
+                    )
+                    last_decode_ts = self._last_decode_ts
+                if (
+                    not bypass_throttle
+                    and self._min_decode_interval_s > 0.0
+                    and (grabbed_at - last_decode_ts) < self._min_decode_interval_s
+                ):
+                    continue
+                try:
                     ret, frame = retrieve()
-                else:
+                except cv2.error as exc:
+                    logger.warning("Camera %s read error: %s", self._device_id, exc)
+                    self._mark_disconnected()
+                    return
+            else:
+                try:
                     ret, frame = cap.read()
-            except cv2.error as exc:
-                logger.warning("Camera %s read error: %s", self._device_id, exc)
-                self._mark_disconnected()
-                return
+                except cv2.error as exc:
+                    logger.warning("Camera %s read error: %s", self._device_id, exc)
+                    self._mark_disconnected()
+                    return
 
             if not ret or frame is None:
                 logger.warning("Camera %s returned empty frame", self._device_id)
@@ -672,7 +674,7 @@ class CameraManager:
                 self._latest_frame = frame
                 self._frame_seq += 1
                 self._frame_ts = read_at
-                self._last_decode_ts = read_at
+                self._last_decode_ts = grabbed_at if grabbed_at is not None else read_at
                 if self._unthrottled_frames_remaining > 0:
                     self._unthrottled_frames_remaining -= 1
                 requested, applied, effective, completed, advisory = controls

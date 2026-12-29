@@ -635,11 +635,48 @@ def test_software_ae_symbols_removed_and_frame_metadata_8_positional_args():
     from katrain.vision.camera import CameraManager, FrameMetadata
 
     assert not hasattr(ae_mod, "ExposureController")
-    assert not hasattr(ae_mod, "compute_ambient_proxy")
-    assert not hasattr(BrightnessStats(median=128.0, clip_frac=0.0, shadow_frac=0.0), "max_cell_clip_frac")
     assert not hasattr(CameraManager, "explicit_exposure")
     meta = FrameMetadata(1, 2, 3.0, 4, 4, True, 2.5, False)
     assert (meta.stream_generation, meta.frame_seq, meta.advisory) == (1, 2, False)
+    assert (meta.explicit_exposure, meta.explicit_auto_exposure) == (None, None)
     assert not hasattr(meta, "exposure")
     assert not hasattr(meta, "auto_exposure")
     assert not hasattr(meta, "gain")
+
+
+def test_meter_brightness_detects_corner_cell_blowout_on_950x950():
+    img = np.full((950, 950, 3), 150, dtype=np.uint8)
+    py = int(round(950 * 1.0 / (19 - 1 + 2.0)))
+    inner_h = 950 - 2 * py
+    y0 = py + int(18 * inner_h / 19)
+    x0 = py + int(18 * inner_h / 19)
+    img[y0 : 950 - py, x0 : 950 - py] = 254
+
+    stats = meter_brightness(img, margin_cells=1.0, grid_size=19)
+
+    assert stats.median == pytest.approx(150.0)
+    assert stats.clip_frac < 0.02
+    assert stats.max_cell_clip_frac >= 0.90
+
+
+def test_meter_brightness_handles_small_frames_without_nan():
+    for side in (32, 64):
+        img = np.full((side, side, 3), 120, dtype=np.uint8)
+        img[:, : side // 2] = 254
+        stats = meter_brightness(img, margin_cells=1.0, grid_size=19)
+        assert np.isfinite(stats.max_cell_clip_frac)
+        assert stats.max_cell_clip_frac == pytest.approx(stats.clip_frac)
+
+
+def test_compute_ambient_proxy_scales_and_guards_none():
+    from katrain.vision.auto_exposure import compute_ambient_proxy
+
+    assert compute_ambient_proxy(120.0, None) is None
+    assert compute_ambient_proxy(120.0, 0.0) is None
+    assert compute_ambient_proxy(120.0, -5.0) is None
+    assert compute_ambient_proxy(120.0, float("nan")) is None
+    assert compute_ambient_proxy(120.0, float("inf")) is None
+    assert compute_ambient_proxy(120.0, float("-inf")) is None
+    assert compute_ambient_proxy(float("nan"), 50.0) is None
+    assert compute_ambient_proxy(120.0, 50.0) == pytest.approx(120.0 * (166.0 / 50.0))
+    assert compute_ambient_proxy(100.0, 50.0, baseline_exposure=100.0) == pytest.approx(200.0)

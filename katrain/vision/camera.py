@@ -132,6 +132,8 @@ class FrameMetadata:
     controls_completed_at: float | None
     ownership_known: bool
     advisory: bool = False
+    explicit_exposure: float | None = None
+    explicit_auto_exposure: float | None = None
 
 
 class CameraManager:
@@ -202,6 +204,8 @@ class CameraManager:
         self._initial_exposure: float | None = None  # readback at open()
         self._current_auto_exposure: float | None = None
         self._current_exposure: float | None = None
+        self._explicit_exposure: float | None = None
+        self._explicit_auto_exposure: float | None = None
         # Last successfully verified runtime controls. These survive close/open so
         # reconnect does not depend on process- or driver-persisted UVC state.
         self._desired_auto_exposure: float | None = None
@@ -236,6 +240,8 @@ class CameraManager:
             self._controls_applied_generation = None
             self._controls_completed_at = None
             self._controls_advisory = False
+            self._explicit_exposure = None
+            self._explicit_auto_exposure = None
             open_generation = self._controls_generation
             desired_auto_exposure = self._desired_auto_exposure
             desired_exposure = self._desired_exposure
@@ -355,6 +361,12 @@ class CameraManager:
                     and not self._pending_controls
                 ):
                     self._controls_effective = replay_ok
+                    if replay_ok:
+                        self._explicit_auto_exposure = _canonical_auto_exposure(auto_exposure)
+                        self._explicit_exposure = exposure
+                    else:
+                        self._explicit_auto_exposure = None
+                        self._explicit_exposure = None
                 elif (
                     not self._lock_exposure
                     and open_generation == self._controls_generation
@@ -595,6 +607,8 @@ class CameraManager:
             with self._controls_lock, self._frame_lock:
                 stream_generation = self._stream_generation
                 controls = self._controls_snapshot_locked()
+                explicit_exposure = self._explicit_exposure
+                explicit_auto_exposure = self._explicit_auto_exposure
             try:
                 ret, frame = cap.read()
             except cv2.error as exc:
@@ -628,6 +642,8 @@ class CameraManager:
                     controls_completed_at=completed,
                     ownership_known=ownership_known,
                     advisory=advisory and ownership_known,
+                    explicit_exposure=explicit_exposure if ownership_known else None,
+                    explicit_auto_exposure=explicit_auto_exposure if ownership_known else None,
                 )
 
     # ------------------------------------------------------------------
@@ -690,7 +706,7 @@ class CameraManager:
         self,
         exposure: float | None = None,
         auto_exposure: float | None = None,
-    ) -> None:
+    ) -> int:
         """Queue camera control changes; the reader thread applies them between reads."""
         requested = {}
         if auto_exposure is not None:
@@ -698,7 +714,7 @@ class CameraManager:
         if exposure is not None:
             requested["exposure"] = float(exposure)
         if not requested:
-            return
+            return self.controls_generation
         with self._controls_lock:
             self._controls_generation += 1
             self._pending_controls_generation = self._controls_generation
@@ -706,11 +722,14 @@ class CameraManager:
             if not all(bool(np.isfinite(value)) for value in requested.values()):
                 self._pending_controls = {}
                 self._controls_effective = False
-                return
+                return self._controls_generation
+            if requested.get("auto_exposure") == CAMERA_AUTO_EXPOSURE_ON and "exposure" not in requested:
+                self._pending_controls.pop("exposure", None)
             self._pending_controls.update(requested)
             # Do not let a caller mistake the preceding control batch's result for
             # this queued request. The reader thread replaces None with its readback.
             self._controls_effective = None
+            return self._controls_generation
 
     @property
     def controls_generation(self) -> int:
@@ -831,13 +850,19 @@ class CameraManager:
             if batch_ok:
                 desired_auto_exposure = pending.get("auto_exposure", auto_readback)
                 self._desired_auto_exposure = _canonical_auto_exposure(desired_auto_exposure)
+                self._explicit_auto_exposure = self._desired_auto_exposure
                 if "exposure" in pending:
                     self._desired_exposure = pending["exposure"]
+                    self._explicit_exposure = pending["exposure"]
                 elif manual_without_exposure or self._desired_auto_exposure == CAMERA_AUTO_EXPOSURE_ON:
                     self._desired_exposure = None
-            elif hardware_lock_request:
-                self._desired_auto_exposure = CAMERA_AUTO_EXPOSURE_ON
-                self._desired_exposure = None
+                    self._explicit_exposure = None
+            else:
+                self._explicit_exposure = None
+                self._explicit_auto_exposure = None
+                if hardware_lock_request:
+                    self._desired_auto_exposure = CAMERA_AUTO_EXPOSURE_ON
+                    self._desired_exposure = None
             self._controls_applied_generation = batch_generation
             self._controls_completed_at = time.monotonic()
             if batch_generation == self._controls_generation:

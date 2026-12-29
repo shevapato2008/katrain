@@ -435,10 +435,10 @@ class CameraHub:
         self,
         exposure: float | None = None,
         auto_exposure: float | None = None,
-    ) -> None:
+    ) -> int | None:
         if self._camera is None:
-            return
-        self._camera.request_controls(exposure=exposure, auto_exposure=auto_exposure)
+            return None
+        return self._camera.request_controls(exposure=exposure, auto_exposure=auto_exposure)
 
     @property
     def controls_generation(self) -> int:

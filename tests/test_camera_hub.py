@@ -1149,3 +1149,182 @@ def test_ack_usb_recovery_drain_timeout_clears_grab_abort_for_future_grabs():
         cam._frame_ts = time.monotonic() + 1.0
     frame, seq, _ = cam.grab_fresh(after_ts=0.0, settle_ms=0.0, timeout=0.05)
     assert frame is not None and seq == 7
+
+
+def test_frame_metadata_tracks_confirmed_explicit_exposure_and_replay(monkeypatch):
+    import cv2
+    from katrain.vision import camera as camera_module
+    from katrain.vision.camera import (
+        CAMERA_AUTO_EXPOSURE_MANUAL,
+        CAMERA_AUTO_EXPOSURE_ON,
+        CameraManager,
+    )
+
+    class FakeCap:
+        def __init__(self, initial_exp=5000.0, initial_ae=CAMERA_AUTO_EXPOSURE_ON):
+            self.props = {
+                cv2.CAP_PROP_AUTO_EXPOSURE: initial_ae,
+                cv2.CAP_PROP_EXPOSURE: initial_exp,
+                cv2.CAP_PROP_FRAME_WIDTH: 640.0,
+                cv2.CAP_PROP_FRAME_HEIGHT: 480.0,
+                cv2.CAP_PROP_FOURCC: 0.0,
+            }
+            self.reject_writes = False
+            self.opened = True
+
+        def isOpened(self):
+            return self.opened
+
+        def set(self, prop, value):
+            if self.reject_writes and prop in (cv2.CAP_PROP_AUTO_EXPOSURE, cv2.CAP_PROP_EXPOSURE):
+                return False
+            self.props[prop] = float(value)
+            return True
+
+        def get(self, prop):
+            return float(self.props.get(prop, 0.0))
+
+        def read(self):
+            return True, np.zeros((4, 4, 3), dtype=np.uint8)
+
+        def release(self):
+            self.opened = False
+
+    caps = [FakeCap(initial_exp=5000.0), FakeCap(initial_exp=5000.0)]
+    cap_iter = iter(caps)
+    monkeypatch.setattr(camera_module.cv2, "VideoCapture", lambda _arg: next(cap_iter))
+
+    cam = CameraManager(device_id=0, warmup_seconds=0.0)
+    assert cam.open() is True
+    try:
+        # Shadow readback at open (5000.0) must NEVER populate explicit_exposure.
+        deadline = time.monotonic() + 1.0
+        meta = None
+        while time.monotonic() < deadline:
+            _, meta = cam.read_frame_with_metadata()
+            if meta is not None:
+                break
+            time.sleep(0.005)
+        assert meta is not None
+        assert meta.ownership_known is True
+        assert meta.explicit_exposure is None
+        assert cam.is_frame_metadata_current(meta) is True
+        assert len(cam._controls_snapshot_locked()) == 5
+
+        # Confirmed manual exposure write populates both explicit fields.
+        gen = cam.request_controls(auto_exposure=CAMERA_AUTO_EXPOSURE_MANUAL, exposure=50.0)
+        assert isinstance(gen, int)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            _, meta = cam.read_frame_with_metadata()
+            if meta is not None and meta.controls_applied_generation == gen:
+                break
+            time.sleep(0.005)
+        assert meta is not None and meta.controls_applied_generation == gen
+        assert meta.explicit_exposure == 50.0
+        assert meta.explicit_auto_exposure == CAMERA_AUTO_EXPOSURE_MANUAL
+        assert cam.is_frame_metadata_current(meta) is True
+
+        # Reopen replays desired (MANUAL, 50.0) and populates explicit fields on verified replay.
+        assert cam.open() is True
+        deadline = time.monotonic() + 1.0
+        replayed_meta = None
+        while time.monotonic() < deadline:
+            _, replayed_meta = cam.read_frame_with_metadata()
+            if replayed_meta is not None:
+                break
+            time.sleep(0.005)
+        assert replayed_meta is not None
+        assert replayed_meta.explicit_exposure == 50.0
+        assert replayed_meta.explicit_auto_exposure == CAMERA_AUTO_EXPOSURE_MANUAL
+
+        # Manual without exposure clears explicit_exposure.
+        gen_man = cam.request_controls(auto_exposure=CAMERA_AUTO_EXPOSURE_MANUAL)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            _, meta = cam.read_frame_with_metadata()
+            if meta is not None and meta.controls_applied_generation == gen_man:
+                break
+            time.sleep(0.005)
+        assert meta is not None and meta.controls_applied_generation == gen_man
+        assert meta.explicit_exposure is None
+        assert meta.explicit_auto_exposure == CAMERA_AUTO_EXPOSURE_MANUAL
+
+        # Failed batch clears both explicit fields.
+        caps[1].reject_writes = True
+        gen_fail = cam.request_controls(auto_exposure=CAMERA_AUTO_EXPOSURE_MANUAL, exposure=20.0)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            _, meta = cam.read_frame_with_metadata()
+            if meta is not None and meta.controls_applied_generation == gen_fail:
+                break
+            time.sleep(0.005)
+        assert meta is not None and meta.controls_applied_generation == gen_fail
+        assert meta.explicit_exposure is None
+        assert meta.explicit_auto_exposure is None
+
+        # Hardware AE clears explicit_exposure and sets explicit_auto_exposure=ON.
+        caps[1].reject_writes = False
+        gen_auto = cam.request_controls(auto_exposure=CAMERA_AUTO_EXPOSURE_ON)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            _, meta = cam.read_frame_with_metadata()
+            if meta is not None and meta.controls_applied_generation == gen_auto:
+                break
+            time.sleep(0.005)
+        assert meta is not None and meta.controls_applied_generation == gen_auto
+        assert meta.explicit_exposure is None
+        assert meta.explicit_auto_exposure == CAMERA_AUTO_EXPOSURE_ON
+    finally:
+        cam.close()
+
+    # ownership_known=False must omit explicit exposure fields on FrameMetadata.
+    cam2 = CameraManager(device_id=0, warmup_seconds=0.0)
+    cam2._explicit_exposure = 50.0
+    cam2._explicit_auto_exposure = CAMERA_AUTO_EXPOSURE_MANUAL
+    stop = threading.Event()
+    reads = [0]
+
+    class RaceCap:
+        def read(self):
+            reads[0] += 1
+            if reads[0] == 1:
+                with cam2._controls_lock:
+                    cam2._controls_generation += 1
+                return True, np.zeros((4, 4, 3), dtype=np.uint8)
+            stop.set()
+            return True, np.zeros((4, 4, 3), dtype=np.uint8)
+
+    cam2._read_frames(RaceCap(), stop)
+    assert cam2._latest_metadata is not None
+    assert cam2._latest_metadata.ownership_known is False
+    assert cam2._latest_metadata.explicit_exposure is None
+    assert cam2._latest_metadata.explicit_auto_exposure is None
+
+
+def test_request_controls_auto_clears_stale_pending_exposure_and_returns_gen():
+    from katrain.vision.camera import CAMERA_AUTO_EXPOSURE_MANUAL, CAMERA_AUTO_EXPOSURE_ON, CameraManager
+
+    cam = CameraManager(device_id=0)
+    g0 = cam.request_controls()  # empty early return
+    assert isinstance(g0, int) and g0 == 0
+
+    g1 = cam.request_controls(auto_exposure=CAMERA_AUTO_EXPOSURE_MANUAL, exposure=50.0)
+    assert isinstance(g1, int) and g1 == 1
+    assert cam._pending_controls == {"auto_exposure": CAMERA_AUTO_EXPOSURE_MANUAL, "exposure": 50.0}
+
+    # Queuing AUTO_ON after an unapplied manual batch must pop stale "exposure".
+    g2 = cam.request_controls(auto_exposure=CAMERA_AUTO_EXPOSURE_ON)
+    assert isinstance(g2, int) and g2 == 2
+    assert cam._pending_controls == {"auto_exposure": CAMERA_AUTO_EXPOSURE_ON}
+
+    # Non-finite early return still returns int generation.
+    g3 = cam.request_controls(exposure=float("nan"))
+    assert isinstance(g3, int) and g3 == 3
+
+    # CameraHub forwards the int generation when camera is attached, None when detached.
+    hub_none = CameraHub(CameraHubConfig(device_id=0), camera=None)
+    assert hub_none.request_controls(auto_exposure=CAMERA_AUTO_EXPOSURE_ON) is None
+    hub = CameraHub(CameraHubConfig(device_id=0), camera=cam)
+    g4 = hub.request_controls(auto_exposure=CAMERA_AUTO_EXPOSURE_MANUAL, exposure=20.0)
+    assert isinstance(g4, int) and g4 == 4

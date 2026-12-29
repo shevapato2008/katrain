@@ -1005,6 +1005,7 @@ async def _initialize_board(app: FastAPI, log):
             app.state.led_glow_last_active_at = None
             app.state.led_daylight_dimmed = False
             app.state.led_in_daylight = False
+            app.state.led_last_explicit_exposure = None
             _load_guidance_scale(app, log)
             log.info("LED service started (port=%s)", led_config.serial_port)
     else:
@@ -5430,6 +5431,23 @@ def _handle_ambient_update(app: FastAPI, data: dict, log) -> None:
         app.state.led_glow_settled = False
         app.state.led_daylight_dimmed = False
 
+    if not suppression_active:
+        app.state.led_last_explicit_exposure = None
+    else:
+        raw_exp = data.get("explicit_exposure")
+        if isinstance(raw_exp, (int, float)) and not isinstance(raw_exp, bool) and math.isfinite(float(raw_exp)):
+            exp = float(raw_exp)
+            if exp > 0.0:
+                prev_exp = getattr(app.state, "led_last_explicit_exposure", None)
+                if (
+                    isinstance(prev_exp, (int, float))
+                    and not isinstance(prev_exp, bool)
+                    and math.isfinite(float(prev_exp))
+                    and exp > float(prev_exp) + 1e-6
+                ):
+                    app.state.led_glow_settled = False
+                app.state.led_last_explicit_exposure = exp
+
     app.state.led_in_daylight = now_daylight
 
     led = getattr(app.state, "led", None)
@@ -5472,6 +5490,7 @@ def _load_guidance_scale(app: FastAPI, log) -> None:
     app.state.led_glow_last_active_at = None
     app.state.led_daylight_dimmed = False
     app.state.led_in_daylight = False
+    app.state.led_last_explicit_exposure = None
     led = getattr(app.state, "led", None)
     path = _guidance_state_path(app)
     if led is None or path is None or not hasattr(led, "set_guidance_scale") or not path.exists():
@@ -5600,6 +5619,14 @@ def _adjust_led_brightness(app: FastAPI, data: dict, log) -> None:
     from katrain.web.core.led_service import MIN_GUIDANCE_SCALE
 
     score = float(data.get("score") or 0.0)
+    in_daylight = _is_daylight_exposure(data)
+    if in_daylight:
+        app.state.led_in_daylight = True
+    elif "suppression_active" in data and getattr(app.state, "led_in_daylight", False):
+        app.state.led_in_daylight = False
+        app.state.led_glow_settled = False
+        app.state.led_daylight_dimmed = False
+
     settled = bool(getattr(app.state, "led_glow_settled", False))
     usable = bool(data.get("ok")) and score > 0 and int(data.get("area") or 0) <= LED_GLOW_MAX_AREA
     # `score <= 0` 把 `ambiguous_blobs` 排除在反光之外 —— 它是唯一带非零 score 的失败,也就是
@@ -5609,7 +5636,6 @@ def _adjust_led_brightness(app: FastAPI, data: dict, log) -> None:
     transport_ok = bool(led.is_connected()) if callable(getattr(led, "is_connected", None)) else True
     board_ok = (led.is_board_connected() is not False) if callable(getattr(led, "is_board_connected", None)) else True
     led_connected = transport_ok and board_ok
-    in_daylight = _is_daylight_exposure(data)
     daylight_dimmed = bool(getattr(app.state, "led_daylight_dimmed", False))
     now = time.time()
     last_active = getattr(app.state, "led_glow_last_active_at", None)

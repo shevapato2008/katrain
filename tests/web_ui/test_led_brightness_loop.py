@@ -863,3 +863,175 @@ async def test_vision_event_pump_consumes_ambient_update_without_ws_forwarding()
     assert app.state.led_in_daylight is True
     assert ws_q.empty()
     assert move_q.empty()
+
+
+def test_led_glow_syncs_daylight_state_for_ambient_and_glow_daylight_exit():
+    from katrain.web.server import DAYLIGHT_SAFE_START_SCALE, _handle_ambient_update
+
+    # (a) Entering suppression at explicit_exposure=50.0 with ambient_proxy < 350 sets led_in_daylight = False
+    app = _app(DAYLIGHT_SAFE_START_SCALE, settled=False)
+    app.state.led_daylight_dimmed = False
+    app.state.led_in_daylight = True
+    _handle_ambient_update(
+        app,
+        {"suppression_active": True, "explicit_exposure": 50.0, "ambient_proxy": 320.0},
+        logging.getLogger("t"),
+    )
+    assert app.state.led_in_daylight is False
+
+    # (b) Subsequent led_glow at explicit_exposure=50.0 with ambient_proxy >= 350 sets led_in_daylight = True
+    _adjust_led_brightness(
+        app,
+        {
+            "row": 3,
+            "col": 3,
+            "ok": True,
+            "score": 4.0 * LED_GLOW_TARGET,
+            "area": 300,
+            "reason": "",
+            "clipped": NO_GLARE,
+            "suppression_active": True,
+            "explicit_exposure": 50.0,
+            "ambient_proxy": 420.0,
+        },
+        logging.getLogger("t"),
+    )
+    assert app.state.led_in_daylight is True
+    assert app.state.led_daylight_dimmed is True
+    assert app.state.led.guidance_scale == pytest.approx(0.375)
+
+    # Converge at 0.375 while still in daylight
+    _adjust_led_brightness(
+        app,
+        {
+            "row": 4,
+            "col": 4,
+            "ok": True,
+            "score": LED_GLOW_TARGET,
+            "area": 300,
+            "reason": "",
+            "clipped": NO_GLARE,
+            "suppression_active": True,
+            "explicit_exposure": 50.0,
+            "ambient_proxy": 420.0,
+        },
+        logging.getLogger("t"),
+    )
+    assert app.state.led_glow_settled is True
+    assert app.state.led_daylight_dimmed is True
+
+    # (c) Later upward ambient_update (50 -> 75, still suppression_active=True, now_daylight=False)
+    # unlocks both led_glow_settled=False and led_daylight_dimmed=False
+    _handle_ambient_update(
+        app,
+        {"suppression_active": True, "explicit_exposure": 75.0, "ambient_proxy": 260.0},
+        logging.getLogger("t"),
+    )
+    assert app.state.led_in_daylight is False
+    assert app.state.led_glow_settled is False
+    assert app.state.led_daylight_dimmed is False
+
+    # (d1) Legacy led_glow payload without "suppression_active" leaves daylight flags untouched
+    legacy_app = _app(0.6, settled=True)
+    legacy_app.state.led_in_daylight = True
+    legacy_app.state.led_daylight_dimmed = True
+    _read(legacy_app, 65_000.0)  # ratio ~0.538 inside RELATCH [0.5, 2.0]
+    assert legacy_app.state.led_in_daylight is True
+    assert legacy_app.state.led_glow_settled is True
+    assert legacy_app.state.led_daylight_dimmed is True
+    assert legacy_app.state.led.set_calls == []
+
+    # (d2) led_glow payload WITH "suppression_active" crossing out of daylight unlocks both flags
+    # before evaluating settled / daylight_dimmed so score=65_000 dims cleanly
+    glow_exit_app = _app(0.6, settled=True)
+    glow_exit_app.state.led_in_daylight = True
+    glow_exit_app.state.led_daylight_dimmed = True
+    _adjust_led_brightness(
+        glow_exit_app,
+        {
+            "row": 5,
+            "col": 5,
+            "ok": True,
+            "score": 65_000.0,
+            "area": 300,
+            "reason": "",
+            "clipped": NO_GLARE,
+            "suppression_active": True,
+            "explicit_exposure": 75.0,
+            "ambient_proxy": 260.0,
+        },
+        logging.getLogger("t"),
+    )
+    assert glow_exit_app.state.led_in_daylight is False
+    assert glow_exit_app.state.led_glow_settled is False
+    assert glow_exit_app.state.led_daylight_dimmed is False
+    assert glow_exit_app.state.led.guidance_scale < 0.6
+    assert len(glow_exit_app.state.led.set_calls) == 1
+
+
+def test_within_daylight_exposure_step_up_unlocks_settled_while_preserving_daylight_dimmed(caplog):
+    from katrain.web.server import _handle_ambient_update
+
+    logger = logging.getLogger("test_within_daylight_step_up")
+    app = _app(0.375, settled=True)
+    app.state.led_in_daylight = True
+    app.state.led_daylight_dimmed = True
+    app.state.led_last_explicit_exposure = None
+
+    # 1) Initial daylight ambient_update at explicit_exposure=20.0 (ambient_proxy >= 350)
+    _handle_ambient_update(
+        app,
+        {"suppression_active": True, "explicit_exposure": 20.0, "ambient_proxy": 500.0},
+        logger,
+    )
+    assert app.state.led_in_daylight is True
+    assert app.state.led_glow_settled is True
+    assert app.state.led_daylight_dimmed is True
+    assert app.state.led_last_explicit_exposure == pytest.approx(20.0)
+    assert app.state.led.set_calls == []
+
+    # 2) Within-daylight exposure step-up 20.0 -> 30.0 (ambient_proxy >= 350 on both):
+    # unlocks led_glow_settled=False while preserving led_daylight_dimmed=True (no bounce to 0.75)
+    _handle_ambient_update(
+        app,
+        {"suppression_active": True, "explicit_exposure": 30.0, "ambient_proxy": 400.0},
+        logger,
+    )
+    assert app.state.led_in_daylight is True
+    assert app.state.led_glow_settled is False
+    assert app.state.led_daylight_dimmed is True
+    assert app.state.led_last_explicit_exposure == pytest.approx(30.0)
+    assert app.state.led.guidance_scale == pytest.approx(0.375)
+    assert app.state.led.set_calls == []
+
+    # 3) Subsequent 64,500 ADU led_glow (inside [0.5, 2.0] relatch band) dims cleanly instead of logging "settled"
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        _adjust_led_brightness(
+            app,
+            {
+                "row": 6,
+                "col": 6,
+                "ok": True,
+                "score": 64_500.0,
+                "area": 300,
+                "reason": "",
+                "clipped": NO_GLARE,
+                "suppression_active": True,
+                "explicit_exposure": 30.0,
+                "ambient_proxy": 400.0,
+            },
+            logger,
+        )
+    assert app.state.led.guidance_scale < 0.375
+    assert len(app.state.led.set_calls) == 1
+    assert "(settled," not in caplog.text
+    assert "(converging," in caplog.text
+
+    # 4) Leaving suppression clears led_last_explicit_exposure to None
+    _handle_ambient_update(
+        app,
+        {"suppression_active": False, "explicit_exposure": None, "ambient_proxy": None},
+        logger,
+    )
+    assert app.state.led_last_explicit_exposure is None

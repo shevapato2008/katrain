@@ -157,6 +157,7 @@ class CameraManager:
         lock_exposure: bool = False,
         exposure: float | None = None,
         lock_awb: bool = False,
+        min_decode_interval_s: float = 0.08,
     ) -> None:
         """Initialize with device ID (int) or path (e.g. "/dev/video73").
 
@@ -174,6 +175,7 @@ class CameraManager:
         self._lock_exposure = lock_exposure
         self._exposure = exposure
         self._lock_awb = lock_awb
+        self._min_decode_interval_s = max(0.0, float(min_decode_interval_s))
         self._cap: cv2.VideoCapture | None = None
         self._connected = False
         self._last_reconnect_attempt = 0.0
@@ -190,6 +192,9 @@ class CameraManager:
         # 最近一次有人要画面(read_frame / grab_fresh)的时刻;超过 CAMERA_IDLE_AFTER_S 没人要就停止解码，只排空缓冲。
         self._last_demand = time.monotonic()
         self._fresh_after = 0.0
+        self._last_decode_ts = 0.0
+        self._fresh_waiters = 0
+        self._unthrottled_frames_remaining = 0
         self._frame_lock = threading.Lock()
         # Runtime camera controls (calibration / hardware AE handoff): requests are queued here and applied
         # by the reader thread between reads — cv2.VideoCapture is not thread-safe.
@@ -224,6 +229,10 @@ class CameraManager:
 
     def open(self) -> bool:
         """Open the camera device and start the background reader thread."""
+        try:
+            cv2.setNumThreads(1)
+        except Exception:
+            pass
         with self._lifecycle_lock:
             return self._open_locked()
 
@@ -587,6 +596,7 @@ class CameraManager:
             now = time.monotonic()
             idle = now - self._last_demand > CAMERA_IDLE_AFTER_S
             grab = getattr(cap, "grab", None)
+            retrieve = getattr(cap, "retrieve", None)
             if idle and callable(grab):
                 # 没人要画面:只出队不解码。缓冲照常清空 —— grab_fresh 的时间戳闸靠「读出即盖章」,
                 # 不能让缓冲里攒下旧帧、恢复时被盖上新时间。RK3562 上 1080p 解码占 katrain 的 33%。
@@ -609,8 +619,42 @@ class CameraManager:
                 controls = self._controls_snapshot_locked()
                 explicit_exposure = self._explicit_exposure
                 explicit_auto_exposure = self._explicit_auto_exposure
+                bypass_throttle = (
+                    bool(self._pending_controls)
+                    or self._fresh_waiters > 0
+                    or self._unthrottled_frames_remaining > 0
+                    or bool(self._fresh_after and self._frame_ts <= self._fresh_after)
+                    or self._latest_frame is None
+                )
+                last_decode_ts = self._last_decode_ts
+            can_split_decode = callable(grab) and callable(retrieve)
+            if (
+                can_split_decode
+                and not bypass_throttle
+                and self._min_decode_interval_s > 0.0
+                and (now - last_decode_ts) < self._min_decode_interval_s
+            ):
+                try:
+                    ok = grab()
+                except cv2.error as exc:
+                    logger.warning("Camera %s grab error: %s", self._device_id, exc)
+                    self._mark_disconnected()
+                    return
+                if not ok:
+                    logger.warning("Camera %s grab failed", self._device_id)
+                    self._mark_disconnected()
+                    return
+                continue
             try:
-                ret, frame = cap.read()
+                if can_split_decode:
+                    ok = grab()
+                    if not ok:
+                        logger.warning("Camera %s grab failed", self._device_id)
+                        self._mark_disconnected()
+                        return
+                    ret, frame = retrieve()
+                else:
+                    ret, frame = cap.read()
             except cv2.error as exc:
                 logger.warning("Camera %s read error: %s", self._device_id, exc)
                 self._mark_disconnected()
@@ -628,6 +672,9 @@ class CameraManager:
                 self._latest_frame = frame
                 self._frame_seq += 1
                 self._frame_ts = read_at
+                self._last_decode_ts = read_at
+                if self._unthrottled_frames_remaining > 0:
+                    self._unthrottled_frames_remaining -= 1
                 requested, applied, effective, completed, advisory = controls
                 ownership_known = (
                     stream_generation == self._stream_generation and controls == self._controls_snapshot_locked()
@@ -844,7 +891,7 @@ class CameraManager:
         legacy_manual_needs_readback = manual_without_exposure and not hardware_lock_request
         batch_ok = auto_ok and exposure_ok and (not legacy_manual_needs_readback or exposure_valid)
         advisory_backend = self._known_advisory_backend(self._cap) if not batch_ok else False
-        with self._controls_lock:
+        with self._controls_lock, self._frame_lock:
             self._current_auto_exposure = auto_readback if auto_valid else None
             self._current_exposure = exposure_readback if exposure_valid else None
             if batch_ok:
@@ -868,6 +915,7 @@ class CameraManager:
             if batch_generation == self._controls_generation:
                 self._controls_effective = batch_ok
                 self._controls_advisory = advisory_backend
+            self._unthrottled_frames_remaining = 4
 
     # ------------------------------------------------------------------
     # Fresh-frame grab (capture path)
@@ -901,18 +949,24 @@ class CameraManager:
             after_ts = time.monotonic()
         target = max(after_ts + settle_ms / 1000.0, self._fresh_after)
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if self._grab_abort.is_set() or self._stop_event.is_set():
-                break
-            self._request_frame()
-            with self._frame_lock:
-                frame, seq, ts = self._latest_frame, self._frame_seq, self._frame_ts
-            if frame is not None and ts > target:
-                return frame.copy(), seq, ts
-            if self._grab_abort.wait(0.005) or self._stop_event.is_set():
-                break
         with self._frame_lock:
-            return None, self._frame_seq, self._frame_ts
+            self._fresh_waiters += 1
+        try:
+            while time.monotonic() < deadline:
+                if self._grab_abort.is_set() or self._stop_event.is_set():
+                    break
+                self._request_frame()
+                with self._frame_lock:
+                    frame, seq, ts = self._latest_frame, self._frame_seq, self._frame_ts
+                if frame is not None and ts > target:
+                    return frame.copy(), seq, ts
+                if self._grab_abort.wait(0.005) or self._stop_event.is_set():
+                    break
+            with self._frame_lock:
+                return None, self._frame_seq, self._frame_ts
+        finally:
+            with self._frame_lock:
+                self._fresh_waiters = max(0, self._fresh_waiters - 1)
 
     # ------------------------------------------------------------------
     # Internal helpers

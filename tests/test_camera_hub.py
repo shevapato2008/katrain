@@ -1328,3 +1328,253 @@ def test_request_controls_auto_clears_stale_pending_exposure_and_returns_gen():
     hub = CameraHub(CameraHubConfig(device_id=0), camera=cam)
     g4 = hub.request_controls(auto_exposure=CAMERA_AUTO_EXPOSURE_MANUAL, exposure=20.0)
     assert isinstance(g4, int) and g4 == 4
+
+
+def test_reader_throttles_mjpg_decode_while_draining_grab(monkeypatch):
+    from katrain.vision import camera as camera_module
+    from katrain.vision.camera import CameraManager
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(camera_module.time, "monotonic", lambda: clock.now)
+
+    cam = CameraManager(device_id=0, warmup_seconds=0.0, min_decode_interval_s=0.08)
+    cam._last_demand = clock.now
+    stop = threading.Event()
+    grabs = 0
+    retrieves = 0
+    reads = 0
+
+    class SplitCap:
+        def grab(self):
+            nonlocal grabs
+            grabs += 1
+            # Advance 0.02s per frame -> 10 frames span 0.18s after frame 1
+            if grabs == 10:
+                stop.set()
+            else:
+                clock.now += 0.02
+            return True
+
+        def retrieve(self):
+            nonlocal retrieves
+            retrieves += 1
+            return True, np.full((4, 4, 3), retrieves, dtype=np.uint8)
+
+        def read(self):
+            nonlocal reads
+            reads += 1
+            return True, np.zeros((4, 4, 3), dtype=np.uint8)
+
+    cam._read_frames(SplitCap(), stop)
+    assert grabs == 10
+    # Frame 1 (t=100.00, _latest_frame None) -> decode (last=100.02)
+    # Frame 2..4 (t=100.02, 100.04, 100.06) -> throttled
+    # Frame 5 (t=100.08) -> still < 0.08 since 100.02 -> throttled
+    # Frame 6 (t=100.10) -> >= 0.08 -> decode (last=100.12)
+    # Frame 7..9 (t=100.12, 100.14, 100.16) -> throttled
+    # Frame 10 (t=100.18) -> < 0.08 -> throttled
+    assert 2 <= retrieves <= 4
+    assert reads == 0
+
+    # min_decode_interval_s=0.0 disables throttling completely
+    cam_unthrottled = CameraManager(device_id=0, warmup_seconds=0.0, min_decode_interval_s=0.0)
+    cam_unthrottled._last_demand = clock.now
+    stop2 = threading.Event()
+    grabs2 = 0
+    retrieves2 = 0
+
+    class SplitCap2:
+        def grab(self):
+            nonlocal grabs2
+            grabs2 += 1
+            if grabs2 == 5:
+                stop2.set()
+            return True
+
+        def retrieve(self):
+            nonlocal retrieves2
+            retrieves2 += 1
+            return True, np.zeros((4, 4, 3), dtype=np.uint8)
+
+    cam_unthrottled._read_frames(SplitCap2(), stop2)
+    assert grabs2 == 5
+    assert retrieves2 == 5
+
+
+def test_reader_bypasses_decode_throttle_for_fresh_waiters_and_unthrottled_burst(monkeypatch):
+    import cv2
+    from katrain.vision import camera as camera_module
+    from katrain.vision.camera import CameraManager
+
+    clock = SimpleNamespace(now=200.0)
+    monkeypatch.setattr(camera_module.time, "monotonic", lambda: clock.now)
+
+    cam = CameraManager(device_id=0, warmup_seconds=0.0, min_decode_interval_s=0.08)
+    cam._last_demand = clock.now
+    cam._connected = True
+
+    class ControlSplitCap:
+        def __init__(self):
+            self.grabs = 0
+            self.retrieves = 0
+            self.props = {
+                cv2.CAP_PROP_AUTO_EXPOSURE: 3.0,
+                cv2.CAP_PROP_EXPOSURE: 100.0,
+            }
+
+        def set(self, prop, value):
+            self.props[prop] = float(value)
+            return True
+
+        def get(self, prop):
+            return float(self.props.get(prop, 0.0))
+
+        def grab(self):
+            self.grabs += 1
+            return True
+
+        def retrieve(self):
+            self.retrieves += 1
+            return True, np.full((4, 4, 3), self.retrieves, dtype=np.uint8)
+
+    cap = ControlSplitCap()
+    cam._cap = cap
+
+    def run_iterations(n: int):
+        stop = threading.Event()
+        seen = 0
+        orig_grab = cap.grab
+
+        def counting_grab():
+            nonlocal seen
+            seen += 1
+            if seen >= n:
+                stop.set()
+            return orig_grab()
+
+        cap.grab = counting_grab
+        try:
+            cam._read_frames(cap, stop)
+        finally:
+            cap.grab = orig_grab
+
+    # 1. _latest_frame is None forces immediate retrieve on iter 1, then iter 2 throttles
+    run_iterations(2)
+    assert (cap.grabs, cap.retrieves) == (2, 1)
+    assert cam._latest_frame is not None
+
+    # 2. _fresh_waiters > 0 forces immediate retrieve on every iteration
+    cam._fresh_waiters = 1
+    run_iterations(2)
+    assert (cap.grabs, cap.retrieves) == (4, 3)
+    cam._fresh_waiters = 0
+
+    # 3. _apply_pending_controls sets _unthrottled_frames_remaining = 4 -> 4 immediate retrieves, then throttle
+    cam.request_controls(exposure=120.0)
+    cam._apply_pending_controls()
+    assert cam._unthrottled_frames_remaining == 4
+    run_iterations(6)
+    # 4 unthrottled retrieves + 2 throttled grabs
+    assert cap.grabs == 10
+    assert cap.retrieves == 7
+    assert cam._unthrottled_frames_remaining == 0
+
+    # 4. _fresh_after >= _frame_ts forces immediate retrieve once, then throttles once _frame_ts > _fresh_after
+    cam._fresh_after = clock.now
+    clock.now += 0.001
+    run_iterations(2)
+    assert cap.grabs == 12
+    assert cap.retrieves == 8
+
+    # 5. Pending controls (when _apply_pending_controls is deferred, preserving test_camera_recovery.py:170-180)
+    # forces immediate retrieve WITHOUT skipping via continue
+    cam.request_controls(exposure=150.0)
+    orig_apply = cam._apply_pending_controls
+    monkeypatch.setattr(cam, "_apply_pending_controls", lambda: None)
+    run_iterations(1)
+    monkeypatch.setattr(cam, "_apply_pending_controls", orig_apply)
+    assert cap.grabs == 13
+    assert cap.retrieves == 9
+
+    # 6. grab_fresh increments and decrements _fresh_waiters in try/finally
+    assert cam._fresh_waiters == 0
+    cam._frame_ts = clock.now - 10.0
+    frame, _, _ = cam.grab_fresh(after_ts=clock.now, settle_ms=0.0, timeout=0.0)
+    assert frame is None
+    assert cam._fresh_waiters == 0
+
+
+def test_reader_falls_back_to_read_without_retrieve(monkeypatch):
+    from katrain.vision import camera as camera_module
+    from katrain.vision.camera import CameraManager
+
+    clock = SimpleNamespace(now=300.0)
+    monkeypatch.setattr(camera_module.time, "monotonic", lambda: clock.now)
+
+    cam = CameraManager(device_id=0, warmup_seconds=0.0, min_decode_interval_s=0.08)
+    cam._last_demand = clock.now
+    stop = threading.Event()
+    reads = 0
+    grabs = 0
+
+    class LegacyCap:
+        def grab(self):
+            nonlocal grabs
+            grabs += 1
+            return True
+
+        def read(self):
+            nonlocal reads
+            reads += 1
+            if reads == 4:
+                stop.set()
+            return True, np.full((4, 4, 3), reads, dtype=np.uint8)
+
+    cam._read_frames(LegacyCap(), stop)
+    assert reads == 4
+    assert grabs == 0
+
+
+def test_camera_open_sets_opencv_single_thread_defensively(monkeypatch):
+    import cv2
+    from katrain.vision import camera as camera_module
+    from katrain.vision.camera import CameraManager
+
+    calls = []
+    monkeypatch.setattr(camera_module.cv2, "setNumThreads", lambda n: calls.append(n))
+
+    class MinimalCap:
+        opened = True
+
+        def isOpened(self):
+            return self.opened
+
+        def set(self, *_args):
+            return True
+
+        def get(self, prop):
+            if prop == cv2.CAP_PROP_AUTO_EXPOSURE:
+                return 3.0
+            return 0.0
+
+        def read(self):
+            return True, np.zeros((4, 4, 3), dtype=np.uint8)
+
+        def release(self):
+            self.opened = False
+
+    monkeypatch.setattr(camera_module.cv2, "VideoCapture", lambda _arg: MinimalCap())
+    cam = CameraManager(device_id=0, warmup_seconds=0.0)
+    assert cam.open() is True
+    cam.close()
+    assert calls == [1]
+
+    # Defensive: exception from cv2.setNumThreads must not break open()
+    monkeypatch.setattr(
+        camera_module.cv2,
+        "setNumThreads",
+        lambda _n: (_ for _ in ()).throw(RuntimeError("unsupported")),
+    )
+    cam2 = CameraManager(device_id=0, warmup_seconds=0.0)
+    assert cam2.open() is True
+    cam2.close()

@@ -1003,6 +1003,8 @@ async def _initialize_board(app: FastAPI, log):
             # 上次学到的引导亮度必须在**第一盏灯点亮之前**装回去 —— 晚一步就等于让用户先卡一手,
             # 那正是 09-24 那次故障(见 `_load_guidance_scale`)。
             app.state.led_glow_last_active_at = None
+            app.state.led_daylight_dimmed = False
+            app.state.led_in_daylight = False
             _load_guidance_scale(app, log)
             log.info("LED service started (port=%s)", led_config.serial_port)
     else:
@@ -1154,6 +1156,7 @@ async def _initialize_board(app: FastAPI, log):
             app.state.led_glow_settled_score = float(score)
             app.state.led_consecutive_unusable = 0
             app.state.led_last_unusable_coord = None
+            app.state.led_daylight_dimmed = False
             app.state.led_glow_last_active_at = time.time()
             _save_guidance_scale(app, scale, False, float(score), log)
 
@@ -1171,6 +1174,7 @@ async def _initialize_board(app: FastAPI, log):
             restore_auto_exposure_on_success=runtime_hardware_ae,
             recovery_gate=app.state.hardware_recovery_gate,
             on_guidance_seeded=seed_guidance_brightness,
+            on_exposure_handoff=_make_runtime_exposure_handoff(app),
         )
     else:
         app.state.geometry_calibration = None
@@ -5380,7 +5384,75 @@ LED_GLARE_CLIPPED_FRAC = 0.02
 LED_GLARE_BRIGHTEN_STEP = 1.25
 LED_GLARE_MAX_GLOW = 50000.0
 DAYLIGHT_SAFE_START_SCALE = 0.75
+DAYLIGHT_AMBIENT_THRESHOLD = 350.0
 GUIDANCE_STATE_MAX_AGE_S = 1800.0
+
+
+def _make_runtime_exposure_handoff(app: FastAPI):
+    def handoff_exposure(exposure: float) -> None:
+        vision_service = getattr(app.state, "vision", None)
+        seed_fn = getattr(vision_service, "seed_runtime_exposure", None)
+        if not callable(seed_fn) or not seed_fn(float(exposure)):
+            raise RuntimeError("vision service unavailable for runtime exposure handoff")
+
+    return handoff_exposure
+
+
+def _is_daylight_exposure(data: dict) -> bool:
+    if data.get("suppression_active") is not True:
+        return False
+    raw_exp = data.get("explicit_exposure")
+    raw_ambient = data.get("ambient_proxy")
+    if raw_exp is None or raw_ambient is None:
+        return False
+    try:
+        exp = float(raw_exp)
+        ambient = float(raw_ambient)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(exp) and math.isfinite(ambient) and exp <= 50.0 and ambient >= DAYLIGHT_AMBIENT_THRESHOLD
+
+
+def _led_is_connected(led) -> bool:
+    if led is None or not hasattr(led, "set_guidance_scale"):
+        return False
+    transport_ok = bool(led.is_connected()) if callable(getattr(led, "is_connected", None)) else True
+    board_ok = (led.is_board_connected() is not False) if callable(getattr(led, "is_board_connected", None)) else True
+    return transport_ok and board_ok
+
+
+def _handle_ambient_update(app: FastAPI, data: dict, log) -> None:
+    was_daylight = bool(getattr(app.state, "led_in_daylight", False))
+    suppression_active = data.get("suppression_active") is True
+    now_daylight = _is_daylight_exposure(data)
+
+    if not suppression_active or (was_daylight and not now_daylight):
+        app.state.led_glow_settled = False
+        app.state.led_daylight_dimmed = False
+
+    app.state.led_in_daylight = now_daylight
+
+    led = getattr(app.state, "led", None)
+    if not _led_is_connected(led):
+        return
+
+    before = float(led.guidance_scale)
+    daylight_dimmed = bool(getattr(app.state, "led_daylight_dimmed", False))
+    if now_daylight and before < DAYLIGHT_SAFE_START_SCALE and not daylight_dimmed:
+        led.set_guidance_scale(DAYLIGHT_SAFE_START_SCALE)
+        app.state.led_glow_settled = False
+        app.state.led_glow_settled_score = 0.0
+        app.state.led_consecutive_unusable = 0
+        app.state.led_last_unusable_coord = None
+        app.state.led_glow_last_active_at = time.time()
+        _save_guidance_scale(app, led.guidance_scale, False, 0.0, log)
+        log.info(
+            "Ambient update daylight lift: guidance brightness %.2f -> %.2f " "(explicit_exposure=%s ambient_proxy=%s)",
+            before,
+            led.guidance_scale,
+            data.get("explicit_exposure"),
+            data.get("ambient_proxy"),
+        )
 
 
 def _guidance_state_path(app: FastAPI):
@@ -5398,6 +5470,8 @@ def _load_guidance_scale(app: FastAPI, log) -> None:
     调亮度的环本身是好的,它只是每次重启都得从头再学一遍 —— 而「学」的代价是让用户先卡一手。
     """
     app.state.led_glow_last_active_at = None
+    app.state.led_daylight_dimmed = False
+    app.state.led_in_daylight = False
     led = getattr(app.state, "led", None)
     path = _guidance_state_path(app)
     if led is None or path is None or not hasattr(led, "set_guidance_scale") or not path.exists():
@@ -5535,6 +5609,8 @@ def _adjust_led_brightness(app: FastAPI, data: dict, log) -> None:
     transport_ok = bool(led.is_connected()) if callable(getattr(led, "is_connected", None)) else True
     board_ok = (led.is_board_connected() is not False) if callable(getattr(led, "is_board_connected", None)) else True
     led_connected = transport_ok and board_ok
+    in_daylight = _is_daylight_exposure(data)
+    daylight_dimmed = bool(getattr(app.state, "led_daylight_dimmed", False))
     now = time.time()
     last_active = getattr(app.state, "led_glow_last_active_at", None)
     is_stale_gap = last_active is not None and (now - float(last_active)) > GUIDANCE_STATE_MAX_AGE_S
@@ -5571,10 +5647,14 @@ def _adjust_led_brightness(app: FastAPI, data: dict, log) -> None:
         why = "glare"
     elif not usable:
         if dim_miss and before < DAYLIGHT_SAFE_START_SCALE:
-            if is_stale_gap:
+            if is_stale_gap or (in_daylight and not daylight_dimmed):
                 after = DAYLIGHT_SAFE_START_SCALE
                 now_settled = False
-                why = "stale-dim-boost"
+                why = (
+                    "daylight-dim-boost"
+                    if (in_daylight and not daylight_dimmed and not is_stale_gap)
+                    else "stale-dim-boost"
+                )
                 app.state.led_consecutive_unusable = 0
                 app.state.led_last_unusable_coord = None
                 app.state.led_glow_last_active_at = now
@@ -5601,7 +5681,14 @@ def _adjust_led_brightness(app: FastAPI, data: dict, log) -> None:
         app.state.led_consecutive_unusable = 0
         app.state.led_last_unusable_coord = None
         app.state.led_glow_last_active_at = now
-        effective_settled = False if (is_stale_gap and before < DAYLIGHT_SAFE_START_SCALE) else settled
+        effective_settled = (
+            False
+            if (
+                (is_stale_gap and before < DAYLIGHT_SAFE_START_SCALE)
+                or (in_daylight and before < DAYLIGHT_SAFE_START_SCALE and not daylight_dimmed)
+            )
+            else settled
+        )
         if effective_settled and LED_GLOW_RELATCH[0] <= ratio <= LED_GLOW_RELATCH[1]:
             why = "settled"  # 规则 1:调好了,小偏差就别再动它
         else:
@@ -5615,6 +5702,14 @@ def _adjust_led_brightness(app: FastAPI, data: dict, log) -> None:
                 # brightness swung it bright/dim/bright, and later readings caught the stone already on it.
                 step = min(LED_GLOW_STEP[1], max(LED_GLOW_STEP[0], ratio**0.5))
                 after = min(1.0, max(MIN_GUIDANCE_SCALE, before * step))
+                if (
+                    in_daylight
+                    and led_connected
+                    and before < DAYLIGHT_SAFE_START_SCALE
+                    and not daylight_dimmed
+                    and ratio > LED_GLOW_DEADBAND[1]
+                ):
+                    after = max(after, DAYLIGHT_SAFE_START_SCALE)
                 now_settled = False  # 偏到 RELATCH 之外 = 条件真的变了,重新开环
                 why = "reopened" if effective_settled else "converging"
     log.info(
@@ -5638,6 +5733,8 @@ def _adjust_led_brightness(app: FastAPI, data: dict, log) -> None:
     changed = abs(after - before) >= 0.02
     if changed:
         led.set_guidance_scale(after)  # the waiting lamp shows the new brightness at once
+        if in_daylight and after < before - 1e-6:
+            app.state.led_daylight_dimmed = True
     if changed or now_settled != settled:
         app.state.led_glow_settled = now_settled
         # 收敛时那次读数要记下来:下次撞上反光,盲抬那一步的上限得按它算,不能按目标值算
@@ -5746,6 +5843,9 @@ async def _vision_event_pump(app: FastAPI):
                                     "awaiting_count"
                                 ):
                                     continue
+                            if isinstance(evt, dict) and evt.get("type") == "ambient_update":
+                                _handle_ambient_update(app, evt.get("data") or {}, log)
+                                continue
                             if isinstance(evt, dict) and evt.get("type") == "led_glow":
                                 _adjust_led_brightness(app, evt.get("data") or {}, log)
                                 continue

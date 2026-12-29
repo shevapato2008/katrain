@@ -148,6 +148,7 @@ class GeometryCalibrationService:
         allow_existing_reuse=True,
         recovery_gate=None,
         on_guidance_seeded=None,
+        on_exposure_handoff=None,
     ):
         self.recovery_gate = recovery_gate
         self.led = led
@@ -155,6 +156,7 @@ class GeometryCalibrationService:
         self.restore_auto_exposure_on_success = restore_auto_exposure_on_success
         self.allow_existing_reuse = allow_existing_reuse
         self.on_guidance_seeded = on_guidance_seeded
+        self.on_exposure_handoff = on_exposure_handoff
         self._full_calibration_completed = False
         # 有人用摄像头时才做漂移检测(每次 ~0.5 s CPU)。None = 一直检测(旧行为)。
         self._drift_needed = drift_needed
@@ -1623,12 +1625,21 @@ class GeometryCalibrationService:
                     self._status["phase"] = "failed"
                     self._status["error"] = str(exc)
         finally:
+            suppressed = self._suppressed_exposure
             self._suppressed_exposure = None
             if committed and self.restore_auto_exposure_on_success:
-                try:
-                    self._restore_exposure_controls(CAMERA_AUTO_EXPOSURE_ON)
-                except Exception as exc:
-                    logger.warning("geometry hardware auto exposure resume failed: %s", exc)
+                handed_off = False
+                if suppressed is not None and self.on_exposure_handoff is not None:
+                    try:
+                        self.on_exposure_handoff(float(suppressed))
+                        handed_off = True
+                    except Exception as exc:
+                        logger.warning("geometry runtime exposure handoff failed; falling back to HW AE: %s", exc)
+                if not handed_off:
+                    try:
+                        self._restore_exposure_controls(CAMERA_AUTO_EXPOSURE_ON)
+                    except Exception as exc:
+                        logger.warning("geometry hardware auto exposure resume failed: %s", exc)
             elif not committed:
                 try:
                     self._restore_exposure_controls(exposure_snapshot)

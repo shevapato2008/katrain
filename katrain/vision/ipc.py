@@ -41,6 +41,7 @@ class CommandType(Enum):
     FINISH_HINT_LIGHTING = "finish_hint_lighting"
     DENY_STONE = "deny_stone"  # 用户在弹窗上按了「不是落子」
     RESAMPLE_CONFLICT = "resample_conflict"
+    SEED_RUNTIME_EXPOSURE = "seed_runtime_exposure"
     SHUTDOWN = "shutdown"
 
 

@@ -360,7 +360,7 @@ def test_consecutive_distinct_dim_failures_lift_scale_without_exposure_metadata(
     import katrain.web.server as server
     from katrain.web.server import DAYLIGHT_SAFE_START_SCALE, LED_GLOW_MAX_AREA
 
-    assert not hasattr(server, "DAYLIGHT_AMBIENT_THRESHOLD")
+    assert server.DAYLIGHT_AMBIENT_THRESHOLD == 350.0
 
     # 1) Same (row, col) repeated 4x must never boost 0.25 -> 0.75, and 1st unusable must not touch last_active_at
     same_coord_app = _app(0.25, settled=True)
@@ -628,3 +628,238 @@ def test_deprecated_software_ae_cli_flag_coerces_to_hardware_and_ae_target_is_no
     server.run_web()
     assert server.settings._vision_config is not None
     assert server.settings._vision_config.auto_exposure == "hardware"
+
+
+def test_daylight_threshold_requires_exposure_le_50_and_ambient_ge_350():
+    from katrain.web.server import DAYLIGHT_AMBIENT_THRESHOLD, DAYLIGHT_SAFE_START_SCALE, _is_daylight_exposure
+
+    assert DAYLIGHT_AMBIENT_THRESHOLD == 350.0
+    # Nighttime overexposure at exp=100.0, median=190 -> ambient_proxy=315.4 must NOT classify as daylight
+    night_data = {
+        "row": 5,
+        "col": 5,
+        "ok": True,
+        "score": 0.6 * LED_GLOW_TARGET,
+        "area": 300,
+        "reason": "",
+        "clipped": NO_GLARE,
+        "suppression_active": True,
+        "explicit_exposure": 100.0,
+        "ambient_proxy": 315.4,
+    }
+    assert _is_daylight_exposure(night_data) is False
+
+    # Even if ambient_proxy >= 350, exp > 50 must NOT classify as daylight
+    assert (
+        _is_daylight_exposure({"suppression_active": True, "explicit_exposure": 75.0, "ambient_proxy": 400.0}) is False
+    )
+    # Suppression inactive -> never daylight
+    assert (
+        _is_daylight_exposure({"suppression_active": False, "explicit_exposure": 25.0, "ambient_proxy": 600.0}) is False
+    )
+    # Confirmed daylight: suppression_active=True, exp <= 50.0, ambient_proxy >= 350.0
+    assert (
+        _is_daylight_exposure({"suppression_active": True, "explicit_exposure": 50.0, "ambient_proxy": 350.0}) is True
+    )
+
+    # At night (exp=100, ambient=315.4), settled=True at 0.25 with ratio=1.67 stays settled (no daylight boost)
+    night_app = _app(0.25, settled=True)
+    _adjust_led_brightness(night_app, night_data, logging.getLogger("t"))
+    assert night_app.state.led.guidance_scale == pytest.approx(0.25)
+    assert night_app.state.led.set_calls == []
+
+    # In daylight (exp=50, ambient=400), settled=True at 0.25 with ratio=1.67 breaks RELATCH and lifts to 0.75
+    day_app = _app(0.25, settled=True)
+    day_data = {**night_data, "explicit_exposure": 50.0, "ambient_proxy": 400.0}
+    _adjust_led_brightness(day_app, day_data, logging.getLogger("t"))
+    assert day_app.state.led.guidance_scale == pytest.approx(DAYLIGHT_SAFE_START_SCALE)
+    assert day_app.state.led_glow_settled is False
+
+
+def test_daylight_dimmed_prevents_075_0375_ping_pong():
+    from katrain.web.server import DAYLIGHT_SAFE_START_SCALE, _handle_ambient_update
+
+    app = _app(DAYLIGHT_SAFE_START_SCALE, settled=False)
+    app.state.led_daylight_dimmed = False
+    app.state.led_in_daylight = True
+
+    day_meta = {"suppression_active": True, "explicit_exposure": 50.0, "ambient_proxy": 420.0}
+    # 1) Too bright at 0.75 -> dims to 0.375 and latches led_daylight_dimmed=True
+    _adjust_led_brightness(
+        app,
+        {
+            "row": 3,
+            "col": 3,
+            "ok": True,
+            "score": 4.0 * LED_GLOW_TARGET,
+            "area": 300,
+            "reason": "",
+            "clipped": 0.0,
+            **day_meta,
+        },
+        logging.getLogger("t"),
+    )
+    assert app.state.led.guidance_scale == pytest.approx(0.375)
+    assert app.state.led_daylight_dimmed is True
+
+    # 2) Next reading at target score=35_000 stays at 0.375 (no bounce to 0.75)
+    app.state.led.set_calls = []
+    _adjust_led_brightness(
+        app,
+        {
+            "row": 4,
+            "col": 4,
+            "ok": True,
+            "score": LED_GLOW_TARGET,
+            "area": 300,
+            "reason": "",
+            "clipped": 0.0,
+            **day_meta,
+        },
+        logging.getLogger("t"),
+    )
+    assert app.state.led.guidance_scale == pytest.approx(0.375)
+    assert app.state.led.set_calls == []
+    assert app.state.led_glow_settled is True
+
+    # 3) Another daylight ambient_update must NOT bounce 0.375 back to 0.75 while led_daylight_dimmed is True
+    _handle_ambient_update(
+        app, {"suppression_active": True, "explicit_exposure": 25.0, "ambient_proxy": 600.0}, logging.getLogger("t")
+    )
+    assert app.state.led.guidance_scale == pytest.approx(0.375)
+    assert app.state.led.set_calls == []
+
+
+def test_ambient_update_proactively_lifts_daylight_guidance_floor_and_unlocks_on_daylight_exit(tmp_path):
+    from katrain.web.server import DAYLIGHT_SAFE_START_SCALE, _handle_ambient_update
+
+    app = _app(0.25, settled=True, hardware_vision_dir=str(tmp_path))
+    app.state.led_daylight_dimmed = False
+    app.state.led_in_daylight = False
+
+    # 1) Entering daylight proactively lifts 0.25 -> 0.75 and clears settled
+    _handle_ambient_update(
+        app,
+        {"suppression_active": True, "explicit_exposure": 50.0, "ambient_proxy": 420.0},
+        logging.getLogger("t"),
+    )
+    assert app.state.led.guidance_scale == pytest.approx(DAYLIGHT_SAFE_START_SCALE)
+    assert app.state.led_glow_settled is False
+    assert app.state.led_in_daylight is True
+
+    # Verify persisted guidance.json preserves exact 3-key schema
+    saved = json.loads((tmp_path / "led" / "guidance.json").read_text(encoding="utf-8"))
+    assert set(saved.keys()) == {"guidance_scale", "settled", "settled_score"}
+
+    # 2) Settle in daylight, then clouds roll in (exp 20 -> 75, daylight True -> False)
+    app.state.led_glow_settled = True
+    app.state.led_daylight_dimmed = True
+    _handle_ambient_update(
+        app,
+        {"suppression_active": True, "explicit_exposure": 75.0, "ambient_proxy": 260.0},
+        logging.getLogger("t"),
+    )
+    assert app.state.led_in_daylight is False
+    assert app.state.led_glow_settled is False
+    assert app.state.led_daylight_dimmed is False
+
+    # Now a score=65_000 reading (in [60_000, 70_000] relatch blind band) dims immediately instead of staying stuck
+    _read(app, 65_000.0)
+    assert app.state.led.guidance_scale < DAYLIGHT_SAFE_START_SCALE
+
+    # 3) suppression_active=False also unlocks settled and led_daylight_dimmed
+    app.state.led_glow_settled = True
+    app.state.led_daylight_dimmed = True
+    _handle_ambient_update(
+        app,
+        {"suppression_active": False, "explicit_exposure": None, "ambient_proxy": None},
+        logging.getLogger("t"),
+    )
+    assert app.state.led_in_daylight is False
+    assert app.state.led_glow_settled is False
+    assert app.state.led_daylight_dimmed is False
+
+
+def test_lazy_handoff_closure_raises_runtime_error_when_vision_missing_or_false():
+    from katrain.web.server import _make_runtime_exposure_handoff
+
+    app = SimpleNamespace(state=SimpleNamespace(vision=None))
+    handoff = _make_runtime_exposure_handoff(app)
+
+    # 1) app.state.vision is None -> RuntimeError
+    with pytest.raises(RuntimeError):
+        handoff(50.0)
+
+    # 2) Fake without seed_runtime_exposure -> RuntimeError
+    app.state.vision = SimpleNamespace()
+    with pytest.raises(RuntimeError):
+        handoff(50.0)
+
+    # 3) seed_runtime_exposure returns False -> RuntimeError
+    app.state.vision = SimpleNamespace(seed_runtime_exposure=lambda _exp: False)
+    with pytest.raises(RuntimeError):
+        handoff(50.0)
+
+    # 4) seed_runtime_exposure returns True -> succeeds
+    seen: list[float] = []
+    app.state.vision = SimpleNamespace(seed_runtime_exposure=lambda exp: seen.append(exp) or True)
+    handoff(50.0)
+    assert seen == [50.0]
+
+
+@pytest.mark.asyncio
+async def test_vision_event_pump_consumes_ambient_update_without_ws_forwarding():
+    import asyncio
+    from katrain.web.server import DAYLIGHT_SAFE_START_SCALE, _vision_event_pump
+
+    ws_q: asyncio.Queue = asyncio.Queue()
+    move_q: asyncio.Queue = asyncio.Queue()
+    events = [
+        {
+            "type": "ambient_update",
+            "data": {"suppression_active": True, "explicit_exposure": 50.0, "ambient_proxy": 420.0},
+        }
+    ]
+    polled = asyncio.Event()
+
+    class _FakeVision:
+        bound_session_id = None
+
+        def poll_events(self):
+            batch = list(events)
+            events.clear()
+            if batch:
+                polled.set()
+            return batch
+
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            vision=_FakeVision(),
+            led=_Led(0.25),
+            led_glow_settled=True,
+            led_daylight_dimmed=False,
+            led_in_daylight=False,
+            hardware_vision_dir=None,
+            hardware_recovery_gate=None,
+            vision_ws_clients={"c1": ws_q},
+            vision_move_queue=move_q,
+            vision_pump_wake=asyncio.Event(),
+            vision_pump_loop=asyncio.get_running_loop(),
+        )
+    )
+    app.state.vision_pump_wake.set()
+    task = asyncio.create_task(_vision_event_pump(app))
+    try:
+        await asyncio.wait_for(polled.wait(), timeout=2.0)
+        await asyncio.sleep(0.05)
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    assert app.state.led.guidance_scale == pytest.approx(DAYLIGHT_SAFE_START_SCALE)
+    assert app.state.led_in_daylight is True
+    assert ws_q.empty()
+    assert move_q.empty()

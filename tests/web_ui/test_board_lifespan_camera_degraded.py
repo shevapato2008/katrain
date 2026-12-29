@@ -37,6 +37,9 @@ class _SyncWorker:
     def recover_stale_leases(self):
         pass
 
+    def run_sync(self):
+        pass
+
 
 class _Connectivity:
     def __init__(self, *args, **kwargs):
@@ -222,6 +225,20 @@ def _install_board_startup_fakes(monkeypatch):
     )
     monkeypatch.setitem(
         sys.modules,
+        "katrain.web.core.baipu_history",
+        SimpleNamespace(BaipuHistoryRepository=_Repository),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "katrain.web.core.baipu_history_sync",
+        SimpleNamespace(
+            BaipuHistoryService=lambda *args, **kwargs: SimpleNamespace(
+                sync_pending=lambda *a, **k: None, wake_sync=None, connectivity=None
+            )
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
         "katrain.web.core.growth_activity",
         SimpleNamespace(GrowthActivityRepository=_Repository),
     )
@@ -361,7 +378,7 @@ async def test_board_lifespan_keeps_camera_consumers_available_during_initial_ab
         sync_state = "idle"
         bound_session_id = None
 
-        def __init__(self, config, frame_source):
+        def __init__(self, config, frame_source, **_kwargs):
             self.frame_source = frame_source
 
         def start(self):
@@ -645,7 +662,11 @@ async def test_board_lifespan_selects_camera_mode_from_atomic_hardware_state(
         server.settings,
         "_vision_config",
         SimpleNamespace(
-            enabled=True, camera_device="/dev/video73", camera_width=1280, camera_height=720, backend="fake",
+            enabled=True,
+            camera_device="/dev/video73",
+            camera_width=1280,
+            camera_height=720,
+            backend="fake",
             auto_exposure=auto_exposure,
         ),
         raising=False,
@@ -783,7 +804,7 @@ async def test_vision_only_startup_uses_geometry_from_atomic_hardware_state(
     class VisionService:
         instances = []
 
-        def __init__(self, config, frame_source):
+        def __init__(self, config, frame_source, **_kwargs):
             self.config = config
             self.frame_source = frame_source
             self.geometry_calls = []
@@ -1008,5 +1029,15 @@ async def test_capture_startup_forwards_publish_gate_to_hardware_store(server_mo
     assert profile.values["strategy"] == "hardware_auto_then_lock"
     assert "exposure" not in profile.values
     assert committed_hook is before_publish
+
+    handoff = app.state.geometry_calibration.kwargs["on_exposure_handoff"]
+    assert callable(handoff)
+    # vision is disabled -> app.state.vision is None -> handoff raises RuntimeError for fallback
+    with pytest.raises(RuntimeError):
+        handoff(50.0)
+    seen: list[float] = []
+    app.state.vision = SimpleNamespace(seed_runtime_exposure=lambda exp: seen.append(exp) or True)
+    handoff(50.0)
+    assert seen == [50.0]
 
     await _cancel_startup_tasks(app)

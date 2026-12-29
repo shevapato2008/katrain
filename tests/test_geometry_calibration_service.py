@@ -4493,3 +4493,135 @@ def test_wait_stable_suppression_no_frames_fails_without_lighting_pause(tmp_path
         assert status["error"] == "no_frames"
     finally:
         service.stop()
+
+
+def test_commit_with_suppressed_exposure_hands_off_before_clear_and_skips_hw_ae(tmp_path):
+    """Commit after exposure suppression hands off 50.0 before clearing and skips HW AE."""
+    ok_150 = np.full((64, 64, 3), 150, np.uint8)
+    over_254 = np.full((64, 64, 3), 254, np.uint8)
+    capture = _SuppressibleOverexposureCapture(
+        ae_frame_fn=lambda: over_254,
+        manual_frame_fn=lambda exp: ok_150 if exp <= 50.0 else over_254,
+        current_auto_exposure=CAMERA_AUTO_EXPOSURE_ON,
+    )
+    handed_off: list[float] = []
+    resumed: list[bool] = []
+    led = FakeLed()
+
+    service = GeometryCalibrationService(
+        led=led,
+        capture=capture,
+        save_path=tmp_path / "geometry.npz",
+        calibrator_factory=_result_calibrator_factory(CalibrationResult(ok=True, lock=_synth())),
+        restore_auto_exposure_on_success=True,
+        on_exposure_handoff=lambda exp: handed_off.append(exp),
+        on_resume=lambda: resumed.append(True),
+    )
+    service.EXPOSURE_CONVERGE_POLL_S = 0.0
+    service.EXPOSURE_SUPPRESS_SETTLE_MS = 0.0
+
+    service.start(trigger="manual", empty_confirmed=True)
+    assert service.wait(timeout=5) is True
+
+    assert service.status()["phase"] == "ready"
+    assert handed_off == [50.0]
+    assert service._suppressed_exposure is None
+    assert capture.current_auto_exposure == CAMERA_AUTO_EXPOSURE_MANUAL
+    assert capture.control_calls[-1] == (50.0, CAMERA_AUTO_EXPOSURE_MANUAL)
+    assert led.clear_calls >= 1
+    assert resumed == [True]
+    service.stop()
+
+
+def test_handoff_exception_falls_back_to_hw_ae_and_still_clears_led_and_resumes(tmp_path, caplog):
+    """An exception in on_exposure_handoff is logged, falls back to HW AE, clears LED, and resumes."""
+    ok_150 = np.full((64, 64, 3), 150, np.uint8)
+    over_254 = np.full((64, 64, 3), 254, np.uint8)
+    capture = _SuppressibleOverexposureCapture(
+        ae_frame_fn=lambda: over_254,
+        manual_frame_fn=lambda exp: ok_150 if exp <= 50.0 else over_254,
+        current_auto_exposure=CAMERA_AUTO_EXPOSURE_ON,
+    )
+    led = FakeLed()
+    resumed: list[bool] = []
+
+    def boom(_exp: float) -> None:
+        raise RuntimeError("vision worker unavailable")
+
+    service = GeometryCalibrationService(
+        led=led,
+        capture=capture,
+        save_path=tmp_path / "geometry.npz",
+        calibrator_factory=_result_calibrator_factory(CalibrationResult(ok=True, lock=_synth())),
+        restore_auto_exposure_on_success=True,
+        on_exposure_handoff=boom,
+        on_resume=lambda: resumed.append(True),
+    )
+    service.EXPOSURE_CONVERGE_POLL_S = 0.0
+    service.EXPOSURE_SUPPRESS_SETTLE_MS = 0.0
+
+    with caplog.at_level(logging.WARNING):
+        service.start(trigger="manual", empty_confirmed=True)
+        assert service.wait(timeout=5) is True
+
+    assert service.status()["phase"] == "ready"
+    assert service._suppressed_exposure is None
+    assert capture.control_calls[-1] == (None, CAMERA_AUTO_EXPOSURE_ON)
+    assert capture.current_auto_exposure == CAMERA_AUTO_EXPOSURE_ON
+    assert led.clear_calls >= 1
+    assert resumed == [True]
+    assert "vision worker unavailable" in caplog.text
+    service.stop()
+
+
+def test_commit_without_suppressed_exposure_still_restores_hw_ae(tmp_path):
+    """Normal commit without suppression does not call on_exposure_handoff and restores HW AE."""
+    capture = RestoringFakeCapture(current_auto_exposure=CAMERA_AUTO_EXPOSURE_ON, current_exposure=140.0)
+    handed_off: list[float] = []
+    service = GeometryCalibrationService(
+        led=FakeLed(),
+        capture=capture,
+        save_path=tmp_path / "geometry.npz",
+        calibrator_factory=_result_calibrator_factory(CalibrationResult(ok=True, lock=_synth())),
+        restore_auto_exposure_on_success=True,
+        on_exposure_handoff=lambda exp: handed_off.append(exp),
+    )
+
+    service.start(trigger="manual", empty_confirmed=True)
+    assert service.wait(timeout=5) is True
+
+    assert service.status()["phase"] == "ready"
+    assert handed_off == []
+    assert capture.control_calls[-1] == (None, CAMERA_AUTO_EXPOSURE_ON)
+    assert capture.current_auto_exposure == CAMERA_AUTO_EXPOSURE_ON
+    service.stop()
+
+
+def test_auto_exposure_off_skips_handoff_callback(tmp_path):
+    """When restore_auto_exposure_on_success=False (auto_exposure='off'), handoff is never called."""
+    ok_150 = np.full((64, 64, 3), 150, np.uint8)
+    over_254 = np.full((64, 64, 3), 254, np.uint8)
+    capture = _SuppressibleOverexposureCapture(
+        ae_frame_fn=lambda: over_254,
+        manual_frame_fn=lambda exp: ok_150 if exp <= 50.0 else over_254,
+        current_auto_exposure=CAMERA_AUTO_EXPOSURE_ON,
+    )
+    handed_off: list[float] = []
+    service = GeometryCalibrationService(
+        led=FakeLed(),
+        capture=capture,
+        save_path=tmp_path / "geometry.npz",
+        calibrator_factory=_result_calibrator_factory(CalibrationResult(ok=True, lock=_synth())),
+        restore_auto_exposure_on_success=False,
+        on_exposure_handoff=lambda exp: handed_off.append(exp),
+    )
+    service.EXPOSURE_CONVERGE_POLL_S = 0.0
+    service.EXPOSURE_SUPPRESS_SETTLE_MS = 0.0
+
+    service.start(trigger="manual", empty_confirmed=True)
+    assert service.wait(timeout=5) is True
+
+    assert service.status()["phase"] == "ready"
+    assert handed_off == []
+    assert capture.control_calls[-1] == (50.0, CAMERA_AUTO_EXPOSURE_MANUAL)
+    service.stop()

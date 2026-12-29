@@ -318,5 +318,7 @@ def test_skipped_measurement_when_last_raw_is_none_and_omits_exposure_fields():
     [event] = _glow_events(adapter)
     assert (event["row"], event["col"]) == (6, 8)
     assert event["ok"] is True
-    assert "ambient_proxy" not in event
+    assert event["ambient_proxy"] is None
+    assert event["explicit_exposure"] is None
+    assert event["suppression_active"] is False
     assert "exposure" not in event

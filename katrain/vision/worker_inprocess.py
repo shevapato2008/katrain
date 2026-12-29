@@ -24,10 +24,11 @@ from typing import Any, Callable
 import cv2
 import numpy as np
 
-from katrain.vision.auto_exposure import meter_brightness
+from katrain.vision.auto_exposure import compute_ambient_proxy, meter_brightness
 from katrain.vision.board_finder import BoardFinder
 from katrain.vision.board_state import BLACK, EMPTY, SUSTAIN_RADIUS, WHITE, BoardStateExtractor
-from katrain.vision.camera import CameraManager
+from katrain.vision.camera import CAMERA_AUTO_EXPOSURE_MANUAL, CAMERA_AUTO_EXPOSURE_ON, CameraManager
+from katrain.vision.runtime_exposure import BASELINE_EXPOSURE, RuntimeExposureSuppressor, UVC_SETTLE_FRAMES
 from katrain.vision.config import DEFAULT_MARGIN_CELLS, BoardConfig, CameraConfig
 from katrain.vision.diagnostic_observation import diagnostic_projection
 from katrain.vision.enhance import enhance_for_inference
@@ -385,6 +386,14 @@ class InProcessAdapter:
         # motion / geometry change / session reset so scene changes never ghost.
         self._averager = FrameAverager(config.get("frame_average", 8))
         self._last_bstats = None  # latest BrightnessStats (for the periodic log line)
+        self._runtime_exposure: RuntimeExposureSuppressor | None = (
+            RuntimeExposureSuppressor() if config.get("auto_exposure", "hardware") != "off" else None
+        )
+        self._exposure_pending_gen: int | None = None
+        self._exposure_settle_frames: int = 0
+        self._pending_ambient_emit: bool = False
+        self._last_exposure_stream_gen: int | None = None
+        self._local_exposure_rebootstrap: bool = False
         self._detector = StoneDetector(
             config.get("model_path", ""),
             backend=config.get("backend", "ultralytics"),
@@ -535,6 +544,7 @@ class InProcessAdapter:
         if self._local_confirmation_mode:
             self._local_window = None
             self._local_bootstrap_state = "unavailable"
+        self._local_exposure_rebootstrap = False
         self._sync.invalidate_confirmed_move()
         self._geometry = geometry
         self._motion_mask_cache.invalidate()
@@ -1263,7 +1273,211 @@ class InProcessAdapter:
 
         self._commit_reference(candidate, commit, target=target)
 
-    def _measure_pending_glow(self, frame: np.ndarray) -> None:
+    @staticmethod
+    def _metadata_controls_confirmed(metadata) -> bool:
+        if metadata is None:
+            return False
+        if not getattr(metadata, "ownership_known", False):
+            return False
+        if getattr(metadata, "controls_effective", None) is not True:
+            return False
+        req_gen = getattr(metadata, "controls_requested_generation", None)
+        app_gen = getattr(metadata, "controls_applied_generation", None)
+        if not isinstance(req_gen, int) or not isinstance(app_gen, int):
+            return False
+        return req_gen == app_gen
+
+    def _confirmed_manual_ambient(self, metadata) -> tuple[float | None, float | None, bool]:
+        if (
+            self._runtime_exposure is None
+            or not self._runtime_exposure.is_suppressed
+            or not self._metadata_controls_confirmed(metadata)
+        ):
+            return None, None, False
+        explicit_ae = getattr(metadata, "explicit_auto_exposure", None)
+        explicit_exp = getattr(metadata, "explicit_exposure", None)
+        if explicit_ae is None or explicit_exp is None or abs(float(explicit_ae) - CAMERA_AUTO_EXPOSURE_MANUAL) > 0.01:
+            return None, None, False
+        exp = float(explicit_exp)
+        proxy = (
+            compute_ambient_proxy(self._last_bstats.median, exp, baseline_exposure=BASELINE_EXPOSURE)
+            if self._last_bstats is not None
+            else None
+        )
+        return proxy, exp, True
+
+    def _emit_ambient_update(
+        self, *, ambient_proxy: float | None, explicit_exposure: float | None, suppression_active: bool
+    ) -> None:
+        self._emit_event(
+            {
+                "type": "ambient_update",
+                "data": {
+                    "ambient_proxy": ambient_proxy,
+                    "explicit_exposure": explicit_exposure,
+                    "suppression_active": bool(suppression_active),
+                },
+            }
+        )
+
+    def _release_runtime_exposure_if_idle(self) -> None:
+        if self.needs_frames() or self._runtime_exposure is None:
+            return
+        was_suppressed = self._runtime_exposure.is_suppressed
+        self._exposure_pending_gen = None
+        self._exposure_settle_frames = 0
+        self._pending_ambient_emit = False
+        if not was_suppressed:
+            self._runtime_exposure.clear_streaks()
+            return
+        req = getattr(self._camera, "request_controls", None)
+        if callable(req):
+            try:
+                req(auto_exposure=CAMERA_AUTO_EXPOSURE_ON)
+            except Exception:
+                logger.warning("runtime exposure release failed on idle teardown", exc_info=True)
+        self._emit_ambient_update(ambient_proxy=None, explicit_exposure=None, suppression_active=False)
+        self._runtime_exposure.reset()
+
+    def _pre_motion_runtime_exposure_settle(self, metadata, stream_generation: int) -> bool:
+        """Resolve pending exposure controls, count down UVC settle frames, and reconcile metadata.
+
+        Returns True when the current frame must be discarded as exposure_settling before motion/glow/warp.
+        """
+        suppressor = self._runtime_exposure
+        if suppressor is None:
+            return False
+
+        stream_gen_int = int(stream_generation)
+        stream_reconnected = (
+            self._last_exposure_stream_gen is not None and stream_gen_int != self._last_exposure_stream_gen
+        )
+        self._last_exposure_stream_gen = stream_gen_int
+        if stream_reconnected:
+            if suppressor.inactive_latched:
+                suppressor.reset()
+            else:
+                suppressor.clear_streaks()
+
+        if self._exposure_pending_gen is not None:
+            if metadata is None:
+                self._exposure_pending_gen = None
+            else:
+                applied_gen = getattr(metadata, "controls_applied_generation", None)
+                ownership_known = bool(getattr(metadata, "ownership_known", False))
+                if isinstance(applied_gen, int):
+                    if applied_gen < self._exposure_pending_gen:
+                        return True
+                    self._exposure_pending_gen = None
+                    if getattr(metadata, "controls_effective", None) is False:
+                        was_suppressed = suppressor.is_suppressed or self._pending_ambient_emit
+                        suppressor.mark_controls_ineffective()
+                        self._exposure_settle_frames = 0
+                        self._pending_ambient_emit = False
+                        if was_suppressed:
+                            self._emit_ambient_update(
+                                ambient_proxy=None, explicit_exposure=None, suppression_active=False
+                            )
+                        return False
+                elif applied_gen is None and ownership_known:
+                    return True
+                else:
+                    # Non-int mock or unknown ownership: never hang or TypeError.
+                    self._exposure_pending_gen = None
+
+        if self._exposure_settle_frames > 0:
+            self._exposure_settle_frames -= 1
+            return True
+
+        # Metadata reconciliation runs only when no step is pending/settling and metadata is confirmed.
+        if self._metadata_controls_confirmed(metadata):
+            explicit_ae = getattr(metadata, "explicit_auto_exposure", None)
+            explicit_exp = getattr(metadata, "explicit_exposure", None)
+            if explicit_ae is not None and abs(float(explicit_ae) - CAMERA_AUTO_EXPOSURE_MANUAL) <= 0.01:
+                if explicit_exp is not None and not suppressor.is_suppressed:
+                    suppressor.seed_suppressed(float(explicit_exp))
+                    self._pending_ambient_emit = True
+            elif explicit_ae is not None and abs(float(explicit_ae) - CAMERA_AUTO_EXPOSURE_ON) <= 0.01:
+                if suppressor.is_suppressed:
+                    suppressor.reset()
+                    self._pending_ambient_emit = False
+                    self._emit_ambient_update(ambient_proxy=None, explicit_exposure=None, suppression_active=False)
+        return False
+
+    def _observe_runtime_exposure(self, metadata, now: float) -> bool:
+        """Emit deferred post-settle ambient_update and run RuntimeExposureSuppressor.observe().
+
+        Returns True when an exposure transition was initiated and the current trigger frame should be skipped.
+        """
+        suppressor = self._runtime_exposure
+        if suppressor is None or self._last_bstats is None:
+            return False
+
+        if self._pending_ambient_emit:
+            ambient_proxy, explicit_exposure, suppression_active = self._confirmed_manual_ambient(metadata)
+            if suppression_active:
+                self._pending_ambient_emit = False
+                self._emit_ambient_update(
+                    ambient_proxy=ambient_proxy,
+                    explicit_exposure=explicit_exposure,
+                    suppression_active=True,
+                )
+
+        active_color = self._active_expected_color()
+        about_to_confirm = (
+            self._move_detector.about_to_confirm_for(active_color)
+            if isinstance(self._move_detector, MoveDetector)
+            else (getattr(self._move_detector, "about_to_confirm", False) is True)
+        )
+        if (
+            self._local_window is not None
+            or bool(self._glow_pending)
+            or self._hint_gate.holds_moves
+            or about_to_confirm
+        ):
+            return False
+
+        action = suppressor.observe(self._last_bstats, now)
+        if action.kind not in ("set_manual", "release_auto"):
+            return False
+
+        req = getattr(self._camera, "request_controls", None)
+        if not callable(req):
+            suppressor.mark_controls_ineffective()
+            return False
+
+        if action.kind == "set_manual":
+            gen = req(exposure=action.exposure, auto_exposure=action.auto_exposure)
+            self._pending_ambient_emit = True
+        else:
+            gen = req(auto_exposure=action.auto_exposure)
+            self._pending_ambient_emit = False
+            self._emit_ambient_update(ambient_proxy=None, explicit_exposure=None, suppression_active=False)
+
+        self._exposure_pending_gen = gen if (isinstance(gen, int) and gen > 0) else None
+        self._exposure_settle_frames = UVC_SETTLE_FRAMES
+        self._invalidate_reference("runtime_exposure")
+        self._averager.reset()
+        self._motion_filter.reset()
+        self._last_raw = None
+        self._last_bstats = None
+        if self._reference_attempt is not None:
+            self._reference_attempt.spent = 0
+            self._reference_attempt.not_before = 0.0
+        if self._local_confirmation_mode and self._local_bootstrap_state in ("ready", "bootstrap"):
+            was_ready = self._local_bootstrap_state == "ready"
+            self._local_bootstrap_state = "bootstrap"
+            self._local_bootstrap_started = now
+            self._local_bootstrap_deadline = now + LOCAL_BOOTSTRAP_SECONDS
+            if self._reference_attempt is not None:
+                self._reference_attempt.failed_stream = None
+                self._reference_attempt.failed_seq = -1
+            self._reference_pending_at = now
+            if was_ready:
+                self._local_exposure_rebootstrap = True
+        return True
+
+    def _measure_pending_glow(self, frame: np.ndarray, metadata=None) -> None:
         """Measure each newly lit lamp that is still a bare lamp (no stone on the camera's board there) and
         report it as a led_glow event. The AI's move is already on the expected board while its lamp waits
         for the player, so only the camera's own board decides "bare"."""
@@ -1299,6 +1513,7 @@ class InProcessAdapter:
                     f"({r},{c})={'ok' if x.ok else x.reason}:{x.score:.0f}/clip{clip:.3f}" for r, c, x, clip in readings
                 ),
             )
+        ambient_proxy, explicit_exposure, suppression_active = self._confirmed_manual_ambient(metadata)
         self._emit_event(
             {
                 "type": "led_glow",
@@ -1316,6 +1531,9 @@ class InProcessAdapter:
                     # score 全是 0.0,max 返回第一个 ⇒ **reason 恒为蓝通道的 low_signal**。于是反光、手挡住、
                     # 串口掉线、几何锁过期、整帧过曝全读成同一个字符串。真正分得开的是这个数。
                     "clipped": round(float(clipped), 4),
+                    "ambient_proxy": ambient_proxy,
+                    "explicit_exposure": explicit_exposure,
+                    "suppression_active": suppression_active,
                 },
             }
         )
@@ -1753,6 +1971,7 @@ class InProcessAdapter:
     def _expire_local_activity(self, now: float) -> None:
         if self._local_bootstrap_state == "bootstrap" and now >= self._local_bootstrap_deadline:
             self._local_bootstrap_state = "unavailable"
+            self._local_exposure_rebootstrap = False
         if self._local_window is not None and now >= self._local_window.deadline_monotonic:
             self._local_window = None
             if self._expected_np is not None:
@@ -1796,6 +2015,8 @@ class InProcessAdapter:
                 self._consecutive_none_frames = 0
                 self._last_raw = None
                 self._last_bstats = None
+                if self._runtime_exposure is not None:
+                    self._runtime_exposure.clear_streaks()
             tr = _FrameTrace(loop_start) if os.path.exists(TRACE_FLAG) else None
 
             observer = self._observer
@@ -1861,6 +2082,22 @@ class InProcessAdapter:
             motion_stable = False
             if frame is not None:
                 self._consecutive_none_frames = 0
+                if self._pre_motion_runtime_exposure_settle(metadata, stream_generation):
+                    self._averager.reset()
+                    self._motion_filter.reset()
+                    self._last_raw = None
+                    self._last_bstats = None
+                    self._clear_reference_source()
+                    if self._local_window is not None:
+                        self._local_window.reset_lighting()
+                    self._frame_usable = False
+                    self._frame_unusable_reason = "exposure_settling"
+                    self._last_published_board = None
+                    self._publish_status(None)
+                    elapsed = time.monotonic() - loop_start
+                    if target_interval > elapsed:
+                        time.sleep(target_interval - elapsed)
+                    continue
             if frame is not None and (not local_active or local_inference):
                 motion_stable = self._motion_is_stable(frame)
             if frame is None or not motion_stable:
@@ -1878,7 +2115,7 @@ class InProcessAdapter:
                 if self._glow_wait > 0:
                     self._glow_wait -= 1
                 else:
-                    self._measure_pending_glow(frame)
+                    self._measure_pending_glow(frame, metadata=metadata)
             if tr:
                 tr.mark("motion")
                 tr.note(f"still={int(motion_stable)} {self._motion_diagnostic()}")
@@ -1893,6 +2130,15 @@ class InProcessAdapter:
                     window = self._local_window if not self._hint_gate.holds_moves else None
                     # Meter the raw warped frame (pre-average, pre-CLAHE) for diagnostic logging.
                     self._last_bstats = meter_brightness(warped)
+                    if self._observe_runtime_exposure(metadata, time.monotonic()):
+                        self._frame_usable = False
+                        self._frame_unusable_reason = "exposure_settling"
+                        self._last_published_board = None
+                        self._publish_status(None)
+                        elapsed = time.monotonic() - loop_start
+                        if target_interval > elapsed:
+                            time.sleep(target_interval - elapsed)
+                        continue
                     if window is not None and local_inference:
                         _ok, light_reason, light_stats = check_frame_exposure(warped)
                         # Real camera owners use None while runtime controls are unknown/pending.
@@ -2122,6 +2368,7 @@ class InProcessAdapter:
                     if self._local_confirmation_mode and self._local_bootstrap_state == "bootstrap":
                         if self._reference is not None:
                             self._local_bootstrap_state = "ready"
+                            self._local_exposure_rebootstrap = False
                     local_window = window
                     active_expected_color = (
                         local_window.expected_color if local_window is not None else self._expected_color
@@ -2838,9 +3085,11 @@ class InProcessAdapter:
         if self._local_confirmation_mode:
             # Bootstrap validates the real reference against the current game. Local idle
             # deliberately never feeds _sync.update, so finish its pose transition here.
+            if self._local_bootstrap_state != "bootstrap":
+                self._local_exposure_rebootstrap = False
             if local_ready:
                 self._sync.confirm_pose_lock()
-            else:
+            elif not (self._local_exposure_rebootstrap and self._local_bootstrap_state == "bootstrap"):
                 self._sync.bind()
         current = (
             self._reference_target is not None
@@ -2971,6 +3220,7 @@ class InProcessAdapter:
                 self._clear_conflict_state()
                 self._clear_suppressed_pending_illegal()
                 self._sync.invalidate_confirmed_move()
+                self._local_exposure_rebootstrap = False
                 self._game_over = False
                 self._bound = True
                 self._paused = False  # defensive reset against a previous session's leftover pause
@@ -3001,6 +3251,7 @@ class InProcessAdapter:
                 self._local_confirmation_game_id = None
                 self._local_window = None
                 self._local_bootstrap_state = "idle"
+                self._local_exposure_rebootstrap = False
                 self._game_over = False
                 self._bound = False
                 self._sync = SyncStateMachine()
@@ -3023,6 +3274,17 @@ class InProcessAdapter:
                 self._ref_evidence[:] = 0
                 self._reference_conflict_attempted.clear()
                 self._drop_denials("unbind")
+                self._release_runtime_exposure_if_idle()
+            elif cmd.action == CommandType.SEED_RUNTIME_EXPOSURE:
+                if self._runtime_exposure is not None:
+                    exp = cmd.data.get("exposure")
+                    if exp is not None:
+                        self._runtime_exposure.seed_suppressed(float(exp))
+                        self._runtime_exposure.clear_streaks()
+                        self._exposure_pending_gen = None
+                        self._exposure_settle_frames = UVC_SETTLE_FRAMES
+                        self._pending_ambient_emit = True
+                        self._last_bstats = None
             elif cmd.action == CommandType.CONFIRM_POSE_LOCK:
                 self._sync.invalidate_confirmed_move()
                 self._sync.confirm_pose_lock()
@@ -3067,6 +3329,7 @@ class InProcessAdapter:
                 self._local_confirmation_session_id = session_id
                 self._local_confirmation_game_id = game_id
                 self._local_window = None
+                self._local_exposure_rebootstrap = False
                 self._reset_local_accumulators()
                 self._frame_usable = False
                 self._frame_unusable_reason = ""
@@ -3386,6 +3649,8 @@ class InProcessAdapter:
                     self._ref_disputed[:] = False
                     self._ref_evidence[:] = 0
                     self._reference_conflict_attempted.clear()
+                if not self._monitor:
+                    self._release_runtime_exposure_if_idle()
             elif cmd.action == CommandType.SET_PAUSED:
                 self._paused = cmd.data.get("paused", False)
             elif cmd.action == CommandType.SET_MOVE_ARMED:
@@ -3413,6 +3678,7 @@ class InProcessAdapter:
                     self._promoter.reset()
                     self._local_window = None
                     self._reference_candidate = None
+                    self._release_runtime_exposure_if_idle()
             elif cmd.action == CommandType.PAUSE_DETECTION:
                 self._paused = True
             elif cmd.action == CommandType.RESUME_DETECTION:

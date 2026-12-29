@@ -266,6 +266,15 @@ class VisionService:
         self._worker.send_command(WorkerCommand(action=CommandType.CONFIRM_POSE_LOCK))
         return True
 
+    def seed_runtime_exposure(self, exposure: float) -> bool:
+        """Hand off calibration's suppressed manual exposure to the runtime suppressor."""
+        if self._worker is None or getattr(self._config, "auto_exposure", "hardware") == "off":
+            return False
+        self._worker.send_command(
+            WorkerCommand(action=CommandType.SEED_RUNTIME_EXPOSURE, data={"exposure": float(exposure)})
+        )
+        return True
+
     @property
     def binding_epoch(self) -> int:
         return self._binding_epoch

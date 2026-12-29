@@ -61,7 +61,7 @@ const TimerSide = ({ label, time, isActive, isLow }: {
         sx={{
           fontFamily: KIOSK_MONO,
           color: isLow ? 'error.main' : 'text.primary',
-          animation: isLow && isActive ? 'pulse 1s infinite' : 'none',
+          animation: isLow && isActive ? 'pulse 1s steps(2, end) infinite' : 'none',
           '@keyframes pulse': {
             '0%, 100%': { opacity: 1 },
             '50%': { opacity: 0.5 },

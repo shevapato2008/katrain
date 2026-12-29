@@ -992,6 +992,15 @@ describe('GamePage', () => {
       expect(screen.getByTestId('ai-thinking')).toBeInTheDocument();
     });
 
+    it('renders .kiosk-stepped-dot instead of CircularProgress SVG inside ai-thinking', () => {
+      mockGameState = makeGameState({ players_info: aiVsHuman, player_to_move: 'W', end_result: null });
+      renderPage();
+      const banner = screen.getByTestId('ai-thinking');
+      expect(banner.querySelector('.kiosk-stepped-dot')).not.toBeNull();
+      expect(banner.querySelector('.MuiCircularProgress-root')).toBeNull();
+      expect(banner.querySelector('svg')).toBeNull();
+    });
+
     it('hides ai-thinking while the physical layer is confirming (move_pending), per B1.3 showThinking', () => {
       mockLatestEvent = { type: 'move_pending', data: {} };
       mockGameState = makeGameState({ players_info: aiVsHuman, player_to_move: 'W', end_result: null });

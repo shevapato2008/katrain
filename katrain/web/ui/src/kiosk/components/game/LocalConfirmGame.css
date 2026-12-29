@@ -59,7 +59,7 @@
 .lc-actions button:active:not(:disabled),.lc-view-toggles button:active,.lc-header button:active:not(:disabled) { background:#344b3e; }
 .lc-confirm:active:not(:disabled) { background:#8bd5a5; }
 .lc-seat button:focus-visible,.lc-header button:focus-visible { outline:3px solid #c3e6d0; outline-offset:3px; }
-.lc-spinner { height:23px; width:23px; border:2px solid #ffffff40; border-top-color:#e6f0e8; border-radius:50%; animation:lc-spin 900ms linear infinite; }
+.lc-spinner { height:23px; width:23px; border:2px solid #ffffff40; border-top-color:#e6f0e8; border-radius:50%; animation:lc-spin 1200ms steps(8, end) infinite; }
 @keyframes lc-spin { to { transform:rotate(360deg); } }
 .kiosk-board.lc-board { width:512px; height:512px; position:relative; border-radius:10px; background:#70512f; }
 .lc-board .kiosk-board__play { position:relative; }

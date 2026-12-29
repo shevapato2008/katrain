@@ -918,11 +918,7 @@ body[data-kiosk-typography],
 .kiosk-ribbon__cell[data-t="done"] { background: var(--accent); }
 .kiosk-ribbon__cell[data-t="now"] {
   background: var(--accent);
-  animation: kiosk-ribbon-pulse 1.1s ease-in-out infinite;
-}
-@keyframes kiosk-ribbon-pulse { 0%, 100% { opacity: 1 } 50% { opacity: .2 } }
-@media (prefers-reduced-motion: reduce) {
-  .kiosk-ribbon__cell[data-t="now"] { animation: none }
+  animation: none;
 }
 
 .kiosk-ribbon__scale {

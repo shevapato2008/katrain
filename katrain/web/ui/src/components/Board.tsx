@@ -193,9 +193,10 @@ const Board: React.FC<BoardProps> = ({
   }, [gameState, analysisToggles, canvasSize, engineOverlay, hintMoves, rankedCandidates, externalRulers, suppressEndResultOverlay, imagesReady, assetsVersion, boardStyle, stoneStyle, previewMove, interactionDisabled, digitFont]);
 
   useEffect(() => {
-    // Only run animation when pulsing hints are visible (~10fps is enough for pulse)
+    // Only run animation when pulsing hints are visible (~10fps is enough for pulse);
+    // kiosk externalRulers mode renders static single-shot rings to avoid continuous canvas redraws.
     const needsAnimation = (hintMoves && hintMoves.length > 0) || (analysisToggles.hints && gameState?.analysis?.moves?.length > 0);
-    if (needsAnimation) {
+    if (!externalRulers && needsAnimation) {
       const interval = setInterval(renderBoard, 100);
       return () => clearInterval(interval);
     }
@@ -356,9 +357,9 @@ const Board: React.FC<BoardProps> = ({
           ctx.stroke();
         }
 
-        // Best move highlight - Dynamic Pulsing Ring
+        // Best move highlight - Dynamic Pulsing Ring (static single-shot in kiosk externalRulers)
         if (index === 0) {
-          const pulse = Math.sin(time * 3) * 0.5 + 0.5; // 0 to 1 pulse
+          const pulse = externalRulers ? 0.5 : Math.sin(time * 3) * 0.5 + 0.5; // 0 to 1 pulse
           
           // Layer 1: Core White Ring
           ctx.strokeStyle = `rgba(255, 255, 255, ${0.8 + pulse * 0.2})`;

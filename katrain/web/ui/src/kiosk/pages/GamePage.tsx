@@ -1468,7 +1468,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
     </div>
   ) : lobbyCountRetry ? (
     <div className="gstatus" data-testid="lobby-count-error" data-tone={counting ? undefined : 'bad'} role="alert">
-      {counting && <CircularProgress size={14} />}
+      {counting && <span className="kiosk-stepped-dot" aria-hidden="true" />}
       <div>
         <b>{counting ? t('game:count_recounting', '正在重新数子…') : countPending ? t('game:count_waiting_opponent', '等待对方确认数子') : t('game:count_auto_failed', '自动数子失败')}</b>
         <span>{countNoticeText ?? t('game:count_result_pending', '棋局已停手，数子成功后才会显示正式结果。')}</span>
@@ -1492,7 +1492,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
     </div>
   ) : activeOgsScoring ? (
     <div className="gstatus" data-testid="ogs-scoring-status" data-tone={activeOgsScoring.status === 'error' ? 'bad' : undefined}>
-      {activeOgsScoring.status === 'sending' && <CircularProgress size={14} />}
+      {activeOgsScoring.status === 'sending' && <span className="kiosk-stepped-dot" aria-hidden="true" />}
       <div>
         <b>{activeOgsScoring.status === 'error'
           ? t('game:ogs_scoring_failed', 'OGS 操作未送达')
@@ -1506,7 +1506,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
     </div>
   ) : (timeoutLoserColor || autoCount.status !== 'idle') ? (
     <div className="gstatus" data-testid="auto-count-status" data-tone={timeoutLoserColor || autoCount.status === 'failed' ? 'bad' : undefined}>
-      {!timeoutLoserColor && autoCount.status === 'counting' && <CircularProgress size={14} />}
+      {!timeoutLoserColor && autoCount.status === 'counting' && <span className="kiosk-stepped-dot" aria-hidden="true" />}
       <div>
         <b>
           {timeoutLoserColor
@@ -1567,7 +1567,7 @@ const GamePage = ({ engineMode = false }: { engineMode?: boolean }) => {
         <Box data-testid="ai-thinking" className="gthink"
           sx={{ display: 'flex', alignItems: 'center', gap: 1, px: 2, py: 0.75, borderRadius: 2,
                 bgcolor: 'var(--raise2)', border: '1px solid', borderColor: 'primary.main' }}>
-          <CircularProgress size={16} sx={{ color: 'primary.main' }} />
+          <span className="kiosk-stepped-dot" aria-hidden="true" />
           <Typography sx={{ color: 'primary.main' }}>{t('AI is thinking…', 'AI 思考中…')}</Typography>
         </Box>
       )}

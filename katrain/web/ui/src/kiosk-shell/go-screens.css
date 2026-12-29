@@ -1645,7 +1645,7 @@ button.kiosk-row:focus-visible { outline: 2px solid var(--accent); outline-offse
   background: var(--raise); overflow: hidden; }
 .wbar__loop { position: absolute; top: 0; bottom: 0; left: 0; width: 34%; border-radius: 999px;
   background: linear-gradient(90deg, transparent, var(--accent) 26%, var(--accent) 74%, transparent);
-  animation: wloop 1.5s ease-in-out infinite; }
+  animation: wloop 2.4s steps(6, end) infinite; }
 @keyframes wloop { from { transform: translateX(-100%); } to { transform: translateX(295%); } }
 @media (prefers-reduced-motion: reduce) { .wbar__loop { animation-duration: 4s; } }
 .wdlg__row { display: flex; align-items: baseline; gap: 12px; margin-top: 9px; }
@@ -2695,14 +2695,19 @@ button.kiosk-row.figrow { flex: none; }
 .kiosk-attention-marker {
   position: absolute; z-index: 8; width: 32px; height: 32px;
   transform: translate(-50%, -50%); border: 3px solid #b66cf2; border-radius: 50%;
-  box-shadow: 0 0 0 2px #faf1e8, 0 0 0 7px #692b9b72, 0 0 17px #a65cff;
-  pointer-events: none; animation: kiosk-attention-pulse 1.4s ease-in-out infinite;
+  box-shadow: 0 0 0 2px #faf1e8, 0 0 0 5px #692b9bb8;
+  pointer-events: none;
 }
-@keyframes kiosk-attention-pulse {
-  50% { box-shadow: 0 0 0 2px #faf1e8, 0 0 0 10px #692b9b52, 0 0 23px #a65cff; }
+
+.kiosk-stepped-dot {
+  display: inline-block; flex: none; width: 10px; height: 10px; border-radius: 50%;
+  background: var(--accent, currentColor);
+  animation: kiosk-stepped-dot-pulse 1.2s steps(4, end) infinite;
+  @media (prefers-reduced-motion: reduce) { animation: none; }
 }
-@media (prefers-reduced-motion: reduce) {
-  .kiosk-attention-marker { animation: none; }
+@keyframes kiosk-stepped-dot-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.25; }
 }
 
 /* Reports share the actual 460 × 516 rail. Keep its six rows fixed; transient

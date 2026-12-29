@@ -121,4 +121,25 @@ describe('Board end-result overlay', () => {
     expect(ctx.drawImage).not.toHaveBeenCalled();
   });
 
+  test('does not schedule 10fps hint pulse setInterval when externalRulers is true', () => {
+    const { ctx } = mockContext();
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => ctx) as never;
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+    try {
+      const hintMoves = [{ coords: [3, 3], winrate: 0.55, scoreLead: 0.8 }];
+      render(
+        <Board
+          gameState={{ ...baseState, end_result: null }}
+          onMove={() => {}}
+          analysisToggles={{}}
+          hintMoves={hintMoves}
+          externalRulers={true}
+        />,
+      );
+      expect(setIntervalSpy).not.toHaveBeenCalledWith(expect.any(Function), 100);
+    } finally {
+      setIntervalSpy.mockRestore();
+    }
+  });
+
 });

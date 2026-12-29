@@ -47,6 +47,7 @@ from katrain.vision.gating import (
     should_detect_moves,
     should_feed_sync,
     should_feed_sync_frame,
+    should_recover_sync_while_paused,
     should_suppress_pending_illegal_change,
     should_suppress_same_frame_illegal_change,
 )
@@ -2424,18 +2425,30 @@ class InProcessAdapter:
                     mean_confidence = mean_detection_confidence(detections)
 
                     pending_sync_events = []
+                    setup_active = self._setup_active()
                     sync_should_run = (
                         not self._local_confirmation_mode
                         and not self._hint_gate.holds_moves
                         and should_feed_sync(
                             self._game_active,
-                            self._monitor or self._sync.state == SyncState.SETUP_IN_PROGRESS,
+                            self._monitor or setup_active,
                             self._paused,
                         )
                         and should_feed_sync_frame(frame is not None, motion_stable)
                     )
-                    if sync_should_run:
-                        exempt_cells: set[tuple[int, int]] = set()
+                    sync_should_recover_paused = (
+                        not self._local_confirmation_mode
+                        and not self._hint_gate.holds_moves
+                        and should_recover_sync_while_paused(
+                            self._game_active,
+                            self._monitor or setup_active,
+                            self._paused,
+                            self._sync.state.value,
+                        )
+                        and should_feed_sync_frame(frame is not None, motion_stable)
+                    )
+                    exempt_cells: set[tuple[int, int]] = set()
+                    if sync_should_run or (sync_should_recover_paused and exposure_ok):
                         md = self._move_detector
                         if self._expected_np is not None and observed_board is not None:
                             cand_cells = [
@@ -2450,19 +2463,37 @@ class InProcessAdapter:
                                 exempt_cells = candidate_capture_exempt_cells(
                                     self._expected_np, observed_board, cand_cells
                                 )
+                    if sync_should_run:
                         pending_sync_events = self._sync.update(
                             observed_board=observed_board,
                             mean_confidence=mean_confidence,
                             board_detected=board_detected,
                             legal_capture_exempt=exempt_cells or None,
                         )
-                        if any(evt.type == SyncEventType.SYNCED for evt in pending_sync_events):
-                            self._clear_suppressed_pending_illegal()
                         if any(evt.type == SyncEventType.SETUP_COMPLETE for evt in pending_sync_events):
                             # Rebase move detection on the freshly converged board so a later
                             # arm doesn't diff against a stale baseline.
                             self._move_detector.force_sync(observed_board)
                             self._clear_suppressed_pending_illegal()
+                    elif sync_should_recover_paused:
+                        recover_fn = getattr(self._sync, "recover_while_paused", None)
+                        if callable(recover_fn):
+                            if exposure_ok:
+                                raw = recover_fn(
+                                    observed_board=observed_board,
+                                    mean_confidence=mean_confidence,
+                                    board_detected=True,
+                                    legal_capture_exempt=exempt_cells or None,
+                                )
+                            else:
+                                raw = recover_fn(
+                                    observed_board=None,
+                                    mean_confidence=0.0,
+                                    board_detected=False,
+                                )
+                            pending_sync_events = list(raw) if isinstance(raw, (list, tuple)) else []
+                    if any(evt.type == SyncEventType.SYNCED for evt in pending_sync_events):
+                        self._clear_suppressed_pending_illegal()
 
                     sync_state_val = self._sync.state.value
                     self._frame_usable = bool(
@@ -2990,43 +3021,60 @@ class InProcessAdapter:
                 not board_detected
                 and not self._local_confirmation_mode
                 and not self._hint_gate.holds_moves
-                and should_feed_sync(
-                    self._game_active, self._monitor or self._sync.state == SyncState.SETUP_IN_PROGRESS, self._paused
-                )
                 and should_feed_sync_frame(frame is not None, motion_stable)
                 and (frame is not None or self._consecutive_none_frames >= 3)
             ):
-                self._record_dump_frame(
-                    observation_seq=self._observation_seq,
-                    frame_seq=camera_seq,
-                    exposure_ok=False,
-                    motion_still=motion_stable,
-                    board_detected=False,
-                    delta_count=0,
-                    pending_move=None,
-                    raw_frame=frame,
+                setup_active = self._setup_active()
+                sync_should_run_lost = should_feed_sync(self._game_active, self._monitor or setup_active, self._paused)
+                sync_should_recover_paused_lost = should_recover_sync_while_paused(
+                    self._game_active,
+                    self._monitor or setup_active,
+                    self._paused,
+                    self._sync.state.value,
                 )
-                events = self._sync.update(
-                    observed_board=observed_board,
-                    mean_confidence=mean_confidence,
-                    board_detected=board_detected,
-                )
-                if any(evt.type == SyncEventType.SETUP_COMPLETE for evt in events):
-                    # Rebase move detection on the freshly converged board so a later
-                    # arm doesn't diff against a stale baseline.
-                    self._move_detector.force_sync(observed_board)
-                for evt in events:
-                    if evt.type in (SyncEventType.ILLEGAL_CHANGE, SyncEventType.BOARD_LOST):
-                        emit_diag_log(logger, evt.type.value, self._diag_ring, data=evt.data)
-                        self._maybe_schedule_debug_dump(evt.type.value, data=evt.data)
-                    self._emit_event(
-                        {
-                            "type": evt.type.value,
-                            "data": evt.data,
-                            "binding_epoch": getattr(self, "_binding_epoch", 0),
-                            "expected_revision": getattr(self, "_expected_revision", 0),
-                        }
-                    )
+                if sync_should_run_lost or sync_should_recover_paused_lost:
+                    events = []
+                    if sync_should_run_lost:
+                        self._record_dump_frame(
+                            observation_seq=self._observation_seq,
+                            frame_seq=camera_seq,
+                            exposure_ok=False,
+                            motion_still=motion_stable,
+                            board_detected=False,
+                            delta_count=0,
+                            pending_move=None,
+                            raw_frame=frame,
+                        )
+                        events = self._sync.update(
+                            observed_board=observed_board,
+                            mean_confidence=mean_confidence,
+                            board_detected=board_detected,
+                        )
+                        if any(evt.type == SyncEventType.SETUP_COMPLETE for evt in events):
+                            # Rebase move detection on the freshly converged board so a later
+                            # arm doesn't diff against a stale baseline.
+                            self._move_detector.force_sync(observed_board)
+                    else:
+                        recover_fn = getattr(self._sync, "recover_while_paused", None)
+                        if callable(recover_fn):
+                            raw = recover_fn(
+                                observed_board=None,
+                                mean_confidence=mean_confidence,
+                                board_detected=False,
+                            )
+                            events = list(raw) if isinstance(raw, (list, tuple)) else []
+                    for evt in events:
+                        if evt.type in (SyncEventType.ILLEGAL_CHANGE, SyncEventType.BOARD_LOST):
+                            emit_diag_log(logger, evt.type.value, self._diag_ring, data=evt.data)
+                            self._maybe_schedule_debug_dump(evt.type.value, data=evt.data)
+                        self._emit_event(
+                            {
+                                "type": evt.type.value,
+                                "data": evt.data,
+                                "binding_epoch": getattr(self, "_binding_epoch", 0),
+                                "expected_revision": getattr(self, "_expected_revision", 0),
+                            }
+                        )
 
             self._publish_status(
                 observed_board if (self._frame_usable or self._frame_unusable_reason == "paused") else None
@@ -3045,6 +3093,12 @@ class InProcessAdapter:
         if self._owns_camera:
             self._camera.close()
 
+    def _setup_active(self) -> bool:
+        return bool(
+            self._sync.state == SyncState.SETUP_IN_PROGRESS
+            or isinstance(getattr(self._sync, "_target_board", None), np.ndarray)
+        )
+
     def needs_frames(self) -> bool:
         """有人要看棋盘才处理画面:实体对局绑定、做题/摆谱监视、摆棋准备、有人开着识别预览。"""
         return bool(
@@ -3052,7 +3106,7 @@ class InProcessAdapter:
             or (self._bound and not self._game_over)
             or self._monitor
             or self._viewer_active
-            or self._sync.state == SyncState.SETUP_IN_PROGRESS
+            or self._setup_active()
         )
 
     def _publish_status(self, observed_board) -> None:

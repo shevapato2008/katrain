@@ -102,6 +102,10 @@ def should_feed_sync(bound: bool, monitor: bool, paused: bool) -> bool:
     return (bound or monitor) and not paused
 
 
+def should_recover_sync_while_paused(bound: bool, monitor: bool, paused: bool, sync_state: str) -> bool:
+    return bool((bound or monitor) and paused and sync_state in ("board_lost", "degraded"))
+
+
 def should_feed_sync_frame(frame_present: bool, motion_stable: bool) -> bool:
     """Ignore hand-motion frames without hiding real camera/board loss."""
     return not frame_present or motion_stable

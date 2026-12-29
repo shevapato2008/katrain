@@ -1107,3 +1107,294 @@ def test_recovery_rearms_exact_ack_for_changed_board_at_same_node():
     expected = board_with({(3, 3): BLACK})
     sm.set_expected_board(expected, expected_node_id=16, recovery_id="restore")
     assert sm.update(expected) == [SyncEvent(SyncEventType.SYNCED, {"expected_node_id": 16, "recovery_id": "restore"})]
+
+
+class TestSyncStateMachineRecoverWhilePaused:
+    def _lost_machine(self, expected: np.ndarray, *, prev_expected: np.ndarray | None = None, **kwargs):
+        sm = SyncStateMachine(board_size=19, **kwargs)
+        sm.bind()
+        sm.confirm_pose_lock()
+        if prev_expected is not None:
+            sm.set_expected_board(prev_expected)
+            sm.update(prev_expected.copy(), mean_confidence=0.95, timestamp=100.0)
+        sm.set_expected_board(expected)
+        events = sm.update(None, mean_confidence=0.0, board_detected=False, timestamp=101.0)
+        assert sm.state == SyncState.BOARD_LOST
+        assert [e.type for e in events] == [SyncEventType.BOARD_LOST]
+        return sm
+
+    def _degraded_machine(self, expected: np.ndarray, *, prev_expected: np.ndarray | None = None, **kwargs):
+        sm = SyncStateMachine(board_size=19, degraded_enter_seconds=10.0, degraded_exit_seconds=5.0, **kwargs)
+        sm.bind()
+        sm.confirm_pose_lock()
+        if prev_expected is not None:
+            sm.set_expected_board(prev_expected)
+            sm.update(prev_expected.copy(), mean_confidence=0.95, timestamp=100.0)
+        sm.set_expected_board(expected)
+        obs = prev_expected.copy() if prev_expected is not None else expected.copy()
+        sm.update(obs, mean_confidence=0.2, timestamp=101.0)
+        events = sm.update(obs, mean_confidence=0.2, timestamp=112.0)
+        assert sm.state == SyncState.DEGRADED
+        assert [e.type for e in events] == [SyncEventType.DEGRADED]
+        return sm
+
+    def test_recover_while_paused_exits_board_lost_on_clean_or_placement_pending_board(self):
+        # Clean exact match
+        expected = board_with({(3, 3): BLACK, (15, 15): WHITE})
+        sm = self._lost_machine(expected)
+        events = sm.recover_while_paused(expected.copy(), mean_confidence=0.9, board_detected=True, timestamp=102.0)
+        assert sm.state == SyncState.SYNCED
+        assert sm._deferred_synced_emit is True
+        assert [e.type for e in events] == [SyncEventType.BOARD_REACQUIRED]
+
+        # Single placement_pending AI move (like White 114 at (1, 3)W)
+        prev = board_with({(3, 3): BLACK, (15, 15): WHITE})
+        nxt = board_with({(3, 3): BLACK, (15, 15): WHITE, (1, 3): WHITE})
+        sm2 = self._lost_machine(nxt, prev_expected=prev)
+        events2 = sm2.recover_while_paused(prev.copy(), mean_confidence=0.9, board_detected=True, timestamp=102.0)
+        assert sm2.state == SyncState.SYNCED
+        assert sm2._deferred_synced_emit is True
+        assert [e.type for e in events2] == [SyncEventType.BOARD_REACQUIRED]
+
+    def test_recover_while_paused_exits_board_lost_without_spurious_illegal_or_capture_events(self):
+        # Case A: 1 unexpected stone (e.g. PAUSE_REASON_AWAITING_REMOVAL)
+        expected = board_with({(3, 3): BLACK})
+        sm = self._lost_machine(expected)
+        sm._claimed_points.add((9, 9, BLACK))
+        observed_extra = board_with({(3, 3): BLACK, (4, 4): WHITE})
+        events = sm.recover_while_paused(observed_extra, mean_confidence=0.9, board_detected=True, timestamp=102.0)
+        assert sm.state == SyncState.MISMATCH_WARNING
+        assert [e.type for e in events] == [SyncEventType.BOARD_REACQUIRED]
+        assert sm._pending_captures == []
+        assert (9, 9, BLACK) in sm._claimed_points
+
+        # Case B: removal_needed capture stones with empty _pending_captures and < board_lost_threshold
+        prev = board_with({(3, 3): BLACK, (5, 5): WHITE})
+        after_cap = board_with({(3, 3): BLACK})
+        sm2 = self._lost_machine(after_cap, prev_expected=prev)
+        assert sm2._pending_captures == []
+        events2 = sm2.recover_while_paused(prev.copy(), mean_confidence=0.9, board_detected=True, timestamp=102.0)
+        assert sm2.state == SyncState.MISMATCH_WARNING
+        assert [e.type for e in events2] == [SyncEventType.BOARD_REACQUIRED]
+        assert sm2._pending_captures == []
+
+    def test_recover_while_paused_preserves_existing_capture_pending_and_unpaused_clears_captures(self):
+        sm = SyncStateMachine(board_size=19)
+        sm.bind()
+        sm.confirm_pose_lock()
+        with_stone = board_with({(5, 5): BLACK})
+        sm.set_expected_board(with_stone)
+        sm.update(with_stone.copy(), mean_confidence=0.95, timestamp=100.0)
+
+        without_stone = empty_board()
+        sm.set_expected_board(without_stone)
+        cap_events = sm.update(with_stone.copy(), mean_confidence=0.95, timestamp=101.0)
+        assert sm.state == SyncState.CAPTURE_PENDING
+        assert [e.type for e in cap_events] == [SyncEventType.CAPTURE_PENDING]
+        assert sm._pending_captures == [(5, 5, BLACK)]
+
+        # Transient board loss while CAPTURE_PENDING
+        lost_events = sm.update(None, mean_confidence=0.0, board_detected=False, timestamp=102.0)
+        assert sm.state == SyncState.BOARD_LOST
+        assert [e.type for e in lost_events] == [SyncEventType.BOARD_LOST]
+
+        # Recover while paused on clean board: must preserve CAPTURE_PENDING & _pending_captures
+        rec_events = sm.recover_while_paused(without_stone.copy(), mean_confidence=0.95, timestamp=103.0)
+        assert sm.state == SyncState.CAPTURE_PENDING
+        assert sm._pending_captures == [(5, 5, BLACK)]
+        assert [e.type for e in rec_events] == [SyncEventType.BOARD_REACQUIRED]
+
+        # Next unpaused update emits CAPTURES_CLEARED
+        unpaused_events = sm.update(without_stone.copy(), mean_confidence=0.95, timestamp=104.0)
+        assert SyncEventType.CAPTURES_CLEARED in [e.type for e in unpaused_events]
+        assert sm.state == SyncState.SYNCED
+
+    def test_recover_while_paused_deferred_synced_edge_fires_on_first_unpaused_update(self):
+        expected = board_with({(3, 3): BLACK})
+        sm = self._lost_machine(expected)
+        assert sm._pending_expected_node_id is None
+
+        rec_events = sm.recover_while_paused(expected.copy(), mean_confidence=0.95, timestamp=102.0)
+        assert sm.state == SyncState.SYNCED
+        assert [e.type for e in rec_events] == [SyncEventType.BOARD_REACQUIRED]
+        assert SyncEventType.SYNCED not in [e.type for e in rec_events]
+
+        # First unpaused update emits SYNCED once
+        first_unpaused = sm.update(expected.copy(), mean_confidence=0.95, timestamp=103.0)
+        assert [e.type for e in first_unpaused] == [SyncEventType.SYNCED]
+        # Second unpaused update emits nothing
+        second_unpaused = sm.update(expected.copy(), mean_confidence=0.95, timestamp=104.0)
+        assert second_unpaused == []
+
+    def test_recover_while_paused_stays_board_lost_when_displaced_occluded_or_low_conf(self):
+        expected = empty_board()
+        sm = self._lost_machine(expected, board_lost_threshold=10)
+
+        # board_detected=False
+        assert (
+            sm.recover_while_paused(expected.copy(), mean_confidence=0.95, board_detected=False, timestamp=102.0) == []
+        )
+        assert sm.state == SyncState.BOARD_LOST
+
+        # observed_board is None
+        assert sm.recover_while_paused(None, mean_confidence=0.95, board_detected=True, timestamp=103.0) == []
+        assert sm.state == SyncState.BOARD_LOST
+
+        # low confidence (< _degraded_confidence = 0.35)
+        assert sm.recover_while_paused(expected.copy(), mean_confidence=0.2, board_detected=True, timestamp=104.0) == []
+        assert sm.state == SyncState.BOARD_LOST
+
+        # displaced board (>= board_lost_threshold unexpected)
+        displaced = board_with({(i, 0): BLACK for i in range(12)})
+        assert sm.recover_while_paused(displaced, mean_confidence=0.95, board_detected=True, timestamp=105.0) == []
+        assert sm.state == SyncState.BOARD_LOST
+
+        # large missing group stays BOARD_LOST without legal_capture_exempt, recovers with it
+        white_12 = {(r, c) for r in range(4, 7) for c in range(4, 8)}
+        full = board_with({cell: WHITE for cell in white_12})
+        sm2 = self._lost_machine(full, prev_expected=full, board_lost_threshold=10)
+        after_lift = empty_board()
+        assert sm2.recover_while_paused(after_lift, mean_confidence=0.95, board_detected=True, timestamp=106.0) == []
+        assert sm2.state == SyncState.BOARD_LOST
+
+        rec = sm2.recover_while_paused(
+            after_lift,
+            mean_confidence=0.95,
+            board_detected=True,
+            timestamp=107.0,
+            legal_capture_exempt=white_12,
+        )
+        assert [e.type for e in rec] == [SyncEventType.BOARD_REACQUIRED]
+        assert sm2.state == SyncState.MISMATCH_WARNING
+
+    def test_recover_while_paused_resumes_setup_in_progress_when_target_board_set(self):
+        # >= 12 stones on target/observed while _expected_board is empty (zeros):
+        # board_lost_threshold=10 would falsely block if _classify_board_diffs ran.
+        target = board_with({(r, c): BLACK if (r + c) % 2 == 0 else WHITE for r in range(3) for c in range(4)})
+        assert np.count_nonzero(target) == 12
+
+        # Case A: BOARD_LOST -> SETUP_IN_PROGRESS
+        sm = SyncStateMachine(board_size=19, board_lost_threshold=10)
+        sm.bind()
+        sm.confirm_pose_lock()
+        sm.enter_setup_mode(target, setup_id="p1")
+        assert np.count_nonzero(sm._expected_board) == 0
+        sm.update(None, mean_confidence=0.0, board_detected=False, timestamp=100.0)
+        assert sm.state == SyncState.BOARD_LOST
+
+        events = sm.recover_while_paused(target.copy(), mean_confidence=0.9, board_detected=True, timestamp=101.0)
+        assert sm.state == SyncState.SETUP_IN_PROGRESS
+        assert [e.type for e in events] == [SyncEventType.BOARD_REACQUIRED]
+        # Did NOT run _check_setup (no SETUP_PROGRESS / SETUP_COMPLETE, _target_board intact)
+        assert sm._target_board is not None
+
+        # Case B: DEGRADED -> SETUP_IN_PROGRESS after hysteresis
+        sm2 = SyncStateMachine(
+            board_size=19,
+            board_lost_threshold=10,
+            degraded_enter_seconds=10.0,
+            degraded_exit_seconds=5.0,
+        )
+        sm2.bind()
+        sm2.confirm_pose_lock()
+        sm2.enter_setup_mode(target, setup_id="p2")
+        # Pass an incomplete board during the low-confidence window so setup does not complete before DEGRADED.
+        partial = target.copy()
+        partial[0, 0] = EMPTY
+        sm2.update(partial, mean_confidence=0.2, timestamp=200.0)
+        sm2.update(partial, mean_confidence=0.2, timestamp=211.0)
+        assert sm2.state == SyncState.DEGRADED
+        assert sm2._target_board is not None
+
+        # Starts hysteresis timer
+        assert sm2.recover_while_paused(target.copy(), mean_confidence=0.8, timestamp=212.0) == []
+        assert sm2.state == SyncState.DEGRADED
+        # Dropout resets hysteresis timer
+        assert sm2.recover_while_paused(None, mean_confidence=0.0, board_detected=False, timestamp=215.0) == []
+        assert sm2._degraded_recovery_start is None
+        # Restart hysteresis and complete
+        assert sm2.recover_while_paused(target.copy(), mean_confidence=0.8, timestamp=216.0) == []
+        assert sm2.recover_while_paused(target.copy(), mean_confidence=0.8, timestamp=220.0) == []
+        events2 = sm2.recover_while_paused(target.copy(), mean_confidence=0.8, timestamp=221.0)
+        assert sm2.state == SyncState.SETUP_IN_PROGRESS
+        assert [e.type for e in events2] == [SyncEventType.BOARD_REACQUIRED]
+        assert sm2._target_board is not None
+
+    def test_recover_while_paused_degraded_hysteresis_resets_on_dropout_or_displaced_board(self):
+        expected = board_with({(3, 3): BLACK})
+        sm = self._degraded_machine(expected)
+
+        # Start recovery timer at t=200
+        assert sm.recover_while_paused(expected.copy(), mean_confidence=0.8, timestamp=200.0) == []
+        assert sm._degraded_recovery_start == 200.0
+
+        # board_detected=False resets timer
+        assert (
+            sm.recover_while_paused(expected.copy(), mean_confidence=0.8, board_detected=False, timestamp=203.0) == []
+        )
+        assert sm._degraded_recovery_start is None
+
+        # Restart, then observed_board=None resets timer
+        assert sm.recover_while_paused(expected.copy(), mean_confidence=0.8, timestamp=210.0) == []
+        assert sm.recover_while_paused(None, mean_confidence=0.8, board_detected=True, timestamp=213.0) == []
+        assert sm._degraded_recovery_start is None
+
+        # Restart, then low conf (<= 0.45) resets timer
+        assert sm.recover_while_paused(expected.copy(), mean_confidence=0.8, timestamp=220.0) == []
+        assert sm.recover_while_paused(expected.copy(), mean_confidence=0.45, timestamp=223.0) == []
+        assert sm._degraded_recovery_start is None
+
+        # Restart, then displaced board resets timer
+        displaced = board_with({(i, 0): WHITE for i in range(12)})
+        assert sm.recover_while_paused(expected.copy(), mean_confidence=0.8, timestamp=230.0) == []
+        assert sm.recover_while_paused(displaced, mean_confidence=0.95, timestamp=234.0) == []
+        assert sm._degraded_recovery_start is None
+
+        # Complete hysteresis on exact match (diff_count == 0) -> SYNCED, _deferred_synced_emit = False
+        assert sm.recover_while_paused(expected.copy(), mean_confidence=0.8, timestamp=240.0) == []
+        events_clean = sm.recover_while_paused(expected.copy(), mean_confidence=0.8, timestamp=245.0)
+        assert sm.state == SyncState.SYNCED
+        assert sm._deferred_synced_emit is False
+        assert [e.type for e in events_clean] == [SyncEventType.SYNCED]
+
+        # DEGRADED -> placement_pending-only (diff_count > 0) -> SYNCED, _deferred_synced_emit=True, BOARD_REACQUIRED
+        prev = board_with({(3, 3): BLACK})
+        nxt = board_with({(3, 3): BLACK, (1, 3): WHITE})
+        sm_pp = self._degraded_machine(nxt, prev_expected=prev)
+        assert sm_pp.recover_while_paused(prev.copy(), mean_confidence=0.8, timestamp=300.0) == []
+        events_pp = sm_pp.recover_while_paused(prev.copy(), mean_confidence=0.8, timestamp=305.0)
+        assert sm_pp.state == SyncState.SYNCED
+        assert sm_pp._deferred_synced_emit is True
+        assert [e.type for e in events_pp] == [SyncEventType.BOARD_REACQUIRED]
+
+        # DEGRADED -> _monitor_accepted-only (diff_count > 0) -> SYNCED, _deferred_synced_emit=True, BOARD_REACQUIRED
+        sm_mon = self._degraded_machine(expected)
+        sm_mon.accept_monitor_move(6, 6, WHITE)
+        obs_mon = board_with({(3, 3): BLACK, (6, 6): WHITE})
+        assert sm_mon.recover_while_paused(obs_mon, mean_confidence=0.8, timestamp=310.0) == []
+        events_mon = sm_mon.recover_while_paused(obs_mon, mean_confidence=0.8, timestamp=315.0)
+        assert sm_mon.state == SyncState.SYNCED
+        assert sm_mon._deferred_synced_emit is True
+        assert [e.type for e in events_mon] == [SyncEventType.BOARD_REACQUIRED]
+
+        # DEGRADED -> <10 unexpected/missing/removal diffs -> MISMATCH_WARNING, BOARD_REACQUIRED
+        sm_mis = self._degraded_machine(expected)
+        obs_extra = board_with({(3, 3): BLACK, (7, 7): WHITE})
+        assert sm_mis.recover_while_paused(obs_extra, mean_confidence=0.8, timestamp=320.0) == []
+        events_mis = sm_mis.recover_while_paused(obs_extra, mean_confidence=0.8, timestamp=325.0)
+        assert sm_mis.state == SyncState.MISMATCH_WARNING
+        assert [e.type for e in events_mis] == [SyncEventType.BOARD_REACQUIRED]
+
+    def test_recover_while_paused_is_noop_for_non_lost_states(self):
+        board = empty_board()
+        for target_state in (
+            SyncState.UNBOUND,
+            SyncState.CALIBRATING,
+            SyncState.SYNCED,
+            SyncState.MISMATCH_WARNING,
+            SyncState.CAPTURE_PENDING,
+        ):
+            sm = SyncStateMachine(board_size=19)
+            sm._state = target_state
+            assert sm.recover_while_paused(board.copy(), mean_confidence=0.95, timestamp=100.0) == []
+            assert sm.state == target_state

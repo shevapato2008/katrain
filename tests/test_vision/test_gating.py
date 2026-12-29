@@ -6,6 +6,7 @@ from katrain.vision.gating import (
     should_detect_moves,
     should_feed_sync,
     should_feed_sync_frame,
+    should_recover_sync_while_paused,
 )
 from katrain.vision.ipc import ConfirmedMove
 
@@ -29,6 +30,34 @@ class TestShouldFeedSync:
 
     def test_neither_no_feed(self):
         assert not should_feed_sync(bound=False, monitor=False, paused=False)
+
+
+class TestShouldRecoverSyncWhilePaused:
+    @pytest.mark.parametrize("sync_state", ["board_lost", "degraded"])
+    @pytest.mark.parametrize(
+        ("bound", "monitor"),
+        [(True, False), (False, True), (True, True)],
+    )
+    def test_allows_only_paused_lost_or_degraded_with_bound_or_monitor(self, bound, monitor, sync_state):
+        assert should_recover_sync_while_paused(bound, monitor, True, sync_state) is True
+
+    @pytest.mark.parametrize(
+        ("bound", "monitor", "paused", "sync_state"),
+        [
+            (True, False, False, "board_lost"),
+            (False, True, False, "degraded"),
+            (True, False, True, "synced"),
+            (True, False, True, "mismatch_warning"),
+            (True, False, True, "capture_pending"),
+            (True, False, True, "setup_in_progress"),
+            (True, False, True, "unbound"),
+            (True, False, True, "calibrating"),
+            (False, False, True, "board_lost"),
+            (False, False, True, "degraded"),
+        ],
+    )
+    def test_rejects_other_combinations(self, bound, monitor, paused, sync_state):
+        assert should_recover_sync_while_paused(bound, monitor, paused, sync_state) is False
 
 
 class TestShouldFeedSyncFrame:

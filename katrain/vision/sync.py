@@ -126,6 +126,7 @@ class SyncStateMachine:
         # Machine state
         self._state: SyncState = SyncState.UNBOUND
         self._pending_captures: list[tuple[int, int, int]] = []  # (row, col, color)
+        self._deferred_synced_emit: bool = False
 
         # Degraded-mode timers
         self._degraded_timer_start: float | None = None
@@ -248,6 +249,7 @@ class SyncStateMachine:
         self._target_board = target_board.copy()
         self._setup_id = setup_id
         self._state = SyncState.SETUP_IN_PROGRESS
+        self._deferred_synced_emit = False
         # A fresh setup must not inherit a stale degraded countdown: otherwise an
         # already-empty board (mean_conf reported as 0.0) re-enters DEGRADED on the
         # very next frame and starves _check_setup, so "clear board" never completes.
@@ -287,6 +289,7 @@ class SyncStateMachine:
             if self._state != SyncState.BOARD_LOST:
                 self._state = SyncState.BOARD_LOST
                 events.append(SyncEvent(SyncEventType.BOARD_LOST))
+            self._deferred_synced_emit = False
             return events
 
         was_board_lost = self._state == SyncState.BOARD_LOST
@@ -296,14 +299,17 @@ class SyncStateMachine:
             # keep reporting as SETUP_PROGRESS instead of dropping to compare mode and
             # being flagged as ILLEGAL_CHANGE.
             self._state = SyncState.SETUP_IN_PROGRESS
+            self._deferred_synced_emit = False
 
         # 2. Degraded-mode hysteresis
         was_degraded = self._state == SyncState.DEGRADED
         degraded_events = self._check_degraded(mean_confidence, now)
         events.extend(degraded_events)
         if self._state == SyncState.DEGRADED:
+            self._deferred_synced_emit = False
             return events
         if was_degraded:
+            self._deferred_synced_emit = False
             return events
 
         # 3. Setup mode
@@ -318,7 +324,117 @@ class SyncStateMachine:
         if was_board_lost and self._state != SyncState.BOARD_LOST:
             events.insert(0, SyncEvent(SyncEventType.BOARD_REACQUIRED))
 
+        if self._state != SyncState.SYNCED:
+            self._deferred_synced_emit = False
+
         return events
+
+    def recover_while_paused(
+        self,
+        observed_board: np.ndarray | None,
+        mean_confidence: float = 1.0,
+        board_detected: bool = True,
+        timestamp: float | None = None,
+        legal_capture_exempt: AbstractSet[tuple[int, int]] | None = None,
+    ) -> list[SyncEvent]:
+        """Exit BOARD_LOST / DEGRADED while detection is paused without emitting moves or mismatches.
+
+        Does NOT mutate ``_claimed_points``, ``_monitor_accepted``, ``_confirmed_move``,
+        or ``_pending_captures``, and never emits ``ILLEGAL_CHANGE`` or ``CAPTURE_PENDING``.
+        """
+        if self._state not in (SyncState.BOARD_LOST, SyncState.DEGRADED):
+            return []
+
+        now = timestamp if timestamp is not None else time.time()
+
+        if not board_detected or observed_board is None:
+            if self._state == SyncState.DEGRADED:
+                self._degraded_recovery_start = None
+            return []
+
+        # Setup mode: skip _classify_board_diffs / board_lost_threshold completely;
+        # gate solely on board_detected + observed_board + confidence / hysteresis.
+        if self._target_board is not None:
+            if self._state == SyncState.BOARD_LOST:
+                if mean_confidence < self._degraded_confidence:
+                    return []
+            else:
+                if mean_confidence <= self._degraded_recovery:
+                    self._degraded_recovery_start = None
+                    return []
+                if self._degraded_recovery_start is None:
+                    self._degraded_recovery_start = now
+                    return []
+                if now - self._degraded_recovery_start < self._degraded_exit_seconds:
+                    return []
+
+            self._mismatch_board = None
+            self._mismatch_count = 0
+            self._missing_since = {}
+            self._degraded_timer_start = None
+            self._degraded_recovery_start = None
+            self._deferred_synced_emit = False
+            self._state = SyncState.SETUP_IN_PROGRESS
+            return [SyncEvent(SyncEventType.BOARD_REACQUIRED)]
+
+        diff_count, removal_needed, _placement_pending, missing_anomaly, unexpected, unexplained_missing = (
+            self._classify_board_diffs(observed_board, legal_capture_exempt=legal_capture_exempt)
+        )
+        if len(unexpected) + unexplained_missing >= self._board_lost_threshold:
+            if self._state == SyncState.DEGRADED:
+                self._degraded_recovery_start = None
+            return []
+
+        if self._state == SyncState.BOARD_LOST:
+            if mean_confidence < self._degraded_confidence:
+                return []
+            self._mismatch_board = None
+            self._mismatch_count = 0
+            self._missing_since = {}
+            self._degraded_timer_start = None
+            self._degraded_recovery_start = None
+            if bool(self._pending_captures):
+                self._state = SyncState.CAPTURE_PENDING
+                self._deferred_synced_emit = False
+                return [SyncEvent(SyncEventType.BOARD_REACQUIRED)]
+            if not unexpected and not missing_anomaly and not removal_needed:
+                self._state = SyncState.SYNCED
+                self._deferred_synced_emit = True
+                return [SyncEvent(SyncEventType.BOARD_REACQUIRED)]
+            self._state = SyncState.MISMATCH_WARNING
+            self._deferred_synced_emit = False
+            return [SyncEvent(SyncEventType.BOARD_REACQUIRED)]
+
+        # SyncState.DEGRADED
+        if mean_confidence <= self._degraded_recovery:
+            self._degraded_recovery_start = None
+            return []
+        if self._degraded_recovery_start is None:
+            self._degraded_recovery_start = now
+            return []
+        if now - self._degraded_recovery_start < self._degraded_exit_seconds:
+            return []
+
+        self._mismatch_board = None
+        self._mismatch_count = 0
+        self._missing_since = {}
+        self._degraded_timer_start = None
+        self._degraded_recovery_start = None
+        if bool(self._pending_captures):
+            self._state = SyncState.CAPTURE_PENDING
+            self._deferred_synced_emit = False
+            return [SyncEvent(SyncEventType.BOARD_REACQUIRED)]
+        if diff_count == 0:
+            self._state = SyncState.SYNCED
+            self._deferred_synced_emit = False
+            return [SyncEvent(SyncEventType.SYNCED)]
+        if not unexpected and not missing_anomaly and not removal_needed:
+            self._state = SyncState.SYNCED
+            self._deferred_synced_emit = True
+            return [SyncEvent(SyncEventType.BOARD_REACQUIRED)]
+        self._state = SyncState.MISMATCH_WARNING
+        self._deferred_synced_emit = False
+        return [SyncEvent(SyncEventType.BOARD_REACQUIRED)]
 
     def reset(self, observed_board: np.ndarray | None = None) -> None:
         """Reset sync state. If *observed_board* given, use as new expected."""
@@ -342,14 +458,17 @@ class SyncStateMachine:
         self._pending_captures = []
         self._degraded_timer_start = None
         self._degraded_recovery_start = None
+        self._deferred_synced_emit = False
         self._state = SyncState.SYNCED
 
     def bind(self) -> None:
         """Transition from UNBOUND to CALIBRATING."""
+        self._deferred_synced_emit = False
         self._state = SyncState.CALIBRATING
 
     def confirm_pose_lock(self) -> None:
         """Transition from CALIBRATING to SYNCED."""
+        self._deferred_synced_emit = False
         self._state = SyncState.SYNCED
 
     # -- internal helpers ----------------------------------------------------
@@ -438,39 +557,23 @@ class SyncStateMachine:
 
         return events
 
-    def _compare_boards(
+    def _classify_board_diffs(
         self,
         observed_board: np.ndarray,
-        now: float,
         legal_capture_exempt: AbstractSet[tuple[int, int]] | None = None,
-    ) -> list[SyncEvent]:
-        """Compare observed board with expected board and emit sync events."""
-        events: list[SyncEvent] = []
-        self._claimed_points = {
-            (r, c, color) for r, c, color in self._claimed_points if int(observed_board[r, c]) == color
-        }
-        for cell, accepted_color in list(self._monitor_accepted.items()):
-            r, c = cell
-            if int(self._expected_board[r, c]) != EMPTY or int(observed_board[r, c]) != accepted_color:
-                del self._monitor_accepted[cell]
-        owner = self._confirmed_move
-        if owner is not None and (
-            int(observed_board[owner.row, owner.col]) != owner.color
-            or int(self._expected_board[owner.row, owner.col]) != EMPTY
-        ):
-            self.invalidate_confirmed_move()
-            owner = None
+    ) -> tuple[
+        int,
+        list[tuple[int, int, int]],
+        list[tuple[int, int, int]],
+        list[tuple[int, int, int]],
+        list[tuple[int, int, int]],
+        int,
+    ]:
+        """Pure read-only classification of observed vs expected board diffs."""
         diff_mask = observed_board != self._expected_board
-
         diff_positions = list(zip(*np.where(diff_mask)))
         diff_count = len(diff_positions)
 
-        # 4a. Classify against the previous expected board (digital authority).
-        #     Newly-expected stone the player hasn't placed yet is NOT an anomaly;
-        #     a live stone that vanished physically IS one (review Codex B2) — it must
-        #     ride the debounced mismatch flow, never the instantly-self-clearing
-        #     capture flow. removal_needed only holds points where a stone is still
-        #     physically present, so the sticky still_pending check stays meaningful.
         prev = self._prev_expected_board
         removal_needed: list[tuple[int, int, int]] = []  # physical stone must come OFF
         placement_pending: list[tuple[int, int, int]] = []  # digital stone awaiting placement
@@ -498,6 +601,43 @@ class SyncStateMachine:
             elif expected_val != EMPTY and observed_val != EMPTY and expected_val != observed_val:
                 # Color changed — treat as unexpected
                 unexpected.append((r, c, observed_val))
+
+        exempt_cells = legal_capture_exempt or set()
+        unexplained_missing = sum(1 for r, c, _ in missing_anomaly if (r, c) not in exempt_cells)
+        return diff_count, removal_needed, placement_pending, missing_anomaly, unexpected, unexplained_missing
+
+    def _compare_boards(
+        self,
+        observed_board: np.ndarray,
+        now: float,
+        legal_capture_exempt: AbstractSet[tuple[int, int]] | None = None,
+    ) -> list[SyncEvent]:
+        """Compare observed board with expected board and emit sync events."""
+        events: list[SyncEvent] = []
+        self._claimed_points = {
+            (r, c, color) for r, c, color in self._claimed_points if int(observed_board[r, c]) == color
+        }
+        for cell, accepted_color in list(self._monitor_accepted.items()):
+            r, c = cell
+            if int(self._expected_board[r, c]) != EMPTY or int(observed_board[r, c]) != accepted_color:
+                del self._monitor_accepted[cell]
+        owner = self._confirmed_move
+        if owner is not None and (
+            int(observed_board[owner.row, owner.col]) != owner.color
+            or int(self._expected_board[owner.row, owner.col]) != EMPTY
+        ):
+            self.invalidate_confirmed_move()
+            owner = None
+
+        # 4a. Classify against the previous expected board (digital authority).
+        #     Newly-expected stone the player hasn't placed yet is NOT an anomaly;
+        #     a live stone that vanished physically IS one (review Codex B2) — it must
+        #     ride the debounced mismatch flow, never the instantly-self-clearing
+        #     capture flow. removal_needed only holds points where a stone is still
+        #     physically present, so the sticky still_pending check stays meaningful.
+        diff_count, removal_needed, placement_pending, missing_anomaly, unexpected, unexplained_missing = (
+            self._classify_board_diffs(observed_board, legal_capture_exempt=legal_capture_exempt)
+        )
 
         # 4a-bis. Hold back a missing stone until it has been continuously invisible for
         # both a real elapsed period and a minimum number of observed frames — see
@@ -543,8 +683,6 @@ class SyncStateMachine:
 
         # 4b. Many unexplained changes → board displaced / lost. Captures and
         # digitally requested placements are known changes, even for large groups.
-        exempt_cells = legal_capture_exempt or set()
-        unexplained_missing = sum(1 for r, c, _ in missing_anomaly if (r, c) not in exempt_cells)
         if len(unexpected) + unexplained_missing >= self._board_lost_threshold:
             if self._state != SyncState.BOARD_LOST:
                 events.append(SyncEvent(SyncEventType.BOARD_LOST, data={"diff_count": diff_count}))
@@ -656,7 +794,8 @@ class SyncStateMachine:
         # versioned expected-board command.
         self._mismatch_board = None
         self._mismatch_count = 0
-        was_synced = self._state == SyncState.SYNCED
+        was_synced = self._state == SyncState.SYNCED and not self._deferred_synced_emit
+        self._deferred_synced_emit = False
         self._state = SyncState.SYNCED
         synced_event: SyncEvent | None = None
 

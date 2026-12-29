@@ -280,7 +280,7 @@ describe('physicalTsumegoMachine', () => {
     expect(findCommand(commands, 'armMoves')).toEqual({ kind: 'armMoves', armed: true });
   });
 
-  it('MOVE_APPLIED incorrect → removing (disarm, wrong_remove, setupMode(preBoard)); SETUP_COMPLETE → undoFailed + expectedBoard(preBoard) + back to ready', () => {
+  it('MOVE_APPLIED incorrect with physical wrongPoint → removing (disarm, wrong_remove, setupMode(preBoard), immediate flash ledPoints); SETUP_COMPLETE → undoFailed + expectedBoard(preBoard) + back to ready', () => {
     const emptyBoard = empty(19);
     const { state: clearingState } = step(initialState, { type: 'ENABLE', emptyBoard });
     const initialBoard = boardWith(19, { '3,3': 1, '15,15': 2 });
@@ -294,15 +294,20 @@ describe('physicalTsumegoMachine', () => {
       type: 'MOVE_APPLIED',
       result: wrongResult,
       preBoard,
+      wrongPoint: [5, 5],
     });
 
     expect(removingState.phase).toBe('removing');
     expect(removingState.preMoveBoard).toBe(preBoard);
     expect(removingState.targetBoard).toBe(preBoard);
-    expect(kinds(removingCommands)).toEqual(['armMoves', 'speak', 'setupMode']);
+    expect(kinds(removingCommands)).toEqual(['armMoves', 'speak', 'setupMode', 'ledPoints']);
     expect(findCommand(removingCommands, 'armMoves')).toEqual({ kind: 'armMoves', armed: false });
     expect(findCommand(removingCommands, 'speak')).toEqual({ kind: 'speak', name: 'wrong_remove' });
     expect(findCommand(removingCommands, 'setupMode')).toEqual({ kind: 'setupMode', board: preBoard });
+    expect(findCommand(removingCommands, 'ledPoints')).toEqual({
+      kind: 'ledPoints',
+      points: [{ row: 5, col: 5, color: 'flash' }],
+    });
 
     // Physical board converged back to preBoard — screen still shows the wrong stone until now.
     const wrongScreenBoard = boardWith(19, { '3,3': 1, '15,15': 2, '5,5': 1 });
@@ -317,6 +322,32 @@ describe('physicalTsumegoMachine', () => {
     // Rebased on preMoveBoard, NOT the (stale) screenBoard passed with this event.
     expect(findCommand(undoCommands, 'expectedBoard')).toEqual({ kind: 'expectedBoard', board: preBoard });
     expect(findCommand(undoCommands, 'armMoves')).toEqual({ kind: 'armMoves', armed: true });
+  });
+
+  it('MOVE_APPLIED incorrect without wrongPoint (screen click) or out-of-bounds wrongPoint → removing without bogus flash ledPoints', () => {
+    const emptyBoard = empty(19);
+    const { state: clearingState } = step(initialState, { type: 'ENABLE', emptyBoard });
+    const initialBoard = boardWith(19, { '3,3': 1, '15,15': 2 });
+    const { state: setupState } = step(clearingState, { type: 'SETUP_COMPLETE', screenBoard: initialBoard });
+    const { state: readyState } = step(setupState, { type: 'SETUP_COMPLETE', screenBoard: initialBoard });
+
+    const { state: screenRemoving, commands: screenCommands } = step(readyState, {
+      type: 'MOVE_APPLIED',
+      result: { type: 'incorrect' },
+      preBoard: initialBoard,
+    });
+    expect(screenRemoving.phase).toBe('removing');
+    expect(kinds(screenCommands)).toEqual(['armMoves', 'speak', 'setupMode']);
+    expect(findCommand(screenCommands, 'ledPoints')).toBeUndefined();
+
+    const { commands: oobCommands } = step(readyState, {
+      type: 'MOVE_APPLIED',
+      result: { type: 'incorrect' },
+      preBoard: initialBoard,
+      wrongPoint: [19, 0],
+    });
+    expect(kinds(oobCommands)).toEqual(['armMoves', 'speak', 'setupMode']);
+    expect(findCommand(oobCommands, 'ledPoints')).toBeUndefined();
   });
 
   it('MOVE_APPLIED correct+scheduledReply → replying with NO setupMode command; BOARD_SETTLED → setupMode(new board); SETUP_COMPLETE → ready', () => {
@@ -351,8 +382,12 @@ describe('physicalTsumegoMachine', () => {
     expect(settledState.phase).toBe('replying'); // still replying — waiting for physical convergence
     expect(settledState.targetBoard).toBe(settledBoard);
     expect(settledState.pendingReply).toBeNull();
-    expect(kinds(settledCommands)).toEqual(['setupMode']);
+    expect(kinds(settledCommands)).toEqual(['setupMode', 'ledPoints']);
     expect(settledCommands[0]).toEqual({ kind: 'setupMode', board: settledBoard });
+    expect(findCommand(settledCommands, 'ledPoints')).toEqual({
+      kind: 'ledPoints',
+      points: [{ row: 14, col: 4, color: 'white' }],
+    });
 
     const { state: backToReady, commands: readyCommands } = step(settledState, {
       type: 'SETUP_COMPLETE',
@@ -377,6 +412,47 @@ describe('physicalTsumegoMachine', () => {
     expect(state.phase).toBe('replying');
     expect(state.pendingReply).toBeNull();
     expect(commands.find((c) => c.kind === 'setupMode')).toBeUndefined();
+  });
+
+  it('BOARD_SETTLED with asymmetric pendingReply derives boardSize from event.board.length and validates bounds', () => {
+    const emptyBoard = empty(9);
+    const { state: clearingState } = step(initialState, { type: 'ENABLE', emptyBoard });
+    const initialBoard = boardWith(9, { '2,2': 1, '6,6': 2 });
+    const { state: setupState } = step(clearingState, { type: 'SETUP_COMPLETE', screenBoard: initialBoard });
+    const { state: readyState } = step(setupState, { type: 'SETUP_COMPLETE', screenBoard: initialBoard });
+
+    // Black reply at board coords [x=1, y=7] on 9x9 -> vision row = 9 - 1 - 7 = 1, col = 1
+    const { state: replyingState } = step(readyState, {
+      type: 'MOVE_APPLIED',
+      result: moveResult({ type: 'correct', scheduledReply: { player: 'B', coords: [1, 7] } }),
+      preBoard: initialBoard,
+    });
+    const settled9 = boardWith(9, { '2,2': 1, '6,6': 2, '1,1': 1 });
+    const { commands: blackCmds } = step(replyingState, { type: 'BOARD_SETTLED', board: settled9 });
+    expect(kinds(blackCmds)).toEqual(['setupMode', 'ledPoints']);
+    expect(findCommand(blackCmds, 'ledPoints')).toEqual({
+      kind: 'ledPoints',
+      points: [{ row: 1, col: 1, color: 'black' }],
+    });
+
+    // Out-of-bounds pendingReply coords must be ignored safely (only setupMode emitted).
+    const { state: oobReplying } = step(readyState, {
+      type: 'MOVE_APPLIED',
+      result: moveResult({ type: 'correct', scheduledReply: { player: 'W', coords: [9, 0] } }),
+      preBoard: initialBoard,
+    });
+    const { commands: oobCmds } = step(oobReplying, { type: 'BOARD_SETTLED', board: settled9 });
+    expect(kinds(oobCmds)).toEqual(['setupMode']);
+    expect(findCommand(oobCmds, 'ledPoints')).toBeUndefined();
+
+    // Null pendingReply emits setupMode only (no ledPoints).
+    const { state: noReply } = step(readyState, {
+      type: 'MOVE_APPLIED',
+      result: moveResult({ type: 'correct' }),
+      preBoard: initialBoard,
+    });
+    const { commands: noReplyCmds } = step(noReply, { type: 'BOARD_SETTLED', board: settled9 });
+    expect(kinds(noReplyCmds)).toEqual(['setupMode']);
   });
 
   it('MOVE_APPLIED correct+captured>0 → includes capture_remove speak', () => {

@@ -5,5 +5,8 @@ export function publicUsernameError(value: string): 'invalid_public_username' | 
 }
 
 export function newPasswordValid(value: string): boolean {
-  return Array.from(value).length >= 15 && new TextEncoder().encode(value).length <= 72 && !value.includes('\0');
+  if (value.includes('\0')) return false;
+  if (Array.from(value).length < 6) return false;
+  if (!/[A-Za-z]/.test(value) || !/[0-9]/.test(value)) return false;
+  return new TextEncoder().encode(value).length <= 72;
 }

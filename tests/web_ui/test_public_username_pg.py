@@ -292,14 +292,14 @@ def test_new_public_name_validation_rejects_reserved_or_invalid_input(name):
         validate_public_username(name)
 
 
-@pytest.mark.parametrize("password", ["a" * 15, "密" * 15, " 密码_" * 5, "a" * 72])
+@pytest.mark.parametrize("password", ["abcde1", "1abcde", " 密码_a1" * 5, "a1" + "x" * 70])
 def test_signup_password_accepts_unicode_and_preserves_input(password):
     from katrain.web.core.public_identity import validate_signup_password
 
     assert validate_signup_password(password) is None
 
 
-@pytest.mark.parametrize("password", ["a" * 14, "a" * 73, "密" * 25, "a" * 15 + "\0"])
+@pytest.mark.parametrize("password", ["abc12", "abcdef", "123456", "a1" + "x" * 71, "密" * 24 + "a1", "abc123\0"])
 def test_signup_password_rejects_short_overbytes_and_nul(password):
     from katrain.web.core.public_identity import validate_signup_password
 

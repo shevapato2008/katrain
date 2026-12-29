@@ -17,6 +17,7 @@ from katrain.web.core.baipu_history import (
     IMMUTABLE,
     validate_snapshot,
 )
+from katrain.web.core.db import run_sync_db
 from katrain.web.core.remote_client import RemoteHistoryIdentityChanged
 
 logger = logging.getLogger("katrain_web")
@@ -129,23 +130,24 @@ class BaipuHistoryService:
 
     async def open(self, user_id, data):
         if self.remote_client is None:
-            return self._decorate(self.repo.open(user_id, data))
+            return self._decorate(await run_sync_db(self.repo.open, user_id, data, target=self.repo))
         snapshot = validate_snapshot(data)
         # An uncached cloud cursor must be discovered before creating a pending zero.
         if self._may_use_cloud(user_id):
             try:
                 remote = await self.remote_client.baipu_history_get(user_id, snapshot["id"])
                 remote = _validate_remote(remote, record_id=snapshot["id"], detail=True)
-                winner = self.repo.adopt_clean(user_id, [remote])[0]
+                adopted = await run_sync_db(self.repo.adopt_clean, user_id, [remote], target=self.repo)
+                winner = adopted[0]
                 return self._decorate(winner, "cloud")
             except (httpx.HTTPError, RemoteHistoryIdentityChanged, BaipuHistoryValidationError):
                 pass
-        row = self.repo.open(user_id, data, board=True)
+        row = await run_sync_db(self.repo.open, user_id, data, board=True, target=self.repo)
         self._wake()
         return self._decorate(row)
 
     async def list(self, user_id, limit):
-        local = self.repo.list(user_id, limit)
+        local = await run_sync_db(self.repo.list, user_id, limit, target=self.repo)
         if self.remote_client is None:
             return {"items": [self._summary(row) for row in local], "authority": "this_node"}
         if self._may_use_cloud(user_id):
@@ -158,9 +160,9 @@ class BaipuHistoryService:
                 ):
                     raise BaipuHistoryValidationError("Invalid cloud history list")
                 remote = [_validate_remote(row) for row in response["items"]]
-                winners = self.repo.adopt_clean(user_id, remote)
+                winners = await run_sync_db(self.repo.adopt_clean, user_id, remote, target=self.repo)
                 # Read local rows again: a cursor may have changed while GET awaited.
-                local = self.repo.list(user_id, limit)
+                local = await run_sync_db(self.repo.list, user_id, limit, target=self.repo)
                 merged = {row["id"]: self._summary(row, "cloud") for row in winners}
                 for row in local:
                     if row["id"] not in merged or row["sync_state"] != "synced":
@@ -168,26 +170,29 @@ class BaipuHistoryService:
                 items = sorted(merged.values(), key=lambda row: (row["updated_at"], row["id"]), reverse=True)[:limit]
                 return {"items": items, "authority": "cloud"}
             except (httpx.HTTPError, RemoteHistoryIdentityChanged, BaipuHistoryValidationError):
-                local = self.repo.list(user_id, limit)
+                local = await run_sync_db(self.repo.list, user_id, limit, target=self.repo)
         return {"items": [self._summary(row) for row in local], "authority": "local_cache"}
 
     async def get(self, user_id, record_id):
         if not isinstance(record_id, str) or not _HEX64.fullmatch(record_id):
             raise BaipuHistoryValidationError("Invalid record identity")
         if self.remote_client is None:
-            return self._decorate(self.repo.get(user_id, record_id))
+            return self._decorate(await run_sync_db(self.repo.get, user_id, record_id, target=self.repo))
         if self._may_use_cloud(user_id):
             try:
                 remote = await self.remote_client.baipu_history_get(user_id, record_id)
                 remote = _validate_remote(remote, record_id=record_id, detail=True)
-                return self._decorate(self.repo.adopt_clean(user_id, [remote])[0], "cloud")
+                adopted = await run_sync_db(self.repo.adopt_clean, user_id, [remote], target=self.repo)
+                return self._decorate(adopted[0], "cloud")
             except (httpx.HTTPError, RemoteHistoryIdentityChanged, BaipuHistoryValidationError):
                 pass
-        return self._decorate(self.repo.get(user_id, record_id))
+        return self._decorate(await run_sync_db(self.repo.get, user_id, record_id, target=self.repo))
 
     async def save(self, user_id, record_id, data):
         try:
-            row = self.repo.save(user_id, record_id, data, board=self.remote_client is not None)
+            row = await run_sync_db(
+                self.repo.save, user_id, record_id, data, board=self.remote_client is not None, target=self.repo
+            )
         except BaipuHistoryConflict as exc:
             raise self._conflict(exc.code, exc.current) from exc
         if self.remote_client is not None:
@@ -197,10 +202,10 @@ class BaipuHistoryService:
     async def accept_sync(self, user_id, record_id, data):
         if self.remote_client is not None:
             raise BaipuHistoryUnavailable("History sync requires an authoritative node")
-        return self._decorate(self.repo.accept_sync(user_id, record_id, data))
+        return self._decorate(await run_sync_db(self.repo.accept_sync, user_id, record_id, data, target=self.repo))
 
     async def resolve(self, user_id, record_id, strategy, expected_local_revision):
-        current = self.repo.get(user_id, record_id)
+        current = await run_sync_db(self.repo.get, user_id, record_id, target=self.repo)
         if current["local_revision"] != expected_local_revision:
             raise self._conflict("stale_local_revision", current)
         if self.remote_client is None:
@@ -213,12 +218,15 @@ class BaipuHistoryService:
             remote = await self.remote_client.baipu_history_get(user_id, record_id)
             remote = _validate_remote(remote, record_id=record_id, detail=True)
         except RemoteHistoryIdentityChanged as exc:
-            raise self._conflict("identity_changed", self.repo.get(user_id, record_id)) from exc
+            fresh = await run_sync_db(self.repo.get, user_id, record_id, target=self.repo)
+            raise self._conflict("identity_changed", fresh) from exc
         except (httpx.HTTPError, BaipuHistoryValidationError) as exc:
             raise BaipuHistoryUnavailable("Could not read current cloud history") from exc
         remote["_expected_writer_id"] = current["writer_id"]
         try:
-            row = self.repo.resolve(user_id, record_id, strategy, remote, expected_local_revision)
+            row = await run_sync_db(
+                self.repo.resolve, user_id, record_id, strategy, remote, expected_local_revision, target=self.repo
+            )
         except BaipuHistoryConflict as exc:
             raise self._conflict(exc.code, exc.current) from exc
         if row["sync_state"] == "pending":
@@ -234,14 +242,15 @@ class BaipuHistoryService:
         synced = 0
         # One captured snapshot per row per drain: no busy retry after a refusal,
         # malformed receipt, newer local step, or an unavailable cloud.
-        for sent in self.repo.pending_snapshots(user_id=owner):
+        snapshots = await run_sync_db(self.repo.pending_snapshots, user_id=owner, target=self.repo)
+        for sent in snapshots:
             user_id, record_id, payload = sent["user_id"], sent["id"], sent["payload"]
             if not self._may_use_cloud(user_id):
                 continue
             try:
                 remote = await self.remote_client.baipu_history_sync(user_id, record_id, payload)
                 remote = _validate_remote(remote, record_id=record_id, sent=payload, receipt=True)
-                self.repo.absorb_success(user_id, record_id, sent, remote)
+                await run_sync_db(self.repo.absorb_success, user_id, record_id, sent, remote, target=self.repo)
                 synced += 1
             except RemoteHistoryIdentityChanged:
                 continue
@@ -254,11 +263,13 @@ class BaipuHistoryService:
                         remote = _validate_remote(
                             conflict.get("current"), record_id=record_id, detail=True, sent=payload
                         )
-                        self.repo.absorb_conflict(user_id, record_id, sent, remote)
+                        await run_sync_db(self.repo.absorb_conflict, user_id, record_id, sent, remote, target=self.repo)
                     except (ValueError, AttributeError, TypeError, BaipuHistoryConflict):
                         logger.warning("Ignoring malformed history conflict for %s", record_id)
                 elif status in (400, 422):
-                    self.repo.mark_refused(user_id, record_id, sent, f"HTTP {status}")
+                    await run_sync_db(
+                        self.repo.mark_refused, user_id, record_id, sent, f"HTTP {status}", target=self.repo
+                    )
             except (httpx.HTTPError, BaipuHistoryValidationError, BaipuHistoryNotFound):
                 continue
         return synced

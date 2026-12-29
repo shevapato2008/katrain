@@ -19,11 +19,12 @@ describe('PhoneOtpForm', () => {
     const notice = vi.fn();
     render(<PhoneOtpForm initialMode="register" onSuccess={vi.fn()} onNotice={notice} />);
     expect(screen.getByText('首次验证手机号送20积分，仅限一次')).toBeInTheDocument();
+    expect(screen.getByText('至少6位，且同时包含字母和数字')).toBeInTheDocument();
     fillPhone();
     fireEvent.change(screen.getByLabelText('用户名（昵称）'), { target: { value: '棋手示例' } });
     fireEvent.click(screen.getByRole('button', { name: '获取验证码' }));
     await waitFor(() => expect(screen.getByRole('button', { name: /60/ })).toBeDisabled());
-    fireEvent.change(screen.getByLabelText('密码'), { target: { value: 'a long password for testing' } });
+    fireEvent.change(screen.getByLabelText('密码'), { target: { value: 'pass1234' } });
     fireEvent.change(screen.getByLabelText('验证码'), { target: { value: '123456' } });
     fireEvent.click(screen.getByRole('button', { name: '注册并登录' }));
     await waitFor(() => expect(notice).toHaveBeenCalledExactlyOnceWith(grant ? `获赠${grant / 100}积分` : '注册成功'));

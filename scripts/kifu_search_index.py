@@ -7,7 +7,7 @@ operator owns ingest admission/pause and deployment; this tool never changes it.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import json
 import os
@@ -20,11 +20,18 @@ from time import monotonic, time
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sqlalchemy import create_engine, func, select, text
+from sqlalchemy import BigInteger, cast, create_engine, func, select, text
 from sqlalchemy.orm import Session, load_only
 from katrain.web.core.config import settings
-from katrain.web.core.models_db import KifuAlbum
+from katrain.web.core.models_db import (
+    KifuAlbum,
+    KifuAlbumRankSnapshot,
+    KifuAlbumSource,
+    KifuEventSelectionBatch,
+    KifuNameBatch,
+)
 from katrain.web.kifu.identity import strict_names_enabled
+from katrain.web.kifu.name_candidates import canonical_sha256
 from katrain.web.kifu.search_es import (
     ElasticsearchClient,
     INDEX_MAPPING,
@@ -32,6 +39,7 @@ from katrain.web.kifu.search_es import (
     SCHEMA_VERSION,
     STATE_DOCUMENT_ID,
     SearchSettings,
+    SearchUnavailable,
     encode_bulk,
     iter_bulk_batches,
 )
@@ -168,7 +176,9 @@ def canonical_mapping(obj):
     return res
 
 
-def validate_candidate(client, index, source_ids, visible_count, classifications, samples, *, check=None):
+def validate_candidate(
+    client, index, source_ids, visible_count, classifications, samples, *, check=None, duplicate_ids_sha256=None
+):
     if album_ids(client, index, check=check) != set(source_ids):
         raise RuntimeError("candidate album ID set differs from the source snapshot")
     visible = client.search(
@@ -191,13 +201,16 @@ def validate_candidate(client, index, source_ids, visible_count, classifications
     classified = client.search({"size": 0, "query": {"terms": {"doc_kind": ["term", "public_player"]}}}, index=index)
     if classified["hits"]["total"]["value"] != len(classifications):
         raise RuntimeError("candidate classification count differs from the source snapshot")
-    return {
+    verification = {
         "album_count": len(source_ids),
         "visible_count": visible_count,
         "classification_count": len(classifications),
         "sample_count": len(samples),
         "schema_version": SCHEMA_VERSION,
     }
+    if duplicate_ids_sha256 is not None:
+        verification["duplicate_ids_sha256"] = duplicate_ids_sha256
+    return verification
 
 
 def _sample_ids(ids):
@@ -238,21 +251,156 @@ def do_plan(engine, args):
     }
 
 
+def _catalog_watermark(db, *, album_count=None, visible_count=None):
+    """Capture catalog counts, exact hidden/duplicate digests, and batch digests so stale replacements fail."""
+    if album_count is None:
+        album_count = db.scalar(select(func.count()).select_from(KifuAlbum))
+    if visible_count is None:
+        visible_count = db.scalar(
+            select(func.count())
+            .select_from(KifuAlbum)
+            .where(KifuAlbum.duplicate_of_id.is_(None), KifuAlbum.list_hidden_reason.is_(None))
+        )
+    dup_rows = [
+        [int(row_id), int(target_id)]
+        for row_id, target_id in db.execute(
+            select(KifuAlbum.id, KifuAlbum.duplicate_of_id)
+            .where(KifuAlbum.duplicate_of_id.is_not(None))
+            .order_by(KifuAlbum.id)
+        )
+    ]
+    hidden_rows = [
+        [int(row_id), reason]
+        for row_id, reason in db.execute(
+            select(KifuAlbum.id, KifuAlbum.list_hidden_reason)
+            .where(KifuAlbum.list_hidden_reason.is_not(None))
+            .order_by(KifuAlbum.id)
+        )
+    ]
+    name_batch_rows = [
+        [int(row_id), status, bundle_sha256]
+        for row_id, status, bundle_sha256 in db.execute(
+            select(KifuNameBatch.id, KifuNameBatch.status, KifuNameBatch.bundle_sha256).order_by(KifuNameBatch.id)
+        )
+    ]
+    event_batch_rows = [
+        [int(row_id), status, bundle_sha256]
+        for row_id, status, bundle_sha256 in db.execute(
+            select(
+                KifuEventSelectionBatch.id,
+                KifuEventSelectionBatch.status,
+                KifuEventSelectionBatch.bundle_sha256,
+            ).order_by(KifuEventSelectionBatch.id)
+        )
+    ]
+    return {
+        "album_count": int(album_count or 0),
+        "visible_count": int(visible_count or 0),
+        "max_album_id": int(db.scalar(select(func.max(KifuAlbum.id))) or 0),
+        "max_name_batch_id": int(db.scalar(select(func.max(KifuNameBatch.id))) or 0),
+        "max_event_batch_id": int(db.scalar(select(func.max(KifuEventSelectionBatch.id))) or 0),
+        "duplicate_rows_sha256": canonical_sha256(dup_rows),
+        "list_hidden_rows_sha256": canonical_sha256(hidden_rows),
+        "name_batches_sha256": canonical_sha256(name_batch_rows),
+        "event_batches_sha256": canonical_sha256(event_batch_rows),
+        "album_source_count": int(db.scalar(select(func.count()).select_from(KifuAlbumSource)) or 0),
+        "rank_snapshot_count": int(db.scalar(select(func.count()).select_from(KifuAlbumRankSnapshot)) or 0),
+        "rank_snapshot_id_sum": int(
+            db.scalar(select(func.coalesce(func.sum(cast(KifuAlbumRankSnapshot.id, BigInteger)), 0))) or 0
+        ),
+    }
+
+
+def _cleanup_aborted_candidates(client):
+    """Delete unaliased aborted build/clone candidates while preserving sync candidates."""
+    prefix = f"{client.settings.index_alias}-"
+    active_aliases = set(client.resolve_aliases())
+    all_indices = client.list_indices()
+    deleted = []
+    for idx, entry in sorted(all_indices.items()):
+        if not idx.startswith(prefix) or idx in active_aliases or entry.get("aliases"):
+            continue
+        should_delete = False
+        try:
+            doc = client.get_document(STATE_DOCUMENT_ID, index=idx)
+        except SearchUnavailable as exc:
+            if exc.status_code == 404:
+                should_delete = True
+            elif exc.status_code == 503:
+                raise RuntimeError(f"candidate {idx} is unreadable or recovering") from exc
+            else:
+                raise
+        else:
+            if doc.get("found") is False:
+                should_delete = True
+            else:
+                state = doc.get("_source")
+                if (
+                    not isinstance(state, dict)
+                    or state.get("doc_kind") != "sync_state"
+                    or state.get("target_index") != idx
+                    or state.get("status") == "building"
+                ):
+                    should_delete = True
+        if should_delete:
+            try:
+                client.delete_index(idx)
+            except SearchUnavailable as del_exc:
+                if del_exc.status_code != 404:
+                    raise
+            else:
+                deleted.append(idx)
+    return deleted
+
+
+def _max_ready_epoch(client):
+    """Return highest epoch among existing ready search indices, or None."""
+    names = set(client.list_indices())
+    names.update(client.resolve_aliases())
+    max_epoch = None
+    for idx in sorted(names):
+        try:
+            doc = client.get_document(STATE_DOCUMENT_ID, index=idx)
+        except SearchUnavailable as exc:
+            if exc.status_code == 404:
+                continue
+            raise
+        if not doc.get("found"):
+            continue
+        state = doc.get("_source")
+        if (
+            isinstance(state, dict)
+            and state.get("doc_kind") == "sync_state"
+            and state.get("status") == "ready"
+            and type(state.get("epoch")) is int
+            and state["epoch"] >= 0
+        ):
+            max_epoch = state["epoch"] if max_epoch is None else max(max_epoch, state["epoch"])
+    return max_epoch
+
+
 def do_build(engine, client, args):
+    from katrain.web.kifu.name_batch import _locked_write
+
     max_seconds = getattr(args, "max_seconds", None) or MAX_BUILD_SECONDS
     if max_seconds <= 0:
         raise ValueError("--max-seconds must be a positive integer")
     require_bootstrap(args.lock_deadline_epoch, minimum_seconds=max_seconds)
-    if client.alias_exists() and not getattr(args, "replace", False):
+    replace = bool(getattr(args, "replace", False))
+    if client.alias_exists() and not replace:
         raise RuntimeError("initial build requires an absent search alias")
     if engine.dialect.name != "postgresql":
         raise ValueError("initial build requires PostgreSQL read-only snapshot")
+    with _locked_write(engine, lock_timeout_ms=10000, _search_maintenance=True):
+        cleaned_candidates = _cleanup_aborted_candidates(client)
     if disk_free(args.disk_path) < 25 * GIB:
         raise RuntimeError("initial build requires 10 GiB additional peak plus 15 GiB reserve")
     index = args.index or candidate_name(client.settings.index_alias)
     if not index.startswith(client.settings.index_alias + "-"):
         raise ValueError("candidate must use the configured alias prefix")
     started, created, refresh_restored, audit = monotonic(), False, False, {"index": index, "status": "building"}
+    if cleaned_candidates:
+        audit["cleaned_candidates"] = cleaned_candidates
     try:
 
         def context_check():
@@ -264,7 +412,15 @@ def do_build(engine, client, args):
         with locked_snapshot(
             engine, deadline=min(args.lock_deadline_epoch, time() + max_seconds), max_seconds=max_seconds
         ) as db:
+            if client.alias_exists() and not replace:
+                raise RuntimeError("initial build requires an absent search alias")
+            max_ready = _max_ready_epoch(client) if replace else None
+            initial_epoch = (max_ready + 1) if (replace and max_ready is not None) else 0
             ids, visible = source_counts(db)
+            duplicate_ids_sha256 = canonical_sha256(
+                sorted(db.scalars(select(KifuAlbum.id).where(KifuAlbum.duplicate_of_id.is_not(None))))
+            )
+            watermark = _catalog_watermark(db, album_count=len(ids), visible_count=visible)
             context_started = monotonic()
             context, project = project_snapshot(db, check=context_check)
             context_check()
@@ -326,6 +482,7 @@ def do_build(engine, client, args):
                 classifications,
                 samples,
                 check=lambda: checkpoint(client, index, started, args.disk_path, max_seconds=max_seconds),
+                duplicate_ids_sha256=duplicate_ids_sha256,
             )
             audit["stats"] = checkpoint(client, index, started, args.disk_path, max_seconds=max_seconds)
             state = {
@@ -333,15 +490,22 @@ def do_build(engine, client, args):
                 "schema_version": SCHEMA_VERSION,
                 "strict_mode": strict_names_enabled(),
                 "status": "ready",
-                "epoch": 0,
+                "epoch": initial_epoch,
                 "operation_type": None,
                 "operation_ref": None,
                 "target_index": index,
-                "diagnostics": {"verification": audit["verification"], "language_probe": audit["language_probe"]},
+                "diagnostics": {
+                    "verification": audit["verification"],
+                    "language_probe": audit["language_probe"],
+                    "build_kind": "cli_build",
+                    "build_catalog_watermark": watermark,
+                },
             }
             client.put_document(STATE_DOCUMENT_ID, state, index=index, refresh=True)
             audit.update(
                 status="verified_candidate",
+                epoch=initial_epoch,
+                build_catalog_watermark=watermark,
                 elapsed_seconds=monotonic() - started,
                 album_ndjson_bytes=album_bytes,
                 classification_ndjson_bytes=classification_bytes,
@@ -368,33 +532,239 @@ def do_check(engine, client, args):
         raise ValueError("check requires an explicit concrete --index")
     with locked_snapshot(engine, deadline=args.lock_deadline_epoch) as db:
         ids, visible = source_counts(db)
+        duplicate_ids_sha256 = canonical_sha256(
+            sorted(db.scalars(select(KifuAlbum.id).where(KifuAlbum.duplicate_of_id.is_not(None))))
+        )
         context, project = project_snapshot(db)
         classifications = list(context.classification_documents())
         records = db.query(KifuAlbum).filter(KifuAlbum.id.in_(_sample_ids(ids))).all()
-        return validate_candidate(client, args.index, ids, visible, classifications, list(project(context, records)))
+        return validate_candidate(
+            client,
+            args.index,
+            ids,
+            visible,
+            classifications,
+            list(project(context, records)),
+            duplicate_ids_sha256=duplicate_ids_sha256,
+        )
 
 
-def do_activate(client, args):
+def do_activate(client, args, *, engine=None):
+    from katrain.web.kifu.name_batch import _locked_write
+    from katrain.web.kifu.search_sync import (
+        _activate_and_confirm,
+        _merge_retired_history,
+        _operation_outcome,
+        _stamp_activated_at,
+        prune_after_sync,
+    )
+
     require_bootstrap(args.lock_deadline_epoch, minimum_seconds=1)
     if not args.index:
         raise ValueError("activate requires explicit concrete --index")
-    state = client.get_document(STATE_DOCUMENT_ID, index=args.index).get("_source", {})
-    verification = state.get("diagnostics", {}).get("verification", {})
-    if (
-        state.get("status") != "ready"
-        or state.get("schema_version") != SCHEMA_VERSION
-        or state.get("strict_mode") is not strict_names_enabled()
-        or state.get("target_index") != args.index
-        or verification.get("schema_version") != SCHEMA_VERSION
-        or not state.get("diagnostics", {}).get("language_probe")
-    ):
-        raise RuntimeError("candidate lacks complete readiness verification")
-    if client.alias_exists() and client.resolve_index() != args.index and not getattr(args, "replace", False):
-        raise RuntimeError("initial activation cannot replace an active search index")
-    client.activate(args.index)
-    if client.resolve_index() != args.index:
-        raise RuntimeError("alias activation verification failed")
-    return {"status": "activated", "index": args.index, "schema_version": SCHEMA_VERSION}
+    replace = bool(getattr(args, "replace", False))
+    lock_ctx = (
+        _locked_write(engine, lock_timeout_ms=10000, _search_maintenance=True)
+        if engine is not None
+        else nullcontext(None)
+    )
+    prune_context = None
+    activated_epoch = None
+    superseded_deleted = []
+    with lock_ctx as conn:
+        doc = client.get_document(STATE_DOCUMENT_ID, index=args.index)
+        state = doc.get("_source", {}) if doc.get("found") is True else {}
+        diag = state.get("diagnostics") if isinstance(state.get("diagnostics"), dict) else {}
+        verification = diag.get("verification") if isinstance(diag.get("verification"), dict) else {}
+        if (
+            state.get("doc_kind") != "sync_state"
+            or state.get("status") != "ready"
+            or state.get("schema_version") != SCHEMA_VERSION
+            or state.get("strict_mode") is not strict_names_enabled()
+            or state.get("target_index") != args.index
+            or type(state.get("epoch")) is not int
+            or state["epoch"] < 0
+            or verification.get("schema_version") != SCHEMA_VERSION
+            or not diag.get("language_probe")
+        ):
+            raise RuntimeError("candidate lacks complete readiness verification")
+        if conn is not None and (diag.get("build_kind") == "cli_build" or "build_catalog_watermark" in diag):
+            if "build_catalog_watermark" not in diag:
+                raise RuntimeError("candidate catalog watermark is missing; rebuild candidate before activation")
+            with Session(bind=conn) as db:
+                current_watermark = _catalog_watermark(db)
+            if diag.get("build_catalog_watermark") != current_watermark:
+                raise RuntimeError("candidate catalog watermark is stale; rebuild candidate before activation")
+        lock_entered_at = time()
+        old_index = client.resolve_index() if client.alias_exists() else None
+        old_state = state if old_index == args.index else {}
+        old_diag = diag if old_index == args.index else {}
+        old_epoch = state["epoch"] if old_index == args.index else -1
+        previous = None
+        if old_index is not None and old_index != args.index:
+            if not replace:
+                raise RuntimeError("initial activation cannot replace an active search index")
+            old_doc = client.get_document(STATE_DOCUMENT_ID, index=old_index)
+            old_state = old_doc.get("_source", {}) if old_doc.get("found") is True else {}
+            old_diag = old_state.get("diagnostics") if isinstance(old_state.get("diagnostics"), dict) else {}
+            old_epoch = (
+                old_state.get("epoch") if type(old_state.get("epoch")) is int and old_state["epoch"] >= 0 else -1
+            )
+            previous = old_index
+        raw_old_history = old_diag.get("retired_history")
+        old_retired_history = (
+            {item for item in raw_old_history if isinstance(item, str) and item}
+            if isinstance(raw_old_history, (list, tuple))
+            else set()
+        )
+        raw_target_history = diag.get("retired_history")
+        if isinstance(raw_target_history, (list, tuple)):
+            old_retired_history.update(item for item in raw_target_history if isinstance(item, str) and item)
+        if isinstance(diag.get("retired_from"), str) and diag["retired_from"]:
+            old_retired_history.add(diag["retired_from"])
+        if isinstance(old_diag.get("retired_from"), str) and old_diag["retired_from"]:
+            old_retired_history.add(old_diag["retired_from"])
+
+        superseded_candidates = []
+        if replace and conn is not None:
+            active_aliases = set(client.resolve_aliases())
+            all_indices = client.list_indices()
+            prefix = f"{client.settings.index_alias}-"
+            for idx, entry in sorted(all_indices.items()):
+                if (
+                    not idx.startswith(prefix)
+                    or idx == args.index
+                    or idx == old_index
+                    or idx in active_aliases
+                    or entry.get("aliases")
+                ):
+                    continue
+                try:
+                    cand_doc = client.get_document(STATE_DOCUMENT_ID, index=idx)
+                except SearchUnavailable as exc:
+                    if exc.status_code == 404:
+                        superseded_candidates.append(idx)
+                        continue
+                    raise RuntimeError("unresolved pending publication exists; resolve before replacing") from exc
+                if cand_doc.get("found") is False:
+                    superseded_candidates.append(idx)
+                    continue
+                cand_state = cand_doc.get("_source")
+                if (
+                    not isinstance(cand_state, dict)
+                    or cand_state.get("doc_kind") != "sync_state"
+                    or cand_state.get("target_index") != idx
+                    or cand_state.get("status") == "building"
+                ):
+                    superseded_candidates.append(idx)
+                    continue
+                cand_diag = cand_state.get("diagnostics") if isinstance(cand_state.get("diagnostics"), dict) else {}
+                cand_status = cand_state.get("status")
+                cand_epoch = cand_state.get("epoch") if type(cand_state.get("epoch")) is int else -1
+                if cand_status == "pending":
+                    try:
+                        outcome = _operation_outcome(
+                            conn, cand_state.get("operation_type"), cand_state.get("operation_ref")
+                        )
+                    except (ValueError, OSError, RuntimeError) as exc:
+                        raise RuntimeError("unresolved pending publication exists; resolve before replacing") from exc
+                    if outcome not in {"committed", "not_committed"}:
+                        raise RuntimeError("unresolved pending publication exists; resolve before replacing")
+                    superseded_candidates.append(idx)
+                elif cand_status == "ready":
+                    if (
+                        cand_diag.get("build_kind") == "cli_build"
+                        or "activated_at" in cand_diag
+                        or cand_epoch <= old_epoch
+                        or idx == old_diag.get("retired_from")
+                        or idx in old_retired_history
+                    ):
+                        continue
+                    superseded_candidates.append(idx)
+                else:
+                    raise RuntimeError("unresolved pending publication exists; resolve before replacing")
+
+            for idx in superseded_candidates:
+                try:
+                    rec = client.request("GET", f"/{idx}/_recovery")
+                except SearchUnavailable as exc:
+                    raise RuntimeError("unresolved pending publication exists; resolve before replacing") from exc
+                rec_entry = rec.get(idx) if isinstance(rec, dict) else None
+                shards = rec_entry.get("shards") if isinstance(rec_entry, dict) else None
+                if isinstance(shards, list) and any(
+                    not isinstance(shard, dict) or shard.get("stage") != "DONE" for shard in shards
+                ):
+                    raise RuntimeError("unresolved pending publication exists; resolve before replacing")
+
+        if previous is not None or replace or "activated_at" in diag:
+            next_diag = {k: v for k, v in diag.items() if k != "activated_at"}
+            if replace or previous is not None:
+                next_diag["superseded_before_ts"] = lock_entered_at
+            if previous is not None:
+                next_diag["retired_from"] = previous
+                next_diag["retired_history"] = _merge_retired_history(
+                    args.index,
+                    [previous],
+                    old_diag.get("retired_from"),
+                    old_diag.get("retired_history"),
+                    diag.get("retired_from"),
+                    diag.get("retired_history"),
+                )
+            if replace or previous is not None:
+                blocked = set(next_diag.get("retired_history") or ())
+                if isinstance(next_diag.get("retired_from"), str) and next_diag["retired_from"]:
+                    blocked.add(next_diag["retired_from"])
+                merged_superseded = _merge_retired_history(
+                    args.index,
+                    superseded_candidates,
+                    diag.get("superseded_indices"),
+                    old_diag.get("superseded_indices"),
+                    limit=None,
+                )
+                if replace and conn is not None:
+                    merged_superseded = [name for name in merged_superseded if name in all_indices]
+                next_diag["superseded_indices"] = [name for name in merged_superseded if name not in blocked]
+            if previous is not None:
+                state = {
+                    **state,
+                    "status": "ready",
+                    "epoch": max(state["epoch"], old_epoch + 1),
+                    "operation_type": None,
+                    "operation_ref": None,
+                    "diagnostics": next_diag,
+                }
+            else:
+                state = {**state, "diagnostics": next_diag}
+            client.put_document(STATE_DOCUMENT_ID, state, index=args.index, refresh=True)
+        _activate_and_confirm(client, args.index, previous=previous)
+        if client.resolve_index() != args.index:
+            raise RuntimeError("alias activation verification failed")
+        swap_confirmed_at = time()
+        state = _stamp_activated_at(client, args.index, state, swap_confirmed_at)
+        for idx in superseded_candidates:
+            try:
+                client.delete_index(idx)
+            except SearchUnavailable as del_exc:
+                if del_exc.status_code != 404:
+                    raise
+            else:
+                superseded_deleted.append(idx)
+        prune_context = {
+            "active_index": args.index,
+            "just_retired": previous,
+            "just_retired_at": swap_confirmed_at if previous is not None else None,
+        }
+        activated_epoch = state["epoch"]
+    result = {
+        "status": "activated",
+        "index": args.index,
+        "schema_version": SCHEMA_VERSION,
+        "epoch": activated_epoch,
+    }
+    if replace:
+        result["superseded_indices"] = superseded_deleted
+        result["pruned_indices"] = prune_after_sync(prune_context, client=client, engine=engine)
+    return result
 
 
 # Real language probe is intentionally small; it is installed below alongside
@@ -483,7 +853,10 @@ def verify_language_probe(client, index):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("plan", "build", "check", "refresh", "sync-ids", "sync-batch", "activate"))
+    parser.add_argument(
+        "command",
+        choices=("plan", "build", "check", "refresh", "sync-ids", "sync-batch", "recover-pending", "activate"),
+    )
     parser.add_argument("--database-url", default=settings.DATABASE_URL)
     parser.add_argument("--index")
     parser.add_argument(
@@ -511,17 +884,19 @@ def main(argv=None):
     try:
         if args.command == "plan":
             result = do_plan(engine, args)
-        elif args.command in {"sync-ids", "sync-batch"}:
-            from katrain.web.kifu.search_sync import sync_batch, sync_ids
+        elif args.command in {"sync-ids", "sync-batch", "recover-pending"}:
+            from katrain.web.kifu.search_sync import recover_pending, sync_batch, sync_ids
 
             if args.command == "sync-ids":
                 if not args.ids:
                     raise ValueError("sync-ids requires finite --ids")
                 result = sync_ids(engine, args.ids)
-            else:
+            elif args.command == "sync-batch":
                 if not args.batch_id:
                     raise ValueError("sync-batch requires original --batch-id")
                 result = sync_batch(engine, args.batch_id, batch_type=args.batch_type)
+            else:
+                result = recover_pending(engine)
         else:
             with ElasticsearchClient(SearchSettings.from_env(role="admin")) as client:
                 if args.command == "build":
@@ -529,7 +904,7 @@ def main(argv=None):
                 elif args.command == "check":
                     result = do_check(engine, client, args)
                 elif args.command == "activate":
-                    result = do_activate(client, args)
+                    result = do_activate(client, args, engine=engine)
                 else:
                     if not args.index:
                         raise ValueError("refresh requires explicit --index")

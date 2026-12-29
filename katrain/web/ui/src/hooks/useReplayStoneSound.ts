@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type MutableRefObject } from 'react';
 import { useSound } from './useSound';
 
 /** Display coordinates must describe a stone inside the actual board. */
@@ -11,20 +11,36 @@ export function isReplayStoneMove(move: string | null | undefined, boardSize = 1
 }
 
 /** Sound follows an explicit replay cursor, never an asynchronously arriving frontier. */
-export function useReplayStoneSound({ identity, cursor, move, ready, selected, boardSize = 19 }: {
+export function useReplayStoneSound({ identity, cursor, move, ready, selected, boardSize = 19, suppressCursorRef }: {
   identity: string | number | null;
   cursor: number;
   move: string | undefined;
   ready: boolean;
   selected: boolean;
   boardSize?: number;
+  suppressCursorRef?: MutableRefObject<number | null>;
 }) {
   const { play } = useSound();
   const previous = useRef<{ identity: string | number | null; cursor: number } | null>(null);
   useEffect(() => {
-    if (!ready) { previous.current = null; return; }
-    if (identity !== null && selected && previous.current?.identity === identity && previous.current.cursor !== cursor
-      && cursor > 0 && isReplayStoneMove(move, boardSize)) play('stone');
+    if (!ready) {
+      previous.current = null;
+      if (suppressCursorRef) suppressCursorRef.current = null;
+      return;
+    }
+    const prev = previous.current;
+    const identityChanged = prev !== null && prev.identity !== identity;
+    const cursorChanged = prev !== null && prev.identity === identity && prev.cursor !== cursor;
+    const suppressed = suppressCursorRef != null && suppressCursorRef.current === cursor;
+
+    if (suppressCursorRef && (suppressed || identityChanged || cursorChanged)) {
+      suppressCursorRef.current = null;
+    }
+
+    if (!suppressed && identity !== null && selected && cursorChanged
+      && cursor > 0 && isReplayStoneMove(move, boardSize)) {
+      play('stone');
+    }
     previous.current = { identity, cursor };
-  }, [identity, cursor, move, ready, selected, boardSize, play]);
+  }, [identity, cursor, move, ready, selected, boardSize, play, suppressCursorRef]);
 }

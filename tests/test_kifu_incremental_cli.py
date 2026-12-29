@@ -16,7 +16,9 @@ def isolate_rank_resolution_in_name_and_transport_tests(monkeypatch):
 
     # Actual v3/DB rank preparation is covered by the native integration suite.
     monkeypatch.setattr(
-        orchestration, "_historical_rank_decisions", lambda _engine, games: [freeze_game_ranks(game) for game in games]
+        orchestration,
+        "_historical_rank_decisions",
+        lambda _engine, games, **_kwargs: [freeze_game_ranks(game) for game in games],
     )
 
 
@@ -75,7 +77,9 @@ def test_actual_receiver_publication_and_replay_keep_public_api_coverage(tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("producer", ["hourly", "manual", "top-level", "nonboolean", "changed-hash", "disabled", "mixed"])
+@pytest.mark.parametrize(
+    "producer", ["hourly", "manual", "top-level", "nonboolean", "changed-hash", "disabled", "mixed"]
+)
 async def test_receiver_deep_analysis_requires_original_hourly_receipt(tmp_path, monkeypatch, capsys, producer):
     from io import StringIO
     from urllib.parse import urlsplit
@@ -128,7 +132,9 @@ async def test_receiver_deep_analysis_requires_original_hourly_receipt(tmp_path,
         with test_db.connect() as conn:
             assert conn.scalars(select(KifuAnalysisJob.id)).all() == []
     elif marked:
-        test_receipt = publish(test_db, value, deep_analysis_model=kifu.KIFU_MODEL_SHA256, mark_hourly_deep_analysis=True)
+        test_receipt = publish(
+            test_db, value, deep_analysis_model=kifu.KIFU_MODEL_SHA256, mark_hourly_deep_analysis=True
+        )
     else:
         test_receipt = publish(test_db, value)
     digest = canonical_sha256(value)

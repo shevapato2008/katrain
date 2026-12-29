@@ -131,6 +131,13 @@ class AdminVisionRuntime:
         if not self.enabled:
             raise VisionError(403, "Local vision requires explicit enablement and a 127.0.0.1 process bind")
 
+    @staticmethod
+    def _led_board_ready(led) -> bool:
+        if led is None or not led.is_connected():
+            return False
+        board_fn = getattr(led, "is_board_connected", None)
+        return not (callable(board_fn) and board_fn() is False)
+
     def status(self) -> dict:
         with self._lock:
             observed_at = _now()
@@ -141,7 +148,7 @@ class AdminVisionRuntime:
                 self._stale_geometry()
             led_state = self._led_state
             if self.led is not None:
-                led_state = "connected" if self.led.is_connected() else "disconnected"
+                led_state = "connected" if self._led_board_ready(self.led) else "disconnected"
                 if led_state != self._led_state:
                     self._led_state = led_state
                     self._updated_at = observed_at
@@ -283,7 +290,7 @@ class AdminVisionRuntime:
                 if self.camera is None or not self.camera.is_connected():
                     raise VisionError(409, "Camera is not connected")
                 if self.mode == "led4":
-                    if self.led is None or not self.led.is_connected():
+                    if not self._led_board_ready(self.led):
                         raise VisionError(409, "LED is not connected; reconnect in stones2 mode without LED")
                     cleared = self.led.clear(strict=True)
                     if not cleared.get("ok") or not cleared.get("connected") or cleared.get("errors"):
@@ -822,7 +829,7 @@ class AdminVisionRuntime:
             return self._diag().stop()
 
     def _require_led(self):
-        if self.mode != "led4" or self.led is None or not self.led.is_connected():
+        if self.mode != "led4" or not self._led_board_ready(self.led):
             raise VisionError(409, "Connected LED mode is required")
 
     def _led_ok(self, result) -> bool:
@@ -830,7 +837,7 @@ class AdminVisionRuntime:
 
     def _restore_guidance(self) -> bool:
         """Relight what the newest saved frame asked the operator to place next."""
-        if self.mode != "led4" or self.led is None or not self.led.is_connected() or self._active_id is None:
+        if self.mode != "led4" or not self._led_board_ready(self.led) or self._active_id is None:
             return False
         session = self.get_session(self._active_id)
         point = session["frames"][-1]["led_point"] if session["frames"] else None

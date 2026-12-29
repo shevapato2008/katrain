@@ -110,4 +110,29 @@ describe('authoritative physical replay transactions', () => {
       { kind: 'leds', steady: rainbow, blink: [] },
     ]);
   });
+  it('finish emits only matched without intermediate armMoves(false) or OFF clear', () => {
+    const awaiting = complete(begin()).state;
+    const matched = place(awaiting);
+    expect(matched.state.phase).toBe('advancing');
+    expect(matched.commands).toEqual([{ kind: 'matched' }]);
+
+    const post = place(complete(begin(transaction({ final: empty(), postRemoved: [{ row: 1, col: 1 }] }))).state).state;
+    const postDone = complete(post);
+    expect(postDone.state.phase).toBe('advancing');
+    expect(postDone.commands).toEqual([{ kind: 'matched' }]);
+  });
+  it('AMBIGUOUS_STONE clears glare on s.next during await ignoring color and ignores non-await or other cells', () => {
+    const setupState = begin();
+    expect(reduce(setupState, { type: 'AMBIGUOUS_STONE', row: 1, col: 1 } as never).commands).toEqual([]);
+
+    const awaitState = complete(setupState).state;
+    expect(reduce(awaitState, { type: 'AMBIGUOUS_STONE', row: 0, col: 2 } as never).commands).toEqual([]);
+
+    const hit = reduce(awaitState, { type: 'AMBIGUOUS_STONE', row: 1, col: 1 } as never);
+    expect(hit.state).toBe(awaitState);
+    expect(hit.commands).toEqual([
+      { kind: 'leds', steady: [], blink: [] },
+      { kind: 'relightLater', ms: 3000 },
+    ]);
+  });
 });

@@ -1216,3 +1216,794 @@ def test_game_state_commit_revokes_ranked_hint_without_entering_its_position_val
 
     assert validators_called == []
     assert hint.revoked and revoked == [hint.lighting]
+
+
+class TestEventDrivenWakeupAndObservedNone:
+    def test_wake_event_is_lazy_and_on_game_state_wakes_immediately_on_loop_and_cross_thread(self):
+        led, vision, mgr = FakeLed(), FakeVision(), FakeManager()
+        orch = PhysicalPlayOrchestrator(
+            config=PhysicalPlayConfig(tick_interval_s=10.0),
+            led=led,
+            vision=vision,
+            session_manager=mgr,
+            touch_led_activity=lambda: None,
+            clock=time.monotonic,
+        )
+        assert orch._wake_event is None
+
+        async def run():
+            st0 = state([])
+            sess = FakeSessionForBind(st0)
+            orch.on_bind("s1", sess)
+            await asyncio.sleep(0.02)  # let initial tick settle
+            led.calls.clear()
+
+            # On-loop state advance emits AI lamp in < 0.15s despite tick_interval_s=10.0.
+            st1 = state([["B", [3, 15], None, 1]], current_node_id=1002)
+            sess.katrain._state = st1
+            t0 = time.monotonic()
+            orch.on_game_state(st1, source=orch.binding_source)
+            while not any(c[0] == "set_points" for c in led.calls):
+                assert time.monotonic() - t0 < 0.15
+                await asyncio.sleep(0.005)
+            assert led.calls[-1] == ("set_points", [{"row": 3, "col": 3, "color": "black"}])
+
+            # Cross-thread call via asyncio.to_thread proves call_soon_threadsafe wakes loop.
+            led.calls.clear()
+            st2 = state([["B", [3, 15], None, 1], ["W", [4, 15], None, 2]], current_node_id=1003)
+            sess.katrain._state = st2
+            t1 = time.monotonic()
+            await asyncio.to_thread(orch.on_game_state, st2, source=orch.binding_source)
+            while not any(c[0] == "set_points" for c in led.calls):
+                assert time.monotonic() - t1 < 0.15
+                await asyncio.sleep(0.005)
+            assert led.calls[-1] == (
+                "set_points",
+                [{"row": 3, "col": 3, "color": "black"}, {"row": 3, "col": 4, "color": "white"}],
+            )
+            await orch.shutdown()
+
+        asyncio.run(run())
+        # Calling _wake after the loop is closed must be a safe no-op.
+        orch._wake()
+
+    def test_same_turn_wake_and_shutdown_cancels_promptly(self):
+        async def run():
+            for idx in range(20):
+                orch = PhysicalPlayOrchestrator(
+                    config=PhysicalPlayConfig(tick_interval_s=10.0),
+                    led=FakeLed(),
+                    vision=FakeVision(),
+                    session_manager=FakeManager(),
+                    touch_led_activity=lambda: None,
+                    clock=time.monotonic,
+                )
+                st0 = state([])
+                sess = FakeSessionForBind(st0)
+                orch.on_bind(f"s-{idx}", sess)
+                await asyncio.sleep(0.005)
+                st1 = state([["B", [3, 15], None, 1]], current_node_id=1002 + idx)
+                sess.katrain._state = st1
+                orch.on_game_state(st1, source=orch.binding_source)
+                # Shut down in the same loop turn without yielding first (Python 3.11 wait_for race).
+                t0 = time.monotonic()
+                async with asyncio.timeout(0.1):
+                    await orch.shutdown()
+                assert time.monotonic() - t0 < 0.08
+
+        asyncio.run(run())
+
+    def test_reusing_orchestrator_across_separate_asyncio_runs_resets_wake_event(self):
+        led, vision, mgr = FakeLed(), FakeVision(), FakeManager()
+        orch = PhysicalPlayOrchestrator(
+            config=PhysicalPlayConfig(tick_interval_s=10.0),
+            led=led,
+            vision=vision,
+            session_manager=mgr,
+            touch_led_activity=lambda: None,
+            clock=time.monotonic,
+        )
+
+        async def run_once(session_id: str, col: int):
+            sess = FakeSessionForBind(state([]))
+            orch.on_bind(session_id, sess)
+            await asyncio.sleep(0.02)
+            led.calls.clear()
+            st = state([["B", [col, 15], None, 1]], current_node_id=2000 + col)
+            sess.katrain._state = st
+            t0 = time.monotonic()
+            orch.on_game_state(st, source=orch.binding_source)
+            while not any(c[0] == "set_points" for c in led.calls):
+                assert time.monotonic() - t0 < 0.15
+                await asyncio.sleep(0.005)
+            assert led.calls[-1] == ("set_points", [{"row": 3, "col": col, "color": "black"}])
+            await orch.shutdown()
+
+        asyncio.run(run_once("s1", 3))
+        asyncio.run(run_once("s2", 5))
+
+    def test_resync_and_pause_clear_methods_wake_run_loop_immediately(self):
+        led, vision, mgr = FakeLed(), FakeVision(), FakeManager()
+        orch = PhysicalPlayOrchestrator(
+            config=PhysicalPlayConfig(tick_interval_s=10.0, hint_timeout_s=10.0),
+            led=led,
+            vision=vision,
+            session_manager=mgr,
+            touch_led_activity=lambda: None,
+            clock=time.monotonic,
+        )
+
+        async def run():
+            sess = FakeSessionForBind(state([["B", [3, 15], None, 1]]))
+            orch.on_bind("s1", sess)
+            await asyncio.sleep(0.02)
+
+            # clear_engine_error wakes immediately to process state changes queued while paused.
+            orch.enter_engine_error((3, 15), "tok")
+            st2 = state([["B", [3, 15], None, 1], ["W", [4, 15], None, 2]], current_node_id=1002)
+            sess.katrain._state = st2
+            orch.on_game_state(st2, source=orch.binding_source)
+            await asyncio.sleep(0.02)
+            led.calls.clear()
+            t0 = time.monotonic()
+            orch.clear_engine_error()
+            while (
+                "set_points",
+                [{"row": 3, "col": 3, "color": "black"}, {"row": 3, "col": 4, "color": "white"}],
+            ) not in led.calls:
+                assert time.monotonic() - t0 < 0.15
+                await asyncio.sleep(0.005)
+
+            # dismiss_hint wakes immediately to restore pending AI lamps.
+            orch.show_hint([(15, 15)])
+            await asyncio.sleep(0.01)
+            led.calls.clear()
+            t1 = time.monotonic()
+            orch.dismiss_hint()
+            while (
+                "set_points",
+                [{"row": 3, "col": 3, "color": "black"}, {"row": 3, "col": 4, "color": "white"}],
+            ) not in led.calls:
+                assert time.monotonic() - t1 < 0.15
+                await asyncio.sleep(0.005)
+
+            # clear_awaiting_removal wakes immediately to resume normal tick.
+            vision.detected[13][5] = BLACK
+            orch.enter_awaiting_removal((5, 5))
+            await asyncio.sleep(0.02)
+            assert ("set_points", [{"row": 13, "col": 5, "color": "remove"}]) in led.calls
+            vision.detected[13][5] = 0
+            led.calls.clear()
+            t2 = time.monotonic()
+            orch.clear_awaiting_removal()
+            while (
+                "set_points",
+                [{"row": 3, "col": 3, "color": "black"}, {"row": 3, "col": 4, "color": "white"}],
+            ) not in led.calls:
+                assert time.monotonic() - t2 < 0.15
+                await asyncio.sleep(0.005)
+
+            # resync wakes immediately without waiting 10.0s.
+            led.calls.clear()
+            t3 = time.monotonic()
+            orch.resync()
+            while (
+                "set_points",
+                [{"row": 3, "col": 3, "color": "black"}, {"row": 3, "col": 4, "color": "white"}],
+            ) not in led.calls:
+                assert time.monotonic() - t3 < 0.15
+                await asyncio.sleep(0.005)
+
+            await orch.shutdown()
+
+        asyncio.run(run())
+
+    @pytest.mark.parametrize(
+        "mode_state",
+        [
+            {
+                "game_type": "free",
+                "players_info": {
+                    "B": {"player_type": "player:human"},
+                    "W": {"player_type": "player:ai"},
+                },
+            },
+            {
+                "game_type": "pvp_online",
+                "platform_my_color": "B",
+                "players_info": {
+                    "B": {"player_type": "player:human"},
+                    "W": {"player_type": "player:human"},
+                },
+            },
+            {
+                "game_type": "pvp_lobby",
+                "platform_my_color": "B",
+                "players_info": {
+                    "B": {"player_type": "player:human"},
+                    "W": {"player_type": "player:human"},
+                },
+            },
+        ],
+        ids=["ai_vs_human", "pvp_online", "pvp_lobby"],
+    )
+    def test_observed_none_emits_placement_led_without_mutating_planner_or_advancing_reminders(self, mode_state):
+        now = [10.0]
+        orch, led, vision, mgr = _orch(clock=lambda: now[0], reminder_after_s=30.0)
+        vision.detected = None
+        orch.on_game_state({**state([["W", [3, 15], None, 1]]), **mode_state})
+        orch._tick_once()
+
+        assert led.calls[-1] == ("set_points", [{"row": 3, "col": 3, "color": "white"}])
+        assert orch.board_caught_up is False
+        assert vision.paused is True
+        assert (3, 3) not in orch._planner._observed_once
+
+        now[0] = 60.0
+        orch._tick_once()
+        assert orch._behind_since is None
+        assert mgr.broadcasts == []
+
+        # Once a real observation arrives without the stone, it still lights; when placed, it clears.
+        vision.detected = np.zeros((19, 19), dtype=int).tolist()
+        orch._tick_once()
+        assert (3, 3) not in orch._planner._observed_once
+        assert orch.board_caught_up is False
+        vision.detected[3][3] = WHITE
+        orch._tick_once()
+        assert (3, 3) in orch._planner._observed_once
+        assert led.calls[-1] == ("clear",)
+        assert orch.board_caught_up is True
+
+    def test_observed_none_preserves_pending_removal_and_empty_plan_leaves_lamps_untouched(self):
+        orch, led, vision, _ = _orch(extra_stone_debounce_ticks=2)
+        # 1) Pending removal preserved across observed=None until real frame confirms removal.
+        orch.on_game_state(state([["W", [5, 5], None, 1], ["B", [3, 15], None, 2]]))
+        vision.detected[13][5] = WHITE
+        vision.detected[3][3] = BLACK
+        orch._tick_once()
+        orch.on_game_state(state([["B", [3, 15], None, 2]], current_node_id=1002))
+        vision.detected = None
+        orch._tick_once()
+        assert (13, 5) in orch._planner._removal_pending
+        assert led.calls[-1] == ("set_points", [{"row": 13, "col": 5, "color": "remove"}])
+
+        # Clear removal with real frame.
+        vision.detected = np.zeros((19, 19), dtype=int).tolist()
+        vision.detected[3][3] = BLACK
+        orch._tick_once()
+        assert led.calls[-1] == ("clear",)
+
+        # 2) Debounced extra lamp remains untouched when observed becomes None and plan.points is empty.
+        vision.detected[9][9] = BLACK
+        orch._tick_once()
+        orch._tick_once()
+        assert led.calls[-1] == ("set_points", [{"row": 9, "col": 9, "color": "remove"}])
+        before = len(led.calls)
+        vision.detected = None
+        orch._tick_once()
+        assert len(led.calls) == before
+        assert orch._last_points == [{"row": 9, "col": 9, "color": "remove"}]
+
+    @pytest.mark.parametrize("awaiting_count", [False, True])
+    def test_end_result_clears_lamps_even_when_observed_is_none(self, awaiting_count):
+        orch, led, vision, _ = _orch()
+        orch.on_game_state(state([["B", [3, 15], None, 1]]))
+        orch._tick_once()
+        assert led.calls[-1] == ("set_points", [{"row": 3, "col": 3, "color": "black"}])
+
+        vision.detected = None
+        orch.on_game_state(
+            {
+                **state([["B", [3, 15], None, 1]], end_result="W+R", current_node_id=1002),
+                "awaiting_count": awaiting_count,
+            }
+        )
+        orch._tick_once()
+        assert led.calls[-1] == ("clear",)
+        assert orch.board_caught_up is True
+
+    def test_run_loop_clears_active_leds_on_normal_game_end_with_observed_none(self):
+        led, vision, mgr = FakeLed(), FakeVision(), FakeManager()
+        vision.detected = None
+        orch = PhysicalPlayOrchestrator(
+            config=PhysicalPlayConfig(tick_interval_s=10.0),
+            led=led,
+            vision=vision,
+            session_manager=mgr,
+            touch_led_activity=lambda: None,
+            clock=time.monotonic,
+        )
+
+        async def run():
+            st1 = {
+                **state([["B", [3, 15], None, 1]], current_node_id=1001),
+                "players_info": {
+                    "B": {"player_type": "player:ai"},
+                    "W": {"player_type": "player:human"},
+                },
+            }
+            sess = FakeSessionForBind(st1)
+            orch.on_bind("s1", sess)
+            t0 = time.monotonic()
+            while ("set_points", [{"row": 3, "col": 3, "color": "black"}]) not in led.calls:
+                assert time.monotonic() - t0 < 0.25
+                await asyncio.sleep(0.005)
+            assert orch.board_caught_up is False
+
+            led.calls.clear()
+            st2 = {
+                **st1,
+                "end_result": "W+R",
+                "awaiting_count": False,
+                "current_node_id": 1002,
+            }
+            sess.katrain._state = st2
+            t1 = time.monotonic()
+            orch.on_game_state(st2, source=orch.binding_source)
+            while ("clear",) not in led.calls:
+                assert time.monotonic() - t1 < 0.25
+                await asyncio.sleep(0.005)
+            assert led.calls[-1] == ("clear",)
+            assert orch.board_caught_up is True
+            assert orch._pause_reasons == {PhysicalPlayOrchestrator.PAUSE_REASON_GAME_OVER}
+            assert vision.lit == []
+            await orch.shutdown()
+
+        asyncio.run(run())
+
+    def test_run_iteration_preserves_other_pause_and_lamp_owners_on_game_over(self):
+        from types import SimpleNamespace
+
+        # 1) Legacy HINT owns LEDs until dismissed; once dismissed, _run_iteration clears and marks caught_up.
+        orch, led, _, _ = _orch(hint_timeout_s=10.0)
+        orch.on_game_state(state([["B", [3, 15], None, 1]], current_node_id=1001))
+        orch._tick_once()
+        assert led.calls[-1] == ("set_points", [{"row": 3, "col": 3, "color": "black"}])
+
+        async def run_hint_case():
+            orch.show_hint([(10, 10)])
+            await asyncio.sleep(0.01)
+            led.calls.clear()
+            orch.on_game_state(
+                {**state([["B", [3, 15], None, 1]], end_result="W+R", current_node_id=1002), "awaiting_count": False}
+            )
+            orch._run_iteration()
+            assert PhysicalPlayOrchestrator.PAUSE_REASON_HINT in orch._pause_reasons
+            assert PhysicalPlayOrchestrator.PAUSE_REASON_GAME_OVER in orch._pause_reasons
+            assert ("clear",) not in led.calls
+
+            orch.dismiss_hint()
+            orch._run_iteration()
+            assert orch._pause_reasons == {PhysicalPlayOrchestrator.PAUSE_REASON_GAME_OVER}
+            assert led.calls[-1] == ("clear",)
+            assert orch.board_caught_up is True
+            await orch.shutdown()
+
+        asyncio.run(run_hint_case())
+
+        # 2) Post-game-over attention task keeps ownership in _run_iteration.
+        orch2, led2, _, _ = _orch()
+        orch2.on_game_state({**state([], end_result="W+R", current_node_id=1002), "awaiting_count": False})
+        orch2._run_iteration()
+        led2.calls.clear()
+
+        async def run_attention_case():
+            orch2.show_attention([(4, 5)], source="judge")
+            assert orch2._attention_task is not None
+            orch2._run_iteration()
+            assert ("clear",) not in led2.calls
+            assert orch2._attention_task is not None
+            await orch2.shutdown()
+
+        asyncio.run(run_attention_case())
+
+        # 3) REMOTE_DISCONNECTED is preserved if active during game over.
+        orch3, led3, _, _ = _orch()
+        orch3.enter_remote_disconnected()
+        led3.calls.clear()
+        orch3.on_game_state({**state([], end_result="W+R", current_node_id=1002), "awaiting_count": False})
+        orch3._run_iteration()
+        assert orch3.remote_disconnected is True
+        assert orch3.board_caught_up is False
+        assert led3.calls == []
+
+        # 4) Active _ranked_hint keeps ownership until closed.
+        orch4, led4, _, _ = _orch()
+        orch4._ranked_hint = SimpleNamespace(
+            revoked=False,
+            report=False,
+            binding="s1",
+            source=None,
+            lighting=object(),
+            position_is_current=lambda: True,
+            state_identity=(None, 1001),
+        )
+        led4.freeze_hint = lambda _h: None
+        orch4.on_game_state({**state([], end_result="W+R", current_node_id=1002), "awaiting_count": False})
+        orch4._run_iteration()
+        assert led4.calls == []
+
+    def test_on_game_state_captures_loop_reference_against_concurrent_clear(self):
+        import threading
+
+        orch, _, _, _ = _orch()
+        scheduled = []
+
+        class RaceLoop:
+            def is_closed(self):
+                # Simulate shutdown() clearing orch._loop right after `is not None`.
+                orch._loop = None
+                return False
+
+            def call_soon_threadsafe(self, fn):
+                scheduled.append(fn)
+
+        orch._loop = RaceLoop()
+        errors = []
+
+        def worker():
+            try:
+                orch.on_game_state(state([]))
+            except Exception as exc:  # pragma: no cover - captured for assertion
+                errors.append(exc)
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+        assert errors == []
+        assert len(scheduled) == 1
+
+    def test_on_game_state_cross_thread_concurrent_with_shutdown_never_raises(self):
+        import threading
+
+        orch = PhysicalPlayOrchestrator(
+            config=PhysicalPlayConfig(tick_interval_s=10.0),
+            led=FakeLed(),
+            vision=FakeVision(),
+            session_manager=FakeManager(),
+            touch_led_activity=lambda: None,
+            clock=time.monotonic,
+        )
+
+        async def run():
+            errors = []
+            for idx in range(30):
+                sess = FakeSessionForBind(state([]))
+                orch.on_bind(f"s-{idx}", sess)
+                source = orch.binding_source
+                start_gate = threading.Event()
+                stop = threading.Event()
+
+                def hammer():
+                    if not start_gate.wait(timeout=1.0):
+                        return
+                    for _ in range(50):
+                        if stop.is_set():
+                            break
+                        try:
+                            orch.on_game_state(state([], current_node_id=idx + 1), source=source)
+                        except Exception as exc:  # pragma: no cover
+                            errors.append(exc)
+                        time.sleep(0.0001)
+
+                t = threading.Thread(target=hammer)
+                t.start()
+                await asyncio.sleep(0.001)
+                start_gate.set()
+                await orch.shutdown()
+                stop.set()
+                t.join(timeout=2.0)
+                assert not t.is_alive()
+            assert errors == []
+
+        asyncio.run(run())
+
+    def test_pvp_local_keeps_leds_off_even_on_digital_advance_and_observed_none(self):
+        orch, led, vision, _ = _orch()
+        vision.detected = None
+        orch.on_game_state(
+            {
+                **state([["B", [3, 15], None, 1]]),
+                "game_type": "pvp_local",
+                "players_info": {
+                    "B": {"player_type": "player:human"},
+                    "W": {"player_type": "player:human"},
+                },
+            }
+        )
+        orch._tick_once()
+        assert not any(c[0] == "set_points" for c in led.calls)
+        assert orch.board_caught_up is True
+
+
+class TestAttentionPreemption:
+    def test_authoritative_board_advance_preempts_attention_and_emits_ai_lamp_immediately(self):
+        led, vision, mgr = FakeLed(), FakeVision(), FakeManager()
+        orch = PhysicalPlayOrchestrator(
+            config=PhysicalPlayConfig(tick_interval_s=10.0, attention_timeout_s=3.0, hint_blink_period_s=0.02),
+            led=led,
+            vision=vision,
+            session_manager=mgr,
+            touch_led_activity=lambda: None,
+            clock=time.monotonic,
+        )
+
+        async def run():
+            st1 = {
+                **state([["B", [3, 15], None, 1]], current_node_id=1001),
+                "players_info": {
+                    "B": {"player_type": "player:human"},
+                    "W": {"player_type": "player:ai"},
+                },
+            }
+            sess = FakeSessionForBind(st1)
+            orch.on_bind("s1", sess)
+            vision.detected[3][3] = BLACK
+            await asyncio.sleep(0.02)
+
+            orch.show_attention([(4, 5)], source="vision")
+            await asyncio.sleep(0.02)
+            assert orch._attention_task is not None
+
+            led.calls.clear()
+            st2 = {
+                **state([["B", [3, 15], None, 1], ["W", [4, 15], None, 2]], current_node_id=1002),
+                "players_info": {
+                    "B": {"player_type": "player:human"},
+                    "W": {"player_type": "player:ai"},
+                },
+            }
+            sess.katrain._state = st2
+            t0 = time.monotonic()
+            orch.on_game_state(st2, source=orch.binding_source)
+            assert orch._attention_task is None
+            while ("set_points", [{"row": 3, "col": 4, "color": "white"}]) not in led.calls:
+                assert time.monotonic() - t0 < 0.15
+                await asyncio.sleep(0.005)
+            await orch.shutdown()
+
+        asyncio.run(run())
+
+    def test_game_end_preempts_attention_after_pause_game_over_without_restoring_old_lamps(self):
+        led, vision, mgr = FakeLed(), FakeVision(), FakeManager()
+        orch = PhysicalPlayOrchestrator(
+            config=PhysicalPlayConfig(tick_interval_s=10.0, attention_timeout_s=3.0, hint_blink_period_s=0.02),
+            led=led,
+            vision=vision,
+            session_manager=mgr,
+            touch_led_activity=lambda: None,
+            clock=time.monotonic,
+        )
+
+        async def run():
+            st1 = {
+                **state([["W", [3, 15], None, 1]], current_node_id=1001),
+                "players_info": {
+                    "B": {"player_type": "player:human"},
+                    "W": {"player_type": "player:ai"},
+                },
+            }
+            sess = FakeSessionForBind(st1)
+            orch.on_bind("s1", sess)
+            await asyncio.sleep(0.02)
+            assert led.calls[-1] == ("set_points", [{"row": 3, "col": 3, "color": "white"}])
+
+            orch.show_attention([(4, 5)], source="vision")
+            await asyncio.sleep(0.02)
+            assert orch._attention_task is not None
+
+            before = len(led.calls)
+            st2 = {**st1, "end_result": "W+R", "current_node_id": 1002}
+            sess.katrain._state = st2
+            orch.on_game_state(st2, source=orch.binding_source)
+            assert orch._attention_task is None
+            assert PhysicalPlayOrchestrator.PAUSE_REASON_GAME_OVER in orch._pause_reasons
+            assert not any(call[0] == "set_points" for call in led.calls[before:])
+            assert led.calls[-1] == ("clear",)
+            await orch.shutdown()
+
+        asyncio.run(run())
+
+    def test_stone_change_across_missing_identity_to_identified_state_preempts_attention(self):
+        led, vision, mgr = FakeLed(), FakeVision(), FakeManager()
+        orch = PhysicalPlayOrchestrator(
+            config=PhysicalPlayConfig(tick_interval_s=10.0, attention_timeout_s=3.0, hint_blink_period_s=0.02),
+            led=led,
+            vision=vision,
+            session_manager=mgr,
+            touch_led_activity=lambda: None,
+            clock=time.monotonic,
+        )
+
+        async def run():
+            st1 = {
+                "stones": [],
+                "board_size": [19, 19],
+                "end_result": None,
+                "players_info": {
+                    "B": {"player_type": "player:ai"},
+                    "W": {"player_type": "player:human"},
+                },
+            }
+            sess = FakeSessionForBind(st1)
+            orch.on_bind("s1", sess)
+            await asyncio.sleep(0.02)
+
+            # 1) Direct (None, None) -> ("g1", 1002) with stone change preempts attention and emits lamp.
+            orch.show_attention([(4, 5)], source="vision")
+            await asyncio.sleep(0.02)
+            assert orch._attention_task is not None
+
+            led.calls.clear()
+            st2 = {
+                **st1,
+                "stones": [["B", [3, 15], None, 1]],
+                "game_id": "g1",
+                "current_node_id": 1002,
+            }
+            sess.katrain._state = st2
+            t0 = time.monotonic()
+            orch.on_game_state(st2, source=orch.binding_source)
+            assert orch._attention_task is None
+            while ("set_points", [{"row": 3, "col": 3, "color": "black"}]) not in led.calls:
+                assert time.monotonic() - t0 < 0.15
+                await asyncio.sleep(0.005)
+
+            # 2) Metadata-only transitions across missing identity do not spuriously preempt.
+            sess.katrain._state = st1
+            orch.on_game_state(st1, source=orch.binding_source)
+            orch.clear_attention("vision")
+            orch.show_attention([(4, 5)], source="vision")
+            await asyncio.sleep(0.02)
+            assert orch._attention_task is not None
+
+            st_same = {**st1, "game_id": "g1", "current_node_id": 1001}
+            sess.katrain._state = st_same
+            orch.on_game_state(st_same, source=orch.binding_source)
+            assert orch._attention_task is not None
+
+            sess.katrain._state = st1
+            orch.on_game_state(st1, source=orch.binding_source)
+            assert orch._attention_task is not None
+            await orch.shutdown()
+
+        asyncio.run(run())
+
+
+def test_run_direct_cancel_never_swallows_cancellation_across_timeout_and_wake_boundaries():
+    """Cancelling orch._task directly (with _stopping=False) across timeout
+    expirations and same-turn event.set() + cancel() boundaries must exit promptly
+    without swallowing CancelledError or hanging."""
+
+    async def run():
+        for idx in range(24):
+            mode = idx % 3
+            yields = idx % 8
+            tick_interval = 0.0 if mode == 0 else (10.0 if mode == 1 else 0.002)
+            orch, _, _, _ = _orch(tick_interval_s=tick_interval)
+            assert orch._stopping is False
+            orch._task = asyncio.get_running_loop().create_task(orch._run())
+            try:
+                if mode == 2:
+                    await asyncio.sleep(0.002)
+                for _ in range(yields):
+                    await asyncio.sleep(0)
+                if mode in (1, 2):
+                    orch._wake()
+                orch._task.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.shield(orch._task), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pytest.fail(
+                        f"orch._task swallowed CancelledError and hung (idx={idx}, mode={mode}, yields={yields})"
+                    )
+                except asyncio.CancelledError:
+                    pass
+                assert orch._task.done()
+            finally:
+                orch._stopping = True
+                orch._wake()
+                if orch._task is not None and not orch._task.done():
+                    orch._task.cancel()
+                    await asyncio.wait({orch._task}, timeout=0.2)
+
+    asyncio.run(run())
+
+
+def test_preempting_attention_on_board_advance_does_not_emit_redundant_clear():
+    led, vision, mgr = FakeLed(), FakeVision(), FakeManager()
+    orch = PhysicalPlayOrchestrator(
+        config=PhysicalPlayConfig(tick_interval_s=10.0, attention_timeout_s=3.0, hint_blink_period_s=0.02),
+        led=led,
+        vision=vision,
+        session_manager=mgr,
+        touch_led_activity=lambda: None,
+        clock=time.monotonic,
+    )
+
+    async def run():
+        st1 = {
+            **state([["B", [3, 15], None, 1]], current_node_id=1001),
+            "players_info": {
+                "B": {"player_type": "player:human"},
+                "W": {"player_type": "player:ai"},
+            },
+        }
+        sess = FakeSessionForBind(st1)
+        orch.on_bind("s1", sess)
+        vision.detected[3][3] = BLACK
+        await asyncio.sleep(0.02)
+
+        orch.show_attention([(4, 5)], source="vision")
+        await asyncio.sleep(0.02)
+        led.calls.clear()
+
+        st2 = {
+            **state([["B", [3, 15], None, 1], ["W", [4, 15], None, 2]], current_node_id=1002),
+            "players_info": {
+                "B": {"player_type": "player:human"},
+                "W": {"player_type": "player:ai"},
+            },
+        }
+        sess.katrain._state = st2
+        orch.on_game_state(st2, source=orch.binding_source)
+        await asyncio.sleep(0.02)
+        assert ("set_points", [{"row": 3, "col": 4, "color": "white"}]) in led.calls
+        assert ("clear",) not in led.calls
+        await orch.shutdown()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "mode_fields,expected_points",
+    [
+        # AI Play
+        (
+            {
+                "game_type": "ai",
+                "players_info": {"B": {"player_type": "player:human"}, "W": {"player_type": "player:ai"}},
+            },
+            [{"row": 3, "col": 15, "color": "white"}],
+        ),
+        # Golaxy remote engine plays W while both seats are marked human
+        (
+            {
+                "game_type": "golaxy",
+                "platform_engine_color": "W",
+                "players_info": {"B": {"player_type": "player:human"}, "W": {"player_type": "player:human"}},
+            },
+            [{"row": 3, "col": 15, "color": "white"}],
+        ),
+        # PvP Online / Lobby guides opponent (W when platform_my_color is B)
+        ({"game_type": "pvp_online", "platform_my_color": "B"}, [{"row": 3, "col": 15, "color": "white"}]),
+        ({"game_type": "pvp_lobby", "platform_my_color": "B"}, [{"row": 3, "col": 15, "color": "white"}]),
+        # Free play (both human, no AI/remote) emits no placement LEDs
+        (
+            {
+                "game_type": "free",
+                "players_info": {"B": {"player_type": "player:human"}, "W": {"player_type": "player:human"}},
+            },
+            None,
+        ),
+        # PvP Local keeps LEDs off during play
+        (
+            {
+                "game_type": "pvp_local",
+                "players_info": {"B": {"player_type": "player:human"}, "W": {"player_type": "player:human"}},
+            },
+            None,
+        ),
+    ],
+)
+def test_gameplay_modes_emit_expected_guidance_across_all_modes(mode_fields, expected_points):
+    orch, led, _, _ = _orch()
+    st = {**state([["W", [15, 15], None, 1]], current_node_id=2001), **mode_fields}
+    orch.on_game_state(st)
+    orch._tick_once()
+    set_calls = [c for c in led.calls if c[0] == "set_points"]
+    if expected_points is None:
+        assert set_calls == []
+    else:
+        assert set_calls[-1] == ("set_points", expected_points)

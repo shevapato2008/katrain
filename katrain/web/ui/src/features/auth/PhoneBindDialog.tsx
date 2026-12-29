@@ -127,6 +127,7 @@ function BindForm({ onClose, onBound, kiosk }: Pick<Props, 'onClose' | 'onBound'
       setPassword(''); setPhone(''); setCode(''); setChallenge(null); flow.current = newFlow();
       setStatus(result); setSuccess(true);
       setGiftPoints(isPhoneSignupGift(result.signup_grant_credits) ? result.signup_grant_credits / 100 : 0);
+      window.dispatchEvent(new CustomEvent('smartbox:phone-bound', { detail: { identityKey, masked_phone: result.masked_phone } }));
       onBound?.(result);
     } catch (failure) { if (current()) handleError(failure); }
     finally { if (current()) setSubmitting(false); }

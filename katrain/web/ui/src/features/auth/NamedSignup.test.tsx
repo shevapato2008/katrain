@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { API, ApiError } from '../../api';
 import LoginMethods from './LoginMethods';
 
-const auth = { login: vi.fn(), loginPhone: vi.fn(), continuePhone: vi.fn(), registerPhone: vi.fn(), identityKey: null as string | null };
+const auth = { login: vi.fn(), loginPhone: vi.fn(), continuePhone: vi.fn(), registerPhone: vi.fn(), resetPasswordPhone: vi.fn(), identityKey: null as string | null };
 vi.mock('../../context/AuthContext', () => ({ useAuth: () => auth }));
 const challenge = { challenge_id: 'private-challenge', retry_after: 60, expires_in: 300, delivery: 'sent' as const };
 beforeEach(() => {
@@ -194,4 +194,16 @@ it('aborts and clears private continuation when going back or switching identity
   await act(async () => resolve({ signup_grant_credits: 5000 })); expect(done).not.toHaveBeenCalled();
   auth.identityKey = 'different'; view.rerender(<LoginMethods onSuccess={done} />);
   expect(screen.getByLabelText('手机号')).toHaveValue('');
+});
+
+it('opens the inline SMS password reset form from the password tab and returns on back', async () => {
+  render(<LoginMethods onSuccess={() => {}} />);
+  fireEvent.click(screen.getByRole('tab', { name: '账号密码' }));
+  fireEvent.click(screen.getByRole('button', { name: '忘记密码？' }));
+  expect(screen.getByRole('heading', { name: '重置密码' })).toBeInTheDocument();
+  expect(screen.queryByRole('tab')).not.toBeInTheDocument();
+  expect(screen.getByText('至少6位，且同时包含字母和数字')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: '返回登录' }));
+  expect(screen.getByRole('tab', { name: '账号密码' })).toHaveAttribute('aria-selected', 'true');
+  expect(screen.getByLabelText('用户名')).toBeInTheDocument();
 });

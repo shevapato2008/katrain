@@ -62,6 +62,7 @@ export interface PhysicalTsumegoOptions {
   isTryMode: boolean;
   autoAdvance: boolean; // auto-advance setting && next problem exists
   syncEvents: VisionSyncEvent[];
+  subscribeVisionEvents?: (listener: (event: VisionSyncEvent) => void) => () => void;
   placeStone: (x: number, y: number) => MoveResult | null;
   undo: () => void;
   playMoveSound: (sound: NonNullable<MoveResult['sound']>) => void;
@@ -87,7 +88,7 @@ export interface PhysicalTsumegoState {
 }
 
 export function usePhysicalTsumego(opts: PhysicalTsumegoOptions): PhysicalTsumegoState {
-  const { enabled, visionConnected, problemKey, resyncKey, boardSize, stones, isSolved, showHint, hintCoords, isTryMode, syncEvents } = opts;
+  const { enabled, visionConnected, problemKey, resyncKey, boardSize, stones, isSolved, showHint, hintCoords, isTryMode, syncEvents, subscribeVisionEvents } = opts;
   const { speak } = useVoice();
 
   const machineRef = useRef<MachineState>(initialState);
@@ -113,8 +114,12 @@ export function usePhysicalTsumego(opts: PhysicalTsumegoOptions): PhysicalTsumeg
     }).catch(() => {});
   }, []);
   const lastLedKeyRef = useRef('');
+  const ledChainRef = useRef<Promise<void>>(Promise.resolve());
+  const ledInFlightRef = useRef(0);
+  const ledGenRef = useRef(0);
   const processedSeqRef = useRef(-1);
   const prevTryRef = useRef(false); // last-seen isTryMode; drives try-exit edge detection
+  const wasPausedRef = useRef(false);
 
   // Flash plumbing: 'flash'-coloured points (a wrong/extra stone) BLINK, because their LED sits
   // occluded directly under the offending stone — a static colour is invisible. Everything else is
@@ -126,15 +131,73 @@ export function usePhysicalTsumego(opts: PhysicalTsumegoOptions): PhysicalTsumeg
   const flashOnRef = useRef(true);
   const flashKeyRef = useRef('');
 
+  const enqueueLed = useCallback(
+    (
+      runId: number | null,
+      ledGen: number,
+      fn: () => Promise<{ connected?: boolean }> | void,
+      syncConnected = false,
+    ) => {
+      const done = () => {
+        ledInFlightRef.current = Math.max(0, ledInFlightRef.current - 1);
+      };
+      const runStep = (): Promise<void> | undefined => {
+        if (ledGenRef.current !== ledGen || (runId !== null && runIdRef.current !== runId)) {
+          done();
+          return undefined;
+        }
+        let p: Promise<{ connected?: boolean }> | void;
+        try {
+          p = fn();
+        } catch {
+          done();
+          setLedOk(false);
+          return undefined;
+        }
+        if (p && typeof p.then === 'function') {
+          return p.then(
+            (r) => {
+              done();
+              if (syncConnected && typeof r?.connected === 'boolean') setLedOk(r.connected);
+            },
+            () => {
+              done();
+              setLedOk(false);
+            },
+          );
+        }
+        done();
+        return undefined;
+      };
+
+      const wasIdle = ledInFlightRef.current === 0;
+      ledInFlightRef.current += 1;
+      if (wasIdle) {
+        const next = runStep();
+        if (next) ledChainRef.current = next;
+        return;
+      }
+      ledChainRef.current = ledChainRef.current.then(runStep);
+    },
+    [],
+  );
+
   const renderLeds = useCallback(() => {
-    const pts = flashOnRef.current ? [...steadyPtsRef.current, ...flashPtsRef.current] : steadyPtsRef.current;
-    const key = JSON.stringify(pts);
-    if (key === lastLedKeyRef.current) return;
-    lastLedKeyRef.current = key;
-    LedAPI.points(pts)
-      .then((r) => setLedOk(r.connected))
-      .catch(() => setLedOk(false));
-  }, []);
+    const runId = runIdRef.current;
+    const ledGen = ++ledGenRef.current;
+    enqueueLed(
+      runId,
+      ledGen,
+      () => {
+        const pts = flashOnRef.current ? [...steadyPtsRef.current, ...flashPtsRef.current] : steadyPtsRef.current;
+        const key = JSON.stringify(pts);
+        if (key === lastLedKeyRef.current) return;
+        lastLedKeyRef.current = key;
+        return LedAPI.points(pts);
+      },
+      true,
+    );
+  }, [enqueueLed]);
 
   const ledPoints = useCallback((pts: LedPoint[]) => {
     steadyPtsRef.current = pts.filter((p) => p.color !== 'flash');
@@ -148,13 +211,17 @@ export function usePhysicalTsumego(opts: PhysicalTsumegoOptions): PhysicalTsumeg
     renderLeds();
   }, [renderLeds]);
 
-  const ledClear = useCallback(() => {
+  const ledClear = useCallback((forTeardown = false) => {
     steadyPtsRef.current = [];
     flashPtsRef.current = [];
     flashKeyRef.current = '';
-    lastLedKeyRef.current = '';
-    LedAPI.clear().catch(() => setLedOk(false));
-  }, []);
+    const runId = forTeardown ? null : runIdRef.current;
+    const cleanupLedGen = ++ledGenRef.current;
+    enqueueLed(runId, cleanupLedGen, () => {
+      lastLedKeyRef.current = '';
+      return LedAPI.clear();
+    });
+  }, [enqueueLed]);
 
   // Blink the 'flash' (wrong-stone) LEDs ~2Hz while enabled; no LED traffic when none are active.
   useEffect(() => {
@@ -274,48 +341,59 @@ export function usePhysicalTsumego(opts: PhysicalTsumegoOptions): PhysicalTsumeg
       activeSetupRef.current = null;
       machineRef.current = initialState;
       prevTryRef.current = false;
+      wasPausedRef.current = false;
       setUi(initialState);
       control(() => API.visionMoveDetection(false));
       control(() => API.visionPause(false));
       control(() => API.visionMonitor(false));
-      ledClear();
+      ledClear(true);
     };
     // Lifecycle intentionally ignores stones: they change with each answer.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabled, visionConnected, problemKey, resyncKey]);
 
   // ---- WS event consumption (seq queue — every event exactly once, in order) --
+  const handleVisionEvent = useCallback((evt: VisionSyncEvent) => {
+    if (evt.seq <= processedSeqRef.current) return;
+    processedSeqRef.current = evt.seq;
+    if (!enabled || !visionConnected) return;
+    if (pausedRef.current) return; // hint/try active: recognition is paused backend-side too
+    if (evt.type === 'setup_progress' || evt.type === 'setup_complete') {
+      if (!activeSetupRef.current || evt.data.setup_id !== activeSetupRef.current) return;
+    }
+    if (evt.type === 'setup_progress') {
+      const d = evt.data as { missing?: Array<[number, number]>; extra?: Array<[number, number, number]> };
+      dispatch({ type: 'SETUP_PROGRESS', missing: d.missing ?? [], extra: d.extra ?? [] });
+    } else if (evt.type === 'setup_complete') {
+      const completingReset = machineRef.current.phase === 'restoring';
+      const screenBoard = machineRef.current.phase === 'clearing'
+        ? stonesToVisionBoard(stonesRef.current, boardSize)
+        : machineRef.current.targetBoard ?? stonesToVisionBoard(stonesRef.current, boardSize);
+      dispatch({ type: 'SETUP_COMPLETE', screenBoard });
+      if (machineRef.current.phase === 'ready') {
+        activeSetupRef.current = null;
+        if (completingReset) resetIntentRef.current = null;
+      }
+    } else if (evt.type === 'move_confirmed' && machineRef.current.phase === 'ready') {
+      const d = evt.data as { row: number; col: number; color: number };
+      const preBoard = stonesToVisionBoard(stonesRef.current, boardSize);
+      const result = optsRef.current.placeStone(d.col, boardSize - 1 - d.row);
+      if (result?.sound) optsRef.current.playMoveSound(result.sound); // 三通道：物理落子也播既有音效
+      dispatch({ type: 'MOVE_APPLIED', result, preBoard, wrongPoint: [d.row, d.col] });
+    }
+  }, [enabled, visionConnected, boardSize, dispatch]);
+
+  useEffect(() => {
+    if (!enabled || !visionConnected || typeof subscribeVisionEvents !== 'function') return;
+    return subscribeVisionEvents(handleVisionEvent);
+  }, [enabled, visionConnected, subscribeVisionEvents, handleVisionEvent]);
+
   useEffect(() => {
     if (!enabled || !visionConnected) return;
     for (const evt of syncEvents) {
-      if (evt.seq <= processedSeqRef.current) continue;
-      processedSeqRef.current = evt.seq;
-      if (pausedRef.current) continue; // hint/try active: recognition is paused backend-side too
-      if (evt.type === 'setup_progress' || evt.type === 'setup_complete') {
-        if (!activeSetupRef.current || evt.data.setup_id !== activeSetupRef.current) continue;
-      }
-      if (evt.type === 'setup_progress') {
-        const d = evt.data as { missing?: Array<[number, number]>; extra?: Array<[number, number, number]> };
-        dispatch({ type: 'SETUP_PROGRESS', missing: d.missing ?? [], extra: d.extra ?? [] });
-      } else if (evt.type === 'setup_complete') {
-        const completingReset = machineRef.current.phase === 'restoring';
-        const screenBoard = machineRef.current.phase === 'clearing'
-          ? stonesToVisionBoard(stonesRef.current, boardSize)
-          : machineRef.current.targetBoard ?? stonesToVisionBoard(stonesRef.current, boardSize);
-        dispatch({ type: 'SETUP_COMPLETE', screenBoard });
-        if (machineRef.current.phase === 'ready') {
-          activeSetupRef.current = null;
-          if (completingReset) resetIntentRef.current = null;
-        }
-      } else if (evt.type === 'move_confirmed' && machineRef.current.phase === 'ready') {
-        const d = evt.data as { row: number; col: number; color: number };
-        const preBoard = stonesToVisionBoard(stonesRef.current, boardSize);
-        const result = optsRef.current.placeStone(d.col, boardSize - 1 - d.row);
-        if (result?.sound) optsRef.current.playMoveSound(result.sound); // 三通道：物理落子也播既有音效
-        dispatch({ type: 'MOVE_APPLIED', result, preBoard });
-      }
+      handleVisionEvent(evt);
     }
-  }, [enabled, visionConnected, syncEvents, boardSize, dispatch]);
+  }, [enabled, visionConnected, syncEvents, handleVisionEvent]);
 
   // ---- screen settle watcher (replying phase) --------------------------------
   useEffect(() => {
@@ -342,10 +420,15 @@ export function usePhysicalTsumego(opts: PhysicalTsumegoOptions): PhysicalTsumeg
   useEffect(() => {
     if (!enabled) return;
     const paused = showHint || isTryMode;
+    // Skip redundant unpause + clear on initial mount when recognition starts active and ENABLE already cleared LEDs.
+    if (!paused && !wasPausedRef.current) return;
+    wasPausedRef.current = paused;
     control(() => API.visionPause(paused));
-    ledClear(); // wipe convergence frame on pause; wipe hint LED on unpause
     if (paused && showHint && hintCoords) {
+      // `LedAPI.points` sends atomic CLEAR+SETI+SHOW, so skip preceding `ledClear()` to avoid firmware supersession.
       ledPoints([{ row: boardSize - 1 - hintCoords[1], col: hintCoords[0], color: 'hint' }]);
+    } else {
+      ledClear(); // wipe convergence frame on try-pause; wipe hint LED on unpause
     }
     // On unpause the next SETUP_PROGRESS frame re-lights convergence LEDs; 'ready' has no LEDs.
   }, [enabled, showHint, isTryMode, hintCoords, boardSize, ledPoints, ledClear, control]);

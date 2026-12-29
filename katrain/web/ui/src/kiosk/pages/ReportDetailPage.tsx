@@ -138,7 +138,11 @@ export default function ReportDetailPage() {
   const [showTerritory, setShowTerritory] = useState(true);
   const reportIdentity = `${taskId || ''}:${task?.id || ''}:${game?.id || ''}`;
   const identityRef = useRef(reportIdentity);
-  useLayoutEffect(() => { identityRef.current = reportIdentity; }, [reportIdentity]);
+  const suppressReplaySoundMoveRef = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    identityRef.current = reportIdentity;
+    suppressReplaySoundMoveRef.current = null;
+  }, [reportIdentity]);
   const [tryModeState, setTryModeState] = useState<{ identity: string; enabled: boolean } | null>(null);
   const [tryState, setTryState] = useState<{ identity: string; baseMove: number; moves: string[] } | null>(null);
   const [activeVariation, setActiveVariation] = useState<{
@@ -208,7 +212,8 @@ export default function ReportDetailPage() {
   const playerToMove = reportPlayerToMove(previewData?.stoneColors, boardCursor, setupCount);
   useReplayStoneSound({ identity: reportIdentity, cursor: currentMove, move: previewData?.moves[boardCursor - 1],
     ready: !loading && !!previewData, boardSize,
-    selected: replaySelection?.identity === reportIdentity && replaySelection.move === currentMove });
+    selected: replaySelection?.identity === reportIdentity && replaySelection.move === currentMove,
+    suppressCursorRef: suppressReplaySoundMoveRef });
   const totalMoves = previewData
     ? Math.max(0, previewData.moves.length - setupCount)
     : (game?.move_count || 0);
@@ -242,18 +247,25 @@ export default function ReportDetailPage() {
     setCurrentMove(move);
   }, [setCurrentMove, reportIdentity]);
 
+  const handlePhysicalMatchedSound = useCallback((nextMove: number) => {
+    suppressReplaySoundMoveRef.current = nextMove;
+    playSound('stone');
+  }, [playSound]);
+
   const physical = useReportPhysicalBoard({
     identity: reportIdentity,
     sgf: previewData ? game?.sgf_content : undefined,
     boardSize,
     currentMove,
     onMoveChange: handleMoveChange,
+    onMatchedSound: handlePhysicalMatchedSound,
     showAiMarkers,
     tryMoveMode,
     activeMove,
     rankedCandidates: candidates.ranked,
     onEnterPhysical: () => {
       followFrontierRef.current = false;
+      suppressReplaySoundMoveRef.current = null;
       setReplaySelection({ identity: reportIdentity, move: 0 });
       setCurrentMove(0);
       setShowAiMarkers(false);

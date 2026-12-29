@@ -139,18 +139,22 @@ export function useBaipuSessionHistory({ source, navigation }: { source: string;
         if (!alive(ctx)) return;
         ctx.record = record;
         ctx.failedSave = null;
-        patch(ctx, { record, saveError: null });
+        patch(ctx, ctx.tail === work ? { record, saveError: null, saving: false } : { record, saveError: null });
       } catch (error) {
         ctx.blocked = true;
         ctx.failedSave = error instanceof BaipuHistoryError && error.status < 500 ? null : mutation;
         if (error instanceof BaipuHistoryError && error.current && alive(ctx)) ctx.record = error.current;
-        patch(ctx, { record: ctx.record, saveError: error instanceof Error ? error.message : 'Progress was not saved' });
+        const msg = error instanceof Error ? error.message : 'Progress was not saved';
+        patch(ctx, ctx.tail === work ? { record: ctx.record, saveError: msg, saving: false } : { record: ctx.record, saveError: msg });
       }
     });
     batch.promise = work;
     ctx.queued = batch;
     ctx.tail = work;
-    void work.then(() => { ctx.pending -= 1; if (ctx.tail === work) patch(ctx, { saving: false }); });
+    void work.then(() => {
+      ctx.pending -= 1;
+      if (ctx.tail === work && (!alive(ctx) || ctx.blocked || !ctx.record)) patch(ctx, { saving: false });
+    });
     return work;
   }, [alive, patch]);
 

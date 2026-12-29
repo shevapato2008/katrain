@@ -12,7 +12,7 @@ import { getBoardStylePalette, useBoardAppearance } from '../board/stoneAppearan
  * - Supports disabled state when solved/failed
  */
 
-import React, { useRef, useEffect, useState, useCallback } from 'react';
+import React, { useRef, useEffect, useLayoutEffect, useState, useCallback } from 'react';
 import { Box } from '@mui/material';
 
 interface Stone {
@@ -344,8 +344,8 @@ const TsumegoBoard: React.FC<TsumegoBoardProps> = ({
     }
   }, [boardSize, stones, lastMove, hintCoords, showHint, disabled, imagesLoaded, assetsVersion, boardStyle, stoneStyle, boardLayout, gridToCanvas, moveHistory, showMoveNumbers, showCoordinates, extraMarkers, digitFont]);
 
-  // Re-render on state changes
-  useEffect(() => {
+  // Re-render on state changes before browser paint so canvas stone + audio align on the first frame
+  useLayoutEffect(() => {
     renderBoard();
   }, [renderBoard, canvasSize]);
 

@@ -141,8 +141,14 @@ async def get_user_from_token(token: str, repo: Any, box_sso: Any = None) -> Use
     except JWTError:
         raise credentials_exception
 
-    user_dict = repo.get_user_by_username(username)
+    from katrain.web.core.db import run_sync_db
+
+    user_dict = await run_sync_db(repo.get_user_by_username, username, target=repo)
     if user_dict is None:
+        raise credentials_exception
+    raw_tv = payload.get("tv", 0)
+    user_tv = user_dict.get("token_version", 0)
+    if type(raw_tv) is not int or raw_tv < 0 or type(user_tv) is not int or user_tv < 0 or raw_tv != user_tv:
         raise credentials_exception
     return User(**user_dict)
 
@@ -336,14 +342,20 @@ async def _require_bridge(request: Request, body, operation: str) -> tuple[Any, 
     client_host = request.client.host if request.client else None
     if settings.KATRAIN_IDENTITY_GO_SOCKET:
         from katrain.web.core.identity_go_client import verify_go_operation, IdentityGoUnavailable
+
         payload = await request.json()
-        if (client_host not in {"127.0.0.1", "::1"} or request.headers.get(BRIDGE_KEY_HEADER)
-                or set(payload) != {"generation", "operation_id"} or type(payload.get("generation")) is not int
-                or type(payload.get("operation_id")) is not str):
+        if (
+            client_host not in {"127.0.0.1", "::1"}
+            or request.headers.get(BRIDGE_KEY_HEADER)
+            or set(payload) != {"generation", "operation_id"}
+            or type(payload.get("generation")) is not int
+            or type(payload.get("operation_id")) is not str
+        ):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
         try:
-            approved = await verify_go_operation(settings.KATRAIN_IDENTITY_GO_SOCKET, body.operation_id,
-                                                 operation, body.generation)
+            approved = await verify_go_operation(
+                settings.KATRAIN_IDENTITY_GO_SOCKET, body.operation_id, operation, body.generation
+            )
         except IdentityGoUnavailable:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden") from None
         return state, approved
@@ -373,7 +385,11 @@ async def box_sso_bootstrap(request: Request, body: BoxBootstrapRequest) -> Any:
     if approved is not None:
         body.username = approved["username"]
         body.public_username = approved.get("public_username")
-    if not body.username or not body.username.strip() or (approved is None and (not body.remote_access_token or not body.remote_refresh_token)):
+    if (
+        not body.username
+        or not body.username.strip()
+        or (approved is None and (not body.remote_access_token or not body.remote_refresh_token))
+    ):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid bootstrap payload")
     _reject_generation_regress(state, body.generation)
     remote_client = getattr(request.app.state, "remote_client", None)
@@ -392,7 +408,11 @@ async def box_sso_bootstrap(request: Request, body: BoxBootstrapRequest) -> Any:
     else:
         remote_client.bind_identity(body.generation, user_id=shadow_user["id"])
     await _activate_and_release_previous_user(request, state, body.generation, shadow_user["id"])
-    local_access = create_access_token(data={"sub": shadow_user["username"]}, box_generation=body.generation)
+    local_access = create_access_token(
+        data={"sub": shadow_user["username"]},
+        box_generation=body.generation,
+        token_version=shadow_user.get("token_version", 0),
+    )
     return {"access_token": local_access, "token_type": "bearer"}
 
 
@@ -441,7 +461,11 @@ async def box_sso_guest_bootstrap(request: Request, body: GuestBootstrapRequest)
         remote_client.clear_tokens()
     await _activate_and_release_previous_user(request, state, generation, shadow_user["id"])
     return {
-        "access_token": create_access_token(data={"sub": shadow_user["username"]}, box_generation=generation),
+        "access_token": create_access_token(
+            data={"sub": shadow_user["username"]},
+            box_generation=generation,
+            token_version=shadow_user.get("token_version", 0),
+        ),
         "token_type": "bearer",
     }
 
@@ -491,6 +515,7 @@ async def box_sso_companion_session(request: Request) -> Any:
         },
         expires_delta=timedelta(seconds=ttl_seconds),
         box_generation=generation,
+        token_version=user_dict.get("token_version", 0),
     )
     return {
         "sb_go_token": token,
@@ -545,8 +570,9 @@ async def login(request: Request, login_data: LoginRequest, response: Response) 
             detail="Incorrect username or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    access_token = create_access_token(data={"sub": user_dict["username"]})
-    refresh_token = create_refresh_token(data={"sub": user_dict["username"]})
+    user_tv = user_dict.get("token_version", 0)
+    access_token = create_access_token(data={"sub": user_dict["username"]}, token_version=user_tv)
+    refresh_token = create_refresh_token(data={"sub": user_dict["username"]}, token_version=user_tv)
     _issue_loopback_sso_cookie(request, response, access_token)
     return {"access_token": access_token, "token_type": "bearer", "refresh_token": refresh_token}
 
@@ -574,6 +600,10 @@ async def refresh(request: Request, body: RefreshRequest) -> Any:
     user_dict = repo.get_user_by_username(username)
     if user_dict is None:
         raise credentials_exception
+    raw_tv = payload.get("tv", 0)
+    user_tv = user_dict.get("token_version", 0)
+    if type(raw_tv) is not int or raw_tv < 0 or type(user_tv) is not int or user_tv < 0 or raw_tv != user_tv:
+        raise credentials_exception
 
     # Board mode: also refresh remote tokens (best-effort, design 5.1)
     remote_client = getattr(request.app.state, "remote_client", None)
@@ -583,7 +613,7 @@ async def refresh(request: Request, body: RefreshRequest) -> Any:
         except Exception:
             logger.debug("Remote token refresh failed (best-effort), local refresh continues")
 
-    new_access_token = create_access_token(data={"sub": username})
+    new_access_token = create_access_token(data={"sub": username}, token_version=user_tv)
     return {"access_token": new_access_token, "token_type": "bearer"}
 
 
@@ -609,8 +639,9 @@ def _install_board_login(request: Request, response: Response, candidate) -> dic
         remote.install_login_candidate(candidate, user_id=shadow_user["id"])
     except CloudIdentityChangedError:
         raise HTTPException(status_code=409, detail={"code": "identity_changed"}) from None
-    access_token = create_access_token(data={"sub": shadow_user["username"]})
-    refresh_token = create_refresh_token(data={"sub": shadow_user["username"]})
+    shadow_tv = shadow_user.get("token_version", 0)
+    access_token = create_access_token(data={"sub": shadow_user["username"]}, token_version=shadow_tv)
+    refresh_token = create_refresh_token(data={"sub": shadow_user["username"]}, token_version=shadow_tv)
     _issue_loopback_sso_cookie(request, response, access_token)
     return {"access_token": access_token, "token_type": "bearer", "refresh_token": refresh_token}
 

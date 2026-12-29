@@ -16,7 +16,7 @@ def login(service, sender, challenge, flow=FLOW):
     return service.login(challenge_id=challenge["challenge_id"], code=sender.calls[-1][1], flow_id=flow)
 
 
-PASSWORD = "密码很长而且不被修剪的十五字以上"
+PASSWORD = "密码很长而且不被修剪的15a以上"
 
 
 def register(service, sender, challenge, flow=FLOW, name="棋手一", password=PASSWORD):
@@ -364,7 +364,7 @@ def test_legacy_completion_preserves_canonical_assets_and_claim(membership_pg_en
     assert login(service, sender, second)["public_username"] == "棋手一"
 
 
-@pytest.mark.parametrize("password", ["a" * 14, "字" * 25, "a" * 15 + "\0", "a" * 73])
+@pytest.mark.parametrize("password", ["abc12", "abcdef", "123456", "字" * 24 + "a1", "abc123\0", "a1" + "x" * 71])
 def test_new_password_validation_keeps_valid_proof(membership_pg_engine, password):
     from katrain.web.core.phone_otp import PhoneOtpError
 
@@ -373,7 +373,7 @@ def test_new_password_validation_keeps_valid_proof(membership_pg_engine, passwor
     with pytest.raises(PhoneOtpError) as caught:
         register(service, sender, challenge, password=password)
     assert caught.value.code == "invalid_password"
-    assert register(service, sender, challenge, password="字" * 24)["signup_grant_credits"] == 2000
+    assert register(service, sender, challenge, password="字" * 23 + "a1")["signup_grant_credits"] == 2000
 
 
 @pytest.mark.parametrize(

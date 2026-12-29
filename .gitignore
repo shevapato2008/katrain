@@ -44,6 +44,7 @@ models/
 katrain/vision/models/*
 !katrain/vision/models/*.rknn
 !katrain/vision/models/*.meta.json
+!katrain/vision/models/vision_profiles.json
 katrain/models/*.bin.gz
 
 # Compiled translation files (regenerated on startup from .po files)

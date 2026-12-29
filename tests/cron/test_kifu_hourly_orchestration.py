@@ -859,3 +859,325 @@ def test_candidate_catalog_lookup_keeps_hidden_and_provenance_rows_bounded(tmp_p
         assert not queries
     finally:
         database.dispose()
+
+
+@pytest.mark.asyncio
+async def test_source_dated_normal_preparation_test_prod_and_frozen_retry(tmp_path):
+    """The hourly preparation API produces one portable decision across local IDs."""
+    from katrain.kifu_ingest import catalog, orchestration
+    from katrain.web.core import models_db as m
+    from tests.web_ui.test_kifu_incremental_catalog import make_engine
+    from tests.web_ui.test_kifu_historical_rank_native import seed_prior
+    from tests.web_ui.test_kifu_rank_snapshots_api import detail
+    from sqlalchemy.orm import Session
+
+    test_db = make_engine(tmp_path / "source-date-test.db")
+    prod_db = make_engine(tmp_path / "source-date-prod.db", players=(117, 118))
+    seed_prior(test_db, raw="九段", day="2026-10-08")
+    with prod_db.begin() as conn:
+        conn.execute(m.KifuSource.__table__.insert().values(id=101, source_key="unrelated"))
+    with test_db.connect() as conn:
+        prior = dict(conn.execute(select(m.KifuAlbum.__table__).where(m.KifuAlbum.id == 12)).mappings().one())
+    prior.update(id=12003, black_player_id=117, white_player_id=118)
+    with prod_db.begin() as conn:
+        conn.execute(m.KifuAlbum.__table__.insert().values(**prior))
+        conn.execute(m.KifuSource.__table__.insert().values(id=102, source_key="19x19"))
+        conn.execute(
+            m.KifuAlbumSource.__table__.insert().values(
+                id=201,
+                album_id=12003,
+                source_id=102,
+                origin_path="data/kifu-album/19x19/12.sgf",
+                match_method="source_path",
+            )
+        )
+    stage = Stage(tmp_path / "source-date-stage")
+    source = {
+        "id": 99001,
+        "playTime": {"date": {"year": 2026, "month": 11, "day": 3}, "time": {"hour": 12, "minute": 0, "second": 0}},
+    }
+    stage.remember(source)
+    body = "(;SZ[19]PB[Black Alias]PW[White Alias]EV[Summer Cup];B[bb];W[cc])"
+    stage.save_sgf("99001", body)
+    from tests.test_kifu_incremental_decision_resume import ReviewedNames
+
+    names = ReviewedNames("source-date-local")
+    identity_check = lambda request: catalog.check_identity_instructions(prod_db, request)
+    manifest = await orchestration.prepare_staged_games(
+        stage.items(), engine=test_db, client=None, names=names, decision_store=stage, check_identities=identity_check
+    )
+    snapshot = manifest["games"][0]["rank_snapshots"]["black"]
+    assert snapshot["display_rank"] == "9段" and snapshot["policy_version"] == "source-dated-rank-as-of-v1"
+    frozen = deepcopy(manifest["games"][0]["rank_snapshots"])
+    target_ids = []
+    for db in (test_db, prod_db):
+        receipt = catalog.publish_manifest(db, manifest, expected_manifest_sha256=canonical_sha256(manifest))
+        assert catalog.publish_manifest(db, manifest, expected_manifest_sha256=canonical_sha256(manifest)) == receipt
+        target_ids.append(receipt["games"][0]["album_id"])
+        with Session(db) as session:
+            from katrain.web.api.v1.endpoints import kifu
+
+            card = kifu.read_album_detail(session, target_ids[-1], lang="cn")
+            assert (card.display_black_rank, card.black_rank_origin, card.black_rank) == (
+                "9段",
+                "historical_prior",
+                None,
+            )
+            assert card.sgf_content == body and card.black_rank_source["target_date"] == "2026-11-03"
+    assert target_ids[0] != target_ids[1]
+    seed_prior(test_db, raw="8p", day="2026-10-10", ident=99201)
+    retried = await orchestration.prepare_staged_games(
+        stage.items(), engine=test_db, client=None, names=names, decision_store=stage, check_identities=identity_check
+    )
+    assert retried["games"][0]["rank_snapshots"] == frozen
+
+
+@pytest.mark.asyncio
+async def test_cached_incoming_original_vetoes_new_rank_without_refreezing_checkpoint(tmp_path):
+    from katrain.kifu_ingest import orchestration, ranks
+    from tests.web_ui.test_kifu_incremental_catalog import make_engine
+    from tests.web_ui.test_kifu_historical_rank_native import seed_prior
+    from tests.test_kifu_incremental_decision_resume import ReviewedNames, _qualified_target
+    from tests.test_kifu_source_dated_ranks import game, WHEN
+
+    engine = make_engine(tmp_path / "cached-veto.db")
+    seed_prior(engine, raw="8p", day="2026-10-08")
+    stage = Stage(tmp_path / "cached-veto-stage")
+    for value in (game("99001", day="2026-10-01", raw="9p"), game("99002")):
+        stage.remember(value["source_metadata"])
+        stage.save_sgf(value["source_item_id"], value["sgf_content"])
+    cached_game = await orchestration.derive_staged_record(stage.manifest["items"]["99001"])
+    cached_game["identities"] = {"black": {"canonical_name": "Black"}, "white": {"canonical_name": "White"}}
+    with engine.connect() as conn:
+        old = ranks.freeze_prepared_game_ranks(conn, [cached_game], matched_at=WHEN)[0]
+    stage.save_rank_decision(cached_game, old)
+    path = stage._rank_decision_path(cached_game, source_dated=True)[0]
+    original_bytes = path.read_bytes()
+    manifest = await orchestration.prepare_staged_games(
+        stage.items(),
+        engine=engine,
+        client=None,
+        names=ReviewedNames("cached-veto"),
+        decision_store=stage,
+        check_identities=_qualified_target,
+    )
+    by_source = {g["source_item_id"]: g for g in manifest["games"]}
+    assert by_source["99001"]["rank_snapshots"] == old["rank_snapshots"] and path.read_bytes() == original_bytes
+    fresh = by_source["99002"]["rank_snapshots"]["black"]
+    assert fresh["origin"] == "unknown" and fresh["source_proof"]["refusal_reason"] == "incoming_original_conflict"
+
+
+@pytest.mark.asyncio
+async def test_golaxy_live_room_without_dt_or_pblevel_resolves_both_ranks_and_admits_deep_analysis(
+    tmp_path, monkeypatch
+):
+    """Exact Dec 4-6 19x19 live-room payload (no DT/BR/WR/pbLevel/pwLevel) resolves both ranks and receives deep analysis."""
+    import io
+    import sys
+    from sqlalchemy.orm import Session
+    from katrain.cron import config as cron_config
+    from katrain.cron.kifu_parameters import KIFU_MODEL_SHA256
+    from katrain.kifu_ingest import analysis_admission, catalog, orchestration, sync
+    from katrain.web.api.v1.endpoints import kifu
+    from katrain.web.core import models_db as m
+    from tests.test_kifu_incremental_decision_resume import ReviewedNames
+    from tests.web_ui.test_kifu_historical_rank_native import seed_prior
+    from tests.web_ui.test_kifu_incremental_catalog import make_engine
+
+    test_db = make_engine(tmp_path / "golaxy-live-test.db")
+    prod_db = make_engine(tmp_path / "golaxy-live-prod.db", players=(117, 118))
+
+    # 1. Seed a DT prior on 2026-12-01 for Black (8p) on both test_db and prod_db with different local IDs.
+    seed_prior(test_db, raw="8p", day="2026-12-01", ident=93850001)
+    with prod_db.begin() as conn:
+        conn.execute(m.KifuSource.__table__.insert().values(id=101, source_key="unrelated"))
+    with test_db.connect() as conn:
+        prior = dict(conn.execute(select(m.KifuAlbum.__table__).where(m.KifuAlbum.id == 93850001)).mappings().one())
+    prior.update(id=12003, black_player_id=117, white_player_id=118)
+    with prod_db.begin() as conn:
+        conn.execute(m.KifuAlbum.__table__.insert().values(**prior))
+        conn.execute(m.KifuSource.__table__.insert().values(id=102, source_key="19x19"))
+        conn.execute(
+            m.KifuAlbumSource.__table__.insert().values(
+                id=201,
+                album_id=12003,
+                source_id=102,
+                origin_path="data/kifu-album/19x19/93850001.sgf",
+                match_method="source_path",
+            )
+        )
+
+    # 2. Publish a Dec 3 no-DT native v2 prior for White (WR[4p], BR missing) to prove no-DT native prior lookup works too.
+    dec3_stage = Stage(tmp_path / "dec3-stage")
+    dec3_stage.remember(
+        {
+            "id": 93853618,
+            "playTime": {"date": {"year": 2026, "month": 12, "day": 3}, "time": {"hour": 18, "minute": 0, "second": 0}},
+        }
+    )
+    dec3_sgf = "(;GM[1]FF[4]SZ[19]KM[7.5]PB[Black Alias]PW[White Alias]WR[4p]EV[Summer Cup];B[pd];W[dd])"
+    dec3_stage.save_sgf("93853618", dec3_sgf)
+    names = ReviewedNames("golaxy-dec3")
+    identity_check = lambda request: catalog.check_identity_instructions(prod_db, request)
+    dec3_manifest = await orchestration.prepare_staged_games(
+        dec3_stage.items(),
+        engine=test_db,
+        client=None,
+        names=names,
+        decision_store=dec3_stage,
+        check_identities=identity_check,
+    )
+    for db in (test_db, prod_db):
+        catalog.publish_manifest(db, dec3_manifest, expected_manifest_sha256=canonical_sha256(dec3_manifest))
+
+    # 3. Stage Dec 6 Golaxy live-room game: NO DT/BR/WR in SGF, NO pbLevel/pwLevel, gameroomId + blackLevel/whiteLevel=3002 + playTime.
+    dec6_stage = Stage(tmp_path / "dec6-stage")
+    dec6_meta = {
+        "id": 93943434,
+        "gameroomId": 778899,
+        "blackLevel": 3002,
+        "whiteLevel": 3002,
+        "playTime": {"date": {"year": 2026, "month": 12, "day": 6}, "time": {"hour": 14, "minute": 30, "second": 0}},
+    }
+    dec6_stage.remember(dec6_meta)
+    dec6_sgf = "(;GM[1]FF[4]SZ[19]KM[7.5]PB[Black Alias]PW[White Alias]EV[Summer Cup];B[pd];W[dd])"
+    dec6_stage.save_sgf("93943434", dec6_sgf)
+
+    manifest = await orchestration.prepare_staged_games(
+        dec6_stage.items(),
+        engine=test_db,
+        client=None,
+        names=ReviewedNames("golaxy-dec6"),
+        decision_store=dec6_stage,
+        check_identities=identity_check,
+    )
+    snapshots = manifest["games"][0]["rank_snapshots"]
+    assert snapshots["black"]["policy_version"] == "source-dated-rank-as-of-v1"
+    assert snapshots["white"]["policy_version"] == "source-dated-rank-as-of-v1"
+    assert (snapshots["black"]["origin"], snapshots["black"]["display_rank"], snapshots["black"]["source_as_of"]) == (
+        "historical_prior",
+        "8p",
+        "2026-12-01",
+    )
+    assert (snapshots["white"]["origin"], snapshots["white"]["display_rank"], snapshots["white"]["source_as_of"]) == (
+        "historical_prior",
+        "4p",
+        "2026-12-03",
+    )
+    assert analysis_admission.supports_hourly_analysis(manifest) is True
+
+    digest = canonical_sha256(manifest)
+    test_receipt = catalog.publish_manifest(
+        test_db,
+        manifest,
+        expected_manifest_sha256=digest,
+        deep_analysis_model=KIFU_MODEL_SHA256,
+        mark_hourly_deep_analysis=True,
+    )
+    assert test_receipt["hourly_deep_analysis"] is True
+    test_album_id = test_receipt["games"][0]["album_id"]
+    with test_db.connect() as conn:
+        assert conn.scalar(select(m.KifuAnalysisJob.id).where(m.KifuAnalysisJob.album_id == test_album_id)) is not None
+
+    async def handle_test_api(request):
+        with Session(test_db) as db:
+            if request.url.path.endswith("/albums"):
+                value = kifu.read_album_page(
+                    db,
+                    q=request.url.params.get("q"),
+                    page=int(request.url.params.get("page", 1)),
+                    page_size=int(request.url.params.get("page_size", 100)),
+                    lang=request.url.params.get("lang", "cn"),
+                )
+            else:
+                value = kifu.read_album_detail(
+                    db, int(request.url.path.rsplit("/", 1)[1]), lang=request.url.params.get("lang", "cn")
+                )
+        return httpx.Response(200, json=json.loads(value.model_dump_json()))
+
+    rank_context_calls = []
+
+    def forbid_rank_context(*args, **kwargs):
+        rank_context_calls.append((args, kwargs))
+        return catalog.resolve_rank_publication_context(test_db, *args)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_test_api)) as client:
+        verification = await sync.verify_album_api(
+            client, "https://test.invalid", manifest, test_receipt, rank_context_loader=forbid_rank_context
+        )
+    assert rank_context_calls == []
+
+    # Same-canonical duplicate under source-dated-rank-as-of-v1 with rank_context_loader installed must also succeed cleanly.
+    dup_stage = Stage(tmp_path / "dec6-dup-stage")
+    dup_stage.remember(
+        {
+            "id": 93943435,
+            "gameroomId": 778899,
+            "blackLevel": 3002,
+            "whiteLevel": 3002,
+            "playTime": {
+                "date": {"year": 2026, "month": 12, "day": 6},
+                "time": {"hour": 14, "minute": 30, "second": 0},
+            },
+        }
+    )
+    dup_stage.save_sgf("93943435", dec6_sgf)
+    dup_manifest = await orchestration.prepare_staged_games(
+        dup_stage.items(),
+        engine=test_db,
+        client=None,
+        names=ReviewedNames("golaxy-dec6-dup"),
+        decision_store=dup_stage,
+        check_identities=identity_check,
+    )
+    dup_receipt = catalog.publish_manifest(
+        test_db,
+        dup_manifest,
+        expected_manifest_sha256=canonical_sha256(dup_manifest),
+        deep_analysis_model=KIFU_MODEL_SHA256,
+        mark_hourly_deep_analysis=True,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_test_api)) as client:
+        await sync.verify_album_api(
+            client, "https://test.invalid", dup_manifest, dup_receipt, rank_context_loader=forbid_rank_context
+        )
+    assert rank_context_calls == []
+
+    # Stripping publication_receipt (and outcome-linked original_sgf_sha256) on a source-dated-rank-as-of-v1 publish manifest must fail verification!
+    without_receipt = deepcopy(verification)
+    without_receipt.pop("publication_receipt")
+    without_receipt["manifest_sha256"] = digest
+    for item in (*without_receipt["checks"], *without_receipt["public_cards"]):
+        item.pop("original_sgf_sha256", None)
+    with pytest.raises(ValueError, match="receipt"):
+        sync.validate_test_verification(manifest, digest, without_receipt)
+
+    # End-to-end receive on PROD preserves both historical ranks and queues KifuAnalysisJob.
+    monkeypatch.setattr(cron_config, "KIFU_AUTO_ANALYSIS_ENABLED", True)
+    monkeypatch.setattr(cron_config, "KATAGO_EXPECTED_MODEL_SHA256", KIFU_MODEL_SHA256)
+    monkeypatch.setattr(orchestration, "_engine", lambda: prod_db)
+    outputs = []
+    monkeypatch.setattr(orchestration, "_output", outputs.append)
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(
+            json.dumps(
+                {
+                    "manifest": manifest,
+                    "manifest_sha256": digest,
+                    "test_verification": {**verification, "manifest_sha256": digest},
+                }
+            )
+        ),
+    )
+    assert orchestration.main(["receive"]) == 0
+    prod_receipt = outputs[-1]["receipt"]
+    assert "hourly_deep_analysis" not in prod_receipt
+    prod_album_id = prod_receipt["games"][0]["album_id"]
+    with prod_db.connect() as conn:
+        assert conn.scalar(select(m.KifuAnalysisJob.id).where(m.KifuAnalysisJob.album_id == prod_album_id)) is not None
+    with Session(prod_db) as db:
+        card = kifu.read_album_detail(db, prod_album_id, lang="cn")
+        assert (card.display_black_rank, card.black_rank_origin, card.black_rank) == ("8p", "historical_prior", None)
+        assert (card.display_white_rank, card.white_rank_origin, card.white_rank) == ("4p", "historical_prior", None)

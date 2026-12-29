@@ -11,7 +11,6 @@ from katrain.kifu_ingest.names import NameRejected, NameServiceError, QwenNameSe
 from katrain.kifu_ingest.staging import Stage
 from katrain.web.kifu.name_candidates import canonical_sha256
 
-
 LANGUAGES = ("cn", "tw", "jp", "ko", "en")
 
 
@@ -31,7 +30,9 @@ def _mock_catalog(monkeypatch, *, unresolved_players=(), templates=None):
     from katrain.kifu_ingest.ranks import freeze_game_ranks
 
     monkeypatch.setattr(
-        orchestration, "_historical_rank_decisions", lambda _engine, games: [freeze_game_ranks(game) for game in games]
+        orchestration,
+        "_historical_rank_decisions",
+        lambda _engine, games, **_kwargs: [freeze_game_ranks(game) for game in games],
     )
     monkeypatch.setattr(
         orchestration,

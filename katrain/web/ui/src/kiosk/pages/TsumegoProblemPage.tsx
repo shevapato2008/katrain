@@ -84,7 +84,7 @@ const TsumegoProblemPage = () => {
 
   const { visionStatus } = useVision();
   const geometry = useOptionalGeometry();
-  const visionSync = useVisionSync(null); // No session bind for tsumego — physical mode drives vision setup mode
+  const visionSync = useVisionSync(null, undefined, undefined, true, { publishEvents: 'none' }); // No session bind for tsumego — physical mode drives vision setup mode
 
   // Physical-mode toggle — single owner, persisted via tsumegoUnits (develop's key kiosk_tsumego_physical).
   const [physicalMode, setPhysicalMode] = useState(readPhysicalMode);
@@ -291,6 +291,7 @@ const TsumegoProblemPage = () => {
     isTryMode,
     autoAdvance: readAutoAdvance() && !isLast && !!nextId,
     syncEvents: visionSync.syncEvents,
+    subscribeVisionEvents: visionSync.subscribe,
     placeStone,
     undo,
     playMoveSound: playSound,

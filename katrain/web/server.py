@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import threading
 import time
 import httpx
 from dataclasses import dataclass
@@ -30,7 +31,7 @@ from katrain.web.api.v1.endpoints.ai_ladder import (
 from katrain.web.core.box_sso import emit_companion_internal_event
 from katrain.web.core.catalog_cache import add_catalog_cache_middleware
 from katrain.web.core.config import settings
-from katrain.web.core.db import engine as kifu_db_engine
+from katrain.web.core.db import engine as kifu_db_engine, run_sync_db
 from katrain.web.core.game_end_rules import is_awaiting_count
 from katrain.vision.service import binding_game_identity
 from katrain.web.core.physical_play_orchestrator import (
@@ -378,6 +379,18 @@ async def _shutdown_app(app):
             task.cancel()
     app.state.session_manager.clear_spectator_presence()
     app.state.session_manager.cleanup_expired()
+
+    guidance_task = getattr(app.state, "_guidance_persist_task", None)
+    if guidance_task is not None and not guidance_task.done():
+        try:
+            await guidance_task
+        except asyncio.CancelledError:
+            pass
+    with _guidance_persist_lock:
+        leftover_guidance = getattr(app.state, "_latest_guidance_persist_payload", None)
+        app.state._latest_guidance_persist_payload = None
+    if leftover_guidance is not None:
+        await asyncio.to_thread(_write_guidance_scale_sync, *leftover_guidance, logging.getLogger("katrain_web"))
 
 
 async def _lifespan_server(app: FastAPI, log):
@@ -874,6 +887,8 @@ async def _initialize_board(app: FastAPI, log):
     app.state.vision = None
     app.state.vision_ws_clients = {}
     app.state.vision_move_queue = None
+    app.state.vision_pump_wake = None
+    app.state.vision_pump_loop = None
     app.state.vision_pump_task = None
     app.state.vision_poller_task = None
     app.state.capture = None
@@ -1023,10 +1038,14 @@ async def _initialize_board(app: FastAPI, log):
             lighting_disabled=not led_config or not led_config.enabled,
         )
         app.state.vision = vision
-        vision.start()
-        app.state.vision = vision
         app.state.vision_ws_clients = {}
         app.state.vision_move_queue = asyncio.Queue()
+        app.state.vision_pump_wake = asyncio.Event()
+        app.state.vision_pump_loop = asyncio.get_running_loop()
+        set_notify = getattr(vision, "set_event_notify", None)
+        if callable(set_notify):
+            set_notify(lambda: _notify_vision_pump(app))
+        vision.start()
         app.state.vision_pump_task = asyncio.create_task(_vision_event_pump(app))
         app.state.vision_poller_task = asyncio.create_task(_vision_move_poller(app))
         log.info("Vision service started (backend=%s)", vision_config.backend)
@@ -2871,7 +2890,11 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                 config_identity = snapshot.opponent.config_snapshot.get("recipe_identity")
                 if config_identity != snapshot.execution_identity:
                     raise ValueError("ranked AI snapshot configuration mismatch")
-                pending = app.state.ai_ladder_repo.get_pending_game(current_user.id)
+                pending = await run_sync_db(
+                    app.state.ai_ladder_repo.get_pending_game,
+                    current_user.id,
+                    target=app.state.ai_ladder_repo,
+                )
                 if pending is None or session_snapshot_from_pending(pending) != snapshot:
                     raise ValueError("ranked AI persistent snapshot mismatch")
 
@@ -2890,8 +2913,11 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                 if not getattr(app.state, "ai_ladder_authoritative", False):
                     raise RuntimeError("ranked AI settlement is unavailable on this node")
 
-                lifecycle = app.state.ai_ladder_repo.get_game_lifecycle(
-                    user_id=current_user.id, game_id=snapshot.game_id
+                lifecycle = await run_sync_db(
+                    app.state.ai_ladder_repo.get_game_lifecycle,
+                    user_id=current_user.id,
+                    game_id=snapshot.game_id,
+                    target=app.state.ai_ladder_repo,
                 )
                 ai_color = "W" if snapshot.user_color == "B" else "B"
                 seat_names = {snapshot.user_color: current_user.username, ai_color: snapshot.opponent.rank_name}
@@ -2919,10 +2945,12 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                     data["origin_device_id"] = lifecycle.origin_device_id
                 terminal_result = result_for_user(data["result"], snapshot.user_color)
                 engine_stalled = bool(getattr(session.katrain, "last_ladder_error", False))
+
                 if getattr(lifecycle, "game_id", None) == snapshot.game_id and hasattr(lifecycle, "origin_device_id"):
                     # New lifecycle games commit their game record, ledger, profile and
                     # reservation release in one repository transaction.
-                    app.state.ai_ladder_repo.finalize_reserved_game(
+                    await run_sync_db(
+                        app.state.ai_ladder_repo.finalize_reserved_game,
                         user_id=current_user.id,
                         game_id=snapshot.game_id,
                         terminal_source="played_result",
@@ -2931,9 +2959,13 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                         reservation_key=pending.get("reservation_key"),
                         game_record=data,
                         engine_stalled=engine_stalled,
+                        target=app.state.ai_ladder_repo,
                     )
-                    confirmed = app.state.user_game_repo.get_authoritative_ai_ladder_ranked(
-                        snapshot.game_id, current_user.id
+                    confirmed = await run_sync_db(
+                        app.state.user_game_repo.get_authoritative_ai_ladder_ranked,
+                        snapshot.game_id,
+                        current_user.id,
+                        target=app.state.user_game_repo,
                     )
                     if confirmed is None:
                         raise RuntimeError("authoritative ranked AI game row was not confirmed")
@@ -2942,7 +2974,12 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                 ):
                     # A remote /end won the terminal race. Its minimal resignation
                     # record is immutable; the late local callback is a successful no-op.
-                    app.state.ai_ladder_repo.clear_pending_game(user_id=current_user.id, game_id=snapshot.game_id)
+                    await run_sync_db(
+                        app.state.ai_ladder_repo.clear_pending_game,
+                        user_id=current_user.id,
+                        game_id=snapshot.game_id,
+                        target=app.state.ai_ladder_repo,
+                    )
                     session.ai_ladder_settlement_pending = False
                     session._recorded = True
                     return
@@ -2950,21 +2987,29 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                     # On a board this is the optimistic local ledger from a previous
                     # callback. The cloud may still know nothing about it, so replay
                     # the durable outbox step using the pending reservation credential.
-                    confirmed = app.state.user_game_repo.get_authoritative_ai_ladder_ranked(
-                        snapshot.game_id, current_user.id
+                    confirmed = await run_sync_db(
+                        app.state.user_game_repo.get_authoritative_ai_ladder_ranked,
+                        snapshot.game_id,
+                        current_user.id,
+                        target=app.state.user_game_repo,
                     )
                     if confirmed is None:
                         raise RuntimeError("local ranked AI game row was not confirmed")
                 else:
                     # Legacy games predate account reservations. Preserve their old
                     # save-then-settle path for backward compatibility.
-                    saved = app.state.user_game_repo.create_ai_ladder_ranked(
+                    saved = await run_sync_db(
+                        app.state.user_game_repo.create_ai_ladder_ranked,
                         user_id=current_user.id,
                         game_id=snapshot.game_id,
+                        target=app.state.user_game_repo,
                         **data,
                     )
-                    confirmed = app.state.user_game_repo.get_authoritative_ai_ladder_ranked(
-                        snapshot.game_id, current_user.id
+                    confirmed = await run_sync_db(
+                        app.state.user_game_repo.get_authoritative_ai_ladder_ranked,
+                        snapshot.game_id,
+                        current_user.id,
+                        target=app.state.user_game_repo,
                     )
                     if (
                         saved.get("id") != snapshot.game_id
@@ -2972,24 +3017,23 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                         or confirmed.get("game_type") != "ai_ladder_ranked"
                     ):
                         raise RuntimeError("authoritative ranked AI game row was not confirmed")
-                    app.state.ai_ladder_repo.mark_pending_game_saved(
+                    await run_sync_db(
+                        app.state.ai_ladder_repo.mark_pending_game_saved,
                         user_id=current_user.id,
                         game_id=snapshot.game_id,
                         result=confirmed["result"],
+                        target=app.state.ai_ladder_repo,
                     )
-                    app.state.ai_ladder_repo.settle_game(
+                    await run_sync_db(
+                        app.state.ai_ladder_repo.settle_game,
                         user_id=current_user.id,
                         game_id=snapshot.game_id,
                         user_color=snapshot.user_color,
                         result=terminal_result,
                         game_type=game_type,
                         opponent=snapshot.opponent,
-                        # The AI refused to move because the engine could not seat the rung
-                        # at its calibrated strength. The ledger still gets a row -- it just
-                        # says engine_unavailable instead of moving the rank. Cleared by the
-                        # next successful AI move, so a game that stalled and recovered
-                        # settles normally.
                         engine_stalled=engine_stalled,
+                        target=app.state.ai_ladder_repo,
                     )
                 reservation_key = pending.get("reservation_key")
                 remote_client = getattr(app.state, "remote_client", None)
@@ -2997,13 +3041,12 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                     try:
                         await remote_client.mark_ai_ladder_game_pending(snapshot.game_id, reservation_key)
                     except Exception as exc:
-                        # The durable outbox below is the recovery path; a best-effort
-                        # hint must never discard the result already saved locally.
                         logging.getLogger("katrain_web").warning("Could not mark ranked game pending on cloud: %s", exc)
                 game_record = {key: value for key, value in data.items() if key != "origin_device_id"}
                 durable = True
                 if remote_client is not None:
-                    durable = _enqueue_ladder_settlement_sync(
+                    durable = await run_sync_db(
+                        _enqueue_ladder_settlement_sync,
                         app,
                         current_user,
                         snapshot,
@@ -3011,11 +3054,17 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
                         session,
                         reservation_key=reservation_key,
                         game_record=game_record,
+                        target=app.state.ai_ladder_repo,
                     )
                 if not durable:
                     session.ai_ladder_settlement_pending = True
                     return
-                app.state.ai_ladder_repo.clear_pending_game(user_id=current_user.id, game_id=snapshot.game_id)
+                await run_sync_db(
+                    app.state.ai_ladder_repo.clear_pending_game,
+                    user_id=current_user.id,
+                    game_id=snapshot.game_id,
+                    target=app.state.ai_ladder_repo,
+                )
                 session.ai_ladder_settlement_pending = False
                 session._recorded = True
                 return
@@ -3026,27 +3075,41 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
             if dispatcher is not None:
                 await dispatcher.user_games_create(user_id=current_user.id, data=data)
             else:
-                app.state.user_game_repo.create(user_id=current_user.id, **data)
+                await run_sync_db(
+                    app.state.user_game_repo.create,
+                    user_id=current_user.id,
+                    target=app.state.user_game_repo,
+                    **data,
+                )
             session._recorded = True
         except Exception as e:
             if getattr(session, "game_type", None) == "ai_ladder_ranked":
                 session.ai_ladder_settlement_pending = True
                 try:
                     snapshot = getattr(session, "ai_ladder_snapshot", None)
-                    pending = app.state.ai_ladder_repo.get_pending_game(session.user_id)
-                    lifecycle = app.state.ai_ladder_repo.get_game_lifecycle(
-                        user_id=session.user_id, game_id=snapshot.game_id
+                    pending = await run_sync_db(
+                        app.state.ai_ladder_repo.get_pending_game,
+                        session.user_id,
+                        target=app.state.ai_ladder_repo,
+                    )
+                    lifecycle = await run_sync_db(
+                        app.state.ai_ladder_repo.get_game_lifecycle,
+                        user_id=session.user_id,
+                        game_id=snapshot.game_id,
+                        target=app.state.ai_ladder_repo,
                     )
                     if (
                         pending is not None
                         and pending.get("game_saved")
                         and getattr(lifecycle, "state", None) == "active"
                     ):
-                        app.state.ai_ladder_repo.mark_pending_settlement(
+                        await run_sync_db(
+                            app.state.ai_ladder_repo.mark_pending_settlement,
                             user_id=session.user_id,
                             game_id=snapshot.game_id,
                             reservation_key=pending.get("reservation_key"),
                             origin_device_id=lifecycle.origin_device_id,
+                            target=app.state.ai_ladder_repo,
                         )
                 except Exception:
                     pass
@@ -4734,52 +4797,91 @@ def create_app(enable_engine=True, session_timeout=None, max_sessions=None):
     # the kiosk (physical tsumego then hangs forever at "clear board"). Do not reorder.
     @app.websocket("/ws/vision")
     async def vision_websocket(websocket: WebSocket):
-        """Vision event WebSocket — events arrive via the pump's per-connection queue."""
+        """Vision event WebSocket — concurrent reader/writer with event-driven queue wake."""
         await websocket.accept()
         vision = getattr(app.state, "vision", None)
         if vision is None:
             await websocket.close(code=1008, reason="Vision service not enabled")
             return
+        log = logging.getLogger("katrain_web.vision")
         queue: asyncio.Queue = asyncio.Queue()
         app.state.vision_ws_clients[websocket] = queue
-        logging.getLogger("katrain_web.vision").info(
-            "[DIAG-WS] /ws/vision CONNECTED (clients now %d)", len(app.state.vision_ws_clients)
-        )
+        log.info("[DIAG-WS] /ws/vision CONNECTED (clients now %d)", len(app.state.vision_ws_clients))
+        sender_task: asyncio.Task | None = None
+        receiver_task: asyncio.Task | None = None
         try:
-            while True:
-                while not queue.empty():
-                    await _send_vision_generation_item(app, websocket, queue.get_nowait())
+            refresh_fn = getattr(vision, "refresh_status", None)
+            if callable(refresh_fn):
+                refresh_fn()
+            last_status = _build_vision_status_payload(app, vision)
+            await websocket.send_json(last_status)
 
-                vision.refresh_status()
-                await websocket.send_json(
-                    _json_safe(
-                        {
-                            "type": "vision_status",
-                            "data": {
-                                "camera_connected": vision.camera_status == "connected",
-                                "pose_locked": vision.pose_lock_status == "locked",
-                                "sync_state": vision.sync_state,
-                            },
-                        }
-                    )
-                )
+            async def _send_queue_item(item):
+                if isinstance(item, dict) and item.get("_ws_pong"):
+                    await websocket.send_json({"type": "pong"})
+                else:
+                    await _send_vision_generation_item(app, websocket, item)
 
-                # Check for client messages (ping)
-                try:
-                    message = await asyncio.wait_for(websocket.receive_json(), timeout=0.5)
-                    if message.get("type") == "ping":
-                        await websocket.send_json({"type": "pong"})
-                except asyncio.TimeoutError:
-                    pass
+            async def _sender():
+                nonlocal last_status
+                while True:
+                    got_item, item = await _await_or_timeout(queue.get(), timeout=2.0)
+                    if got_item:
+                        await _send_queue_item(item)
+                        while not queue.empty():
+                            await _send_queue_item(queue.get_nowait())
+                    if callable(refresh_fn):
+                        refresh_fn()
+                    status_payload = _build_vision_status_payload(app, vision)
+                    if status_payload != last_status:
+                        await websocket.send_json(status_payload)
+                        last_status = status_payload
+
+            async def _receiver():
+                while True:
+                    try:
+                        message = await websocket.receive_json()
+                    except WebSocketDisconnect:
+                        log.info("[DIAG-WS] /ws/vision client WebSocketDisconnect")
+                        return
+                    if isinstance(message, dict) and message.get("type") == "ping":
+                        queue.put_nowait({"_ws_pong": True})
+
+            sender_task = asyncio.create_task(_sender())
+            receiver_task = asyncio.create_task(_receiver())
+            done, pending = await asyncio.wait(
+                [sender_task, receiver_task],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.wait(pending)
+            for task in (sender_task, receiver_task):
+                if not task.done() or task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc is None:
+                    continue
+                if isinstance(exc, WebSocketDisconnect):
+                    log.info("[DIAG-WS] /ws/vision client WebSocketDisconnect")
+                else:
+                    log.warning("[DIAG-WS] /ws/vision handler error: %r", exc, exc_info=exc)
         except WebSocketDisconnect:
-            logging.getLogger("katrain_web.vision").info("[DIAG-WS] /ws/vision client WebSocketDisconnect")
+            log.info("[DIAG-WS] /ws/vision client WebSocketDisconnect")
         except Exception as exc:  # DIAG: surface any non-disconnect error that silently drops the socket
-            logging.getLogger("katrain_web.vision").warning("[DIAG-WS] /ws/vision handler error: %r", exc)
+            log.warning("[DIAG-WS] /ws/vision handler error: %r", exc, exc_info=exc)
         finally:
             app.state.vision_ws_clients.pop(websocket, None)
-            logging.getLogger("katrain_web.vision").info(
-                "[DIAG-WS] /ws/vision DISCONNECTED (clients now %d)", len(app.state.vision_ws_clients)
-            )
+            log.info("[DIAG-WS] /ws/vision DISCONNECTED (clients now %d)", len(app.state.vision_ws_clients))
+            remaining = [t for t in (sender_task, receiver_task) if t is not None and not t.done()]
+            for task in remaining:
+                task.cancel()
+            if remaining:
+                await asyncio.wait(remaining)
+            for task in (sender_task, receiver_task):
+                if task is not None and task.done() and not task.cancelled():
+                    task.exception()
 
     @app.websocket("/ws/{session_id}")
     async def websocket_endpoint(websocket: WebSocket, session_id: str):
@@ -5195,11 +5297,15 @@ async def _send_ai_ladder_heartbeats(app: FastAPI) -> None:
             if board:
                 await remote_client.send_ai_ladder_heartbeat(game_id, reservation_key)
             else:
-                app.state.ai_ladder_repo.record_heartbeat(
+                from katrain.web.core.db import run_sync_db
+
+                await run_sync_db(
+                    app.state.ai_ladder_repo.record_heartbeat,
                     user_id=user_id,
                     game_id=game_id,
                     reservation_key=reservation_key,
                     origin_device_id=origin_device_id,
+                    target=app.state.ai_ladder_repo,
                 )
         except Exception as exc:
             # Per game, so one unreachable game does not stop the others from reporting in.
@@ -5518,18 +5624,13 @@ def _load_guidance_scale(app: FastAPI, log) -> None:
     log.info("LED guidance brightness restored: %.2f (settled=%s) from %s", led.guidance_scale, settled, path)
 
 
-def _save_guidance_scale(app: FastAPI, scale: float, settled: bool, settled_score: float, log) -> None:
-    path = _guidance_state_path(app)
-    if path is None:
-        return
+_guidance_persist_lock = threading.Lock()
+
+
+def _write_guidance_scale_sync(path: Path, scale: float, settled: bool, settled_score: float, log) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        # 先写临时文件再 os.replace:**进程被杀**时宁可读到上一次的值,也不要读到半截 JSON。
-        # ⚠️ 这挡不住断电 —— 没有 fsync,ext4 上可以 rename 已生效而数据未落盘,重启读到 0 字节。
-        # 不加 fsync 是有意的:`_adjust_led_brightness` 跑在事件泵那条 asyncio 任务上,同步 fsync
-        # 会卡住事件循环,而板上 UI 本来就只有 6-15fps。代价小得不值这一下:这个文件丢了只是让
-        # 开局第一盏灯从满亮度起步,而测量发生在**裸灯上、玩家伸手之前**,`set_guidance_scale` 当场
-        # 就把那盏灯按新亮度重发 —— 修正落在同一颗子上。落盘是省掉那一瞬的优化,不是正确性的前提。
+        # Write via temp file + atomic replace so crash never leaves truncated JSON.
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(
             json.dumps(
@@ -5540,6 +5641,60 @@ def _save_guidance_scale(app: FastAPI, scale: float, settled: bool, settled_scor
         os.replace(tmp, path)
     except Exception as exc:  # 落盘失败不该影响这一局:亮度已经在内存里生效了
         log.warning("Could not persist LED guidance brightness to %s: %s", path, exc)
+
+
+def _schedule_guidance_persist_task(app: FastAPI, loop: asyncio.AbstractEventLoop, log) -> None:
+    existing = getattr(app.state, "_guidance_persist_task", None)
+    if existing is not None and not existing.done():
+        return
+
+    async def _drain_persist():
+        while True:
+            with _guidance_persist_lock:
+                pending = getattr(app.state, "_latest_guidance_persist_payload", None)
+                app.state._latest_guidance_persist_payload = None
+            if pending is None:
+                break
+            await asyncio.to_thread(_write_guidance_scale_sync, *pending, log)
+
+    app.state._guidance_persist_task = loop.create_task(_drain_persist())
+
+
+def _save_guidance_scale(app: FastAPI, scale: float, settled: bool, settled_score: float, log) -> None:
+    path = _guidance_state_path(app)
+    if path is None:
+        return
+    payload = (path, scale, settled, settled_score)
+    loop = getattr(app.state, "vision_pump_loop", None)
+    if loop is None or loop.is_closed():
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+    if loop is not None and loop.is_running():
+        with _guidance_persist_lock:
+            app.state._latest_guidance_persist_payload = payload
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is loop:
+            _schedule_guidance_persist_task(app, loop, log)
+            return
+        try:
+            loop.call_soon_threadsafe(_schedule_guidance_persist_task, app, loop, log)
+            return
+        except RuntimeError:
+            pass
+        with _guidance_persist_lock:
+            pending = getattr(app.state, "_latest_guidance_persist_payload", None)
+            app.state._latest_guidance_persist_payload = None
+        if pending is not None:
+            _write_guidance_scale_sync(*pending, log)
+        return
+    with _guidance_persist_lock:
+        app.state._latest_guidance_persist_payload = None
+    _write_guidance_scale_sync(path, scale, settled, settled_score, log)
 
 
 def _adjust_led_brightness(app: FastAPI, data: dict, log) -> None:
@@ -5690,6 +5845,66 @@ def _adjust_led_brightness(app: FastAPI, data: dict, log) -> None:
         )
 
 
+def _build_vision_status_payload(app: FastAPI, vision: Any) -> dict[str, Any]:
+    """Build the JSON-safe /ws/vision status snapshot payload for diff comparison."""
+    led = getattr(app.state, "led", None)
+    is_board_connected = getattr(led, "is_board_connected", None)
+    led_connected = is_board_connected() if callable(is_board_connected) else None
+    latest = getattr(vision, "_latest_status", None)
+    return _json_safe(
+        {
+            "type": "vision_status",
+            "data": {
+                "camera_connected": getattr(vision, "camera_status", None) == "connected",
+                "pose_locked": getattr(vision, "pose_lock_status", None) == "locked",
+                "sync_state": getattr(vision, "sync_state", "idle"),
+                "bound_session_id": getattr(vision, "bound_session_id", None),
+                "recognition_ready": bool(getattr(latest, "recognition_ready", False)),
+                "led_connected": led_connected,
+            },
+        }
+    )
+
+
+async def _await_or_timeout(awaitable, timeout: float):
+    """Await an awaitable with a timeout without swallowing outer cancellation on Python 3.11."""
+    task = asyncio.create_task(awaitable)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        if done:
+            return True, task.result()
+        task.cancel()
+        await asyncio.wait({task})
+        if not task.cancelled():
+            return True, task.result()
+        return False, None
+    except BaseException:
+        if not task.done():
+            task.cancel()
+        elif not task.cancelled():
+            task.exception()
+        raise
+
+
+def _notify_vision_pump(app: FastAPI) -> None:
+    """Wake _vision_event_pump from any thread when the vision worker queues an event."""
+    wake = getattr(app.state, "vision_pump_wake", None)
+    loop = getattr(app.state, "vision_pump_loop", None)
+    if wake is None or loop is None or loop.is_closed():
+        return
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is loop:
+        wake.set()
+        return
+    try:
+        loop.call_soon_threadsafe(wake.set)
+    except RuntimeError:
+        pass
+
+
 async def _vision_event_pump(app: FastAPI):
     """Sole consumer of the vision worker event queue — see vision_pump docstring."""
     from katrain.web.core.vision_pump import is_stale_illegal_change, route_vision_attention, route_vision_event
@@ -5697,6 +5912,9 @@ async def _vision_event_pump(app: FastAPI):
     log = logging.getLogger("katrain_web.vision")
     while True:
         try:
+            wake = getattr(app.state, "vision_pump_wake", None)
+            if wake is not None:
+                wake.clear()
             vision = getattr(app.state, "vision", None)
             if vision:
                 gate = getattr(app.state, "hardware_recovery_gate", None)
@@ -5753,7 +5971,10 @@ async def _vision_event_pump(app: FastAPI):
                                 app.state.vision_move_queue,
                                 bound=bool(vision.bound_session_id),
                             )
-            await asyncio.sleep(0.1)
+            if wake is not None:
+                await _await_or_timeout(wake.wait(), timeout=0.1)
+            else:
+                await asyncio.sleep(0.05)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -6204,10 +6425,19 @@ def _validate_physical_submission(
     observed_raw = details.get("board") if details is not None else None
     observed_seq = int(details.get("observation_seq", 0) or 0) if details is not None else 0
     frame_usable = bool(details.get("frame_usable", False)) if details is not None else False
+    frame_unusable_reason = str(details.get("frame_unusable_reason", "") or "") if details is not None else ""
     strict_observation = uses_details or require_observed
+    motion_race_allowed = (
+        details is not None
+        and (not frame_usable)
+        and frame_unusable_reason == "motion"
+        and move_seq > 0
+        and observed_seq == move_seq
+        and details.get("sync_state") not in ("board_lost", "degraded", "unbound", "calibrating", "setup_in_progress")
+    )
 
     if strict_observation:
-        if details is None or not frame_usable:
+        if details is None or (not frame_usable and not motion_race_allowed):
             return _PhysicalValidationResult(
                 False, "observation_unusable", "Camera observation frame is not usable", observed_seq=observed_seq
             )
@@ -6622,7 +6852,7 @@ async def _submit_confirmed_move(
     testability note.
 
     Returns the extra retry-throttle delay the poller should sleep before its next
-    poll: 0.0 normally (the loop's own 0.1s tick is enough), 0.5 on an out-of-turn
+    poll: 0.0 normally (the loop's own 0.02s tick is enough), 0.5 on an out-of-turn
     ignore or a re-armed gateway failure (unchanged pre-Task-7 throttle — a rejected
     move produces no game_update, so nothing else naturally slows the retry loop).
     """
@@ -6948,7 +7178,7 @@ async def _vision_move_poller(app: FastAPI):
             break
         except Exception as e:
             log.error("Vision move poller error: %s", e)
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.02)
 
 
 def build_frontend(force: bool = False):
@@ -7089,6 +7319,13 @@ def build_parser() -> argparse.ArgumentParser:
         "move registration.",
     )
     parser.add_argument(
+        "--vision-move-fast-frames",
+        type=int,
+        default=None,
+        help="Consecutive stable frames for a high-confidence move to fast-confirm "
+        "(default: profile-defined, 3 for default / 2 for repvgg_grid19).",
+    )
+    parser.add_argument(
         "--vision-frame-average",
         type=int,
         default=None,
@@ -7212,6 +7449,8 @@ def run_web():
             vision_kwargs["enhance"] = args.vision_enhance
         if args.vision_move_frames is not None:
             vision_kwargs["move_confirm_frames"] = args.vision_move_frames
+        if args.vision_move_fast_frames is not None:
+            vision_kwargs["move_confirm_fast_frames"] = args.vision_move_fast_frames
         if args.vision_frame_average is not None:
             vision_kwargs["frame_average"] = args.vision_frame_average
         if args.vision_ambiguous_confidence is not None:

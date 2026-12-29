@@ -257,6 +257,19 @@ class UsbHubRecovery:
         except Exception:
             return False
 
+    def _led_electrical_up(self, status) -> bool:
+        if not isinstance(status, dict):
+            return False
+        link, connected = status.get("board_link"), status.get("connected")
+        if connected is True:
+            return True
+        if link == "UP" and connected is False:
+            identity_fn = getattr(self.led, "board_identity", None)
+            if callable(identity_fn):
+                identity = identity_fn()
+                return isinstance(identity, dict) and identity.get("board_matched") is False
+        return False
+
     def _services_healthy(self):
         try:
             frame, _, timestamp = self.camera.read_frame_identified()
@@ -267,7 +280,7 @@ class UsbHubRecovery:
                 and 0 <= self.clock() - timestamp <= 5.0
                 and self.camera.is_connected()
                 and self.led.is_connected()
-                and self.led.board_status().get("connected") is True
+                and self._led_electrical_up(self.led.board_status())
             )
         except Exception:
             return False
@@ -353,7 +366,9 @@ class UsbHubRecovery:
             link, connected = status.get("board_link"), status.get("connected")
             transport = self.led.is_connected() is True
             waiting_link = not transport or link is None and connected is None
-            fresh = transport and link in ("UP", "DOWN") and type(connected) is bool and connected == (link == "UP")
+            fresh = transport and (
+                (link == "UP" and self._led_electrical_up(status)) or (link == "DOWN" and connected is False)
+            )
         except Exception:
             fresh = False
         if not fresh:

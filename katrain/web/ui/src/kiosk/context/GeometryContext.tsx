@@ -1,7 +1,8 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useLocation } from 'react-router-dom';
 import { API, type GameType } from '../../api';
 import { GeometryAPI, type GeometryPhase, type GeometryStatus, type GeometryPreflightResult } from '../../api/geometryApi';
+import { deepEqual } from './deepEqual';
 
 const DEFAULT_STATUS: GeometryStatus = {
   phase: 'required',
@@ -48,9 +49,11 @@ export const GeometryProvider = ({ children }: { children: ReactNode }) => {
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const applyStatus = useCallback((next: GeometryStatus) => {
-    statusRef.current = next;
+    if (!deepEqual(statusRef.current, next)) {
+      statusRef.current = next;
+    }
     if (['failed', 'cancelled', 'disabled'].includes(next.phase)) pendingReset.current = null;
-    setStatus(next);
+    setStatus((previous) => (deepEqual(previous, next) ? previous : next));
   }, []);
 
   // A deferred reset belongs to the route where the user requested it.
@@ -89,9 +92,15 @@ export const GeometryProvider = ({ children }: { children: ReactNode }) => {
         setLoaded(true);
         return next;
       } else {
-        setStatus((previous) => ({
-          ...previous, capabilities: { ...previous.capabilities, led_ready: null },
-        }));
+        setStatus((previous) => {
+          if (previous.capabilities.led_ready === null) return previous;
+          const updated: GeometryStatus = {
+            ...previous,
+            capabilities: { ...previous.capabilities, led_ready: null },
+          };
+          statusRef.current = updated;
+          return updated;
+        });
         return null;
       }
     }
@@ -149,8 +158,35 @@ export const GeometryProvider = ({ children }: { children: ReactNode }) => {
     };
   }, [refresh, status.phase]);
 
+  const value = useMemo<GeometryContextValue>(
+    () => ({
+      status,
+      loaded,
+      refresh,
+      preflight,
+      startCalibration,
+      completeRecalibration,
+      confirmExisting,
+      cancelCalibration,
+      recheckLighting,
+      relocate,
+    }),
+    [
+      status,
+      loaded,
+      refresh,
+      preflight,
+      startCalibration,
+      completeRecalibration,
+      confirmExisting,
+      cancelCalibration,
+      recheckLighting,
+      relocate,
+    ],
+  );
+
   return (
-    <GeometryContext.Provider value={{ status, loaded, refresh, preflight, startCalibration, completeRecalibration, confirmExisting, cancelCalibration, recheckLighting, relocate }}>
+    <GeometryContext.Provider value={value}>
       {children}
     </GeometryContext.Provider>
   );

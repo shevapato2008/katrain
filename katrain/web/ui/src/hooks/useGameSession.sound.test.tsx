@@ -1,8 +1,11 @@
-import { act, renderHook, waitFor } from '@testing-library/react';
+import React from 'react';
+import { act, render, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GameState } from '../api';
 import { API } from '../api';
+import Board from '../components/Board';
 import { writeAudioPref } from '../utils/audioPrefs';
+import { resetSoundEngineForTests } from '../utils/soundEngine';
 import { useGameSession } from './useGameSession';
 
 vi.mock('../api', () => ({
@@ -82,6 +85,7 @@ const connect = async (sessionId = 'session-1', deferMoveSoundUntilPaint = false
 
 describe('useGameSession sound synchronization', () => {
   beforeEach(() => {
+    resetSoundEngineForTests();
     vi.clearAllMocks();
     sockets.length = 0;
     played.length = 0;
@@ -97,7 +101,10 @@ describe('useGameSession sound synchronization', () => {
     vi.stubGlobal('cancelAnimationFrame', cancelAnimationFrameMock);
   });
 
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    resetSoundEngineForTests();
+    vi.unstubAllGlobals();
+  });
 
   it('holds a node-associated sound until the matching state commits and two frames paint', async () => {
     const { socket } = await connect();
@@ -369,5 +376,157 @@ describe('useGameSession sound synchronization', () => {
     const { socket } = await connect();
     sendSound(socket, 'stone1');
     expect(played).toEqual(['stone1.wav']);
+  });
+
+  it('plays consecutive after_node_id stone sounds within 300ms without dropping the instant reply', async () => {
+    let fakeNow = 1_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    const { socket } = await connect();
+
+    sendState(socket, 12);
+    sendSound(socket, 'stone1', 12);
+    runNextRaf();
+    runNextRaf();
+    expect(played).toEqual(['stone1.wav']);
+
+    // Instant AI reply 50ms later with the same sound name on the next node must NOT be swallowed.
+    fakeNow += 50;
+    sendState(socket, 13);
+    sendSound(socket, 'stone1', 13);
+    runNextRaf();
+    runNextRaf();
+    expect(played).toEqual(['stone1.wav', 'stone1.wav']);
+
+    // Legacy un-node-associated sounds still dedup within 300ms.
+    fakeNow += 50;
+    sendSound(socket, 'stone1');
+    expect(played).toEqual(['stone1.wav', 'stone1.wav', 'stone1.wav']);
+    fakeNow += 50;
+    sendSound(socket, 'stone1');
+    expect(played).toEqual(['stone1.wav', 'stone1.wav', 'stone1.wav']);
+
+    nowSpy.mockRestore();
+  });
+
+  it('uses Web Audio pre-decoded buffers after 2x rAF when AudioContext is running', async () => {
+    const sources: Array<{ buffer: unknown; connect: ReturnType<typeof vi.fn>; start: ReturnType<typeof vi.fn>; onended: (() => void) | null }> = [];
+    const ctx = {
+      state: 'running' as AudioContextState,
+      destination: {},
+      resume: vi.fn(async () => {}),
+      decodeAudioData: vi.fn(async () => ({ decoded: true }) as unknown as AudioBuffer),
+      createBufferSource: vi.fn(() => {
+        const s = { buffer: null, onended: null, connect: vi.fn(), disconnect: vi.fn(), start: vi.fn(), stop: vi.fn() };
+        sources.push(s);
+        return s as unknown as AudioBufferSourceNode;
+      }),
+      createGain: vi.fn(() => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() }) as unknown as GainNode),
+    };
+    const fetchMock = vi.fn(async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(4) }));
+    const audioCtorSpy = vi.fn(() => { throw new Error('HTMLAudio should not run'); });
+    vi.stubGlobal('AudioContext', vi.fn(function FakeAudioContextCtor() { return ctx; }));
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('Audio', audioCtorSpy);
+
+    const { socket } = await connect();
+    await waitFor(() => expect(ctx.decodeAudioData).toHaveBeenCalledTimes(6));
+
+    sendState(socket, 12);
+    sendSound(socket, 'stone1', 12);
+    expect(sources).toHaveLength(0);
+    runNextRaf();
+    expect(sources).toHaveLength(0);
+    runNextRaf();
+    expect(sources).toHaveLength(1);
+    expect(sources[0].start).toHaveBeenCalledWith(0);
+    expect(audioCtorSpy).not.toHaveBeenCalled();
+  });
+
+  it('plays sound on the very next animation frame when paintSoundFrames is 1 after canvas paint', async () => {
+    const hook = renderHook(() => useGameSession({ token: 'token', deferMoveSoundUntilPaint: true, paintSoundFrames: 1 }));
+    act(() => hook.result.current.setSessionId('session-1'));
+    await waitFor(() => expect(sockets).toHaveLength(1));
+    const socket = sockets[0];
+
+    sendSound(socket, 'stone1', 12);
+    sendState(socket, 12);
+    expect(requestAnimationFrameMock).not.toHaveBeenCalled();
+
+    act(() => hook.result.current.acknowledgePaintedNode(12));
+    expect(requestAnimationFrameMock).toHaveBeenCalledTimes(1);
+    expect(played).toEqual([]);
+
+    runNextRaf();
+    expect(played).toEqual(['stone1.wav']);
+    expect(playedVolumes).toEqual([0.5]);
+  });
+
+  it('plays deferred move audio when child Board acknowledges paint inside useLayoutEffect before parent useGameSession', async () => {
+    const mockCtx = {
+      save: vi.fn(), restore: vi.fn(), beginPath: vi.fn(), arc: vi.fn(), stroke: vi.fn(),
+      fill: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), drawImage: vi.fn(), clearRect: vi.fn(),
+      fillText: vi.fn(), createRadialGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+      measureText: vi.fn(() => ({ width: 0 })),
+      fillStyle: '', strokeStyle: '', font: '', textAlign: '', textBaseline: '',
+      lineWidth: 0, lineCap: '', globalAlpha: 1, shadowColor: '', shadowBlur: 0,
+      fillRect: vi.fn(),
+    };
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => mockCtx) as never;
+
+    const pendingImgs: Array<{ onload: (() => void) | null; src: string }> = [];
+    class ReadyImage {
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor() { pendingImgs.push(this); }
+      set src(_v: string) { queueMicrotask(() => this.onload?.()); }
+    }
+    vi.stubGlobal('Image', ReadyImage);
+
+    function Harness() {
+      const session = useGameSession({ token: 'token', deferMoveSoundUntilPaint: true, paintSoundFrames: 1 });
+      React.useEffect(() => {
+        session.setSessionId('session-1');
+      }, []);
+      return session.gameState ? (
+        <Board
+          gameState={{
+            stones: [],
+            history: [],
+            analysis: null,
+            player_to_move: 'B',
+            board_size: [19, 19],
+            awaiting_count: false,
+            ...session.gameState,
+          } as GameState}
+          onMove={() => {}}
+          analysisToggles={{}}
+          onPaintedNode={session.acknowledgePaintedNode}
+        />
+      ) : null;
+    }
+
+    try {
+      render(<Harness />);
+      await waitFor(() => expect(sockets).toHaveLength(1));
+      await act(async () => { await Promise.resolve(); });
+      const socket = sockets[0];
+
+      // Advance node: Board child useLayoutEffect fires onPaintedNode(12) BEFORE parent useGameSession useLayoutEffect runs.
+      sendState(socket, 12, 'game-1');
+      sendSound(socket, 'stone1', 12);
+      expect(requestAnimationFrameMock).toHaveBeenCalledTimes(1);
+      runNextRaf();
+      expect(played).toEqual(['stone1.wav']);
+
+      // Switching game_id in the same commit with a new node must also keep the new paint and drop stale audio.
+      sendState(socket, 0, 'game-2');
+      sendSound(socket, 'capturing', 0);
+      expect(requestAnimationFrameMock).toHaveBeenCalledTimes(2);
+      runNextRaf();
+      expect(played).toEqual(['stone1.wav', 'capturing.wav']);
+    } finally {
+      HTMLCanvasElement.prototype.getContext = origGetContext;
+    }
   });
 });

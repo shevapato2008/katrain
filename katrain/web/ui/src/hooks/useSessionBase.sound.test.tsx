@@ -4,6 +4,7 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GameState } from '../api';
 import { API } from '../api';
+import { resetSoundEngineForTests } from '../utils/soundEngine';
 import { useSessionBase } from './useSessionBase';
 
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), API: { getState: vi.fn() } }));
@@ -45,6 +46,7 @@ const sendStone = (socket: MockWebSocket) => {
 
 describe('useSessionBase 的落子声认「落子音效」开关', () => {
   beforeEach(() => {
+    resetSoundEngineForTests();
     vi.clearAllMocks();
     sockets.length = 0;
     played.length = 0;
@@ -54,6 +56,7 @@ describe('useSessionBase 的落子声认「落子音效」开关', () => {
     vi.stubGlobal('Audio', MockAudio);
   });
   afterEach(() => {
+    resetSoundEngineForTests();
     vi.unstubAllGlobals();
     localStorage.removeItem('kiosk_audio_sfx');
   });
@@ -68,16 +71,57 @@ describe('useSessionBase 的落子声认「落子音效」开关', () => {
     sendStone(await connect());
     expect(played).toEqual([{ file: 'stone.wav', volume: 0.5 }]);
   });
+
+  it('连续落子走共享引擎且在 Web Audio 就绪时直接走预解码缓冲', async () => {
+    const socket = await connect();
+    sendStone(socket);
+    sendStone(socket);
+    expect(played).toEqual([
+      { file: 'stone.wav', volume: 0.5 },
+      { file: 'stone.wav', volume: 0.5 },
+    ]);
+
+    resetSoundEngineForTests();
+    const sources: Array<{ start: ReturnType<typeof vi.fn>; connect: ReturnType<typeof vi.fn>; buffer: unknown; onended: (() => void) | null }> = [];
+    const ctx = {
+      state: 'running' as AudioContextState,
+      destination: {},
+      resume: vi.fn(async () => {}),
+      decodeAudioData: vi.fn(async () => ({ decoded: true }) as unknown as AudioBuffer),
+      createBufferSource: vi.fn(() => {
+        const s = { buffer: null, onended: null, connect: vi.fn(), disconnect: vi.fn(), start: vi.fn(), stop: vi.fn() };
+        sources.push(s);
+        return s as unknown as AudioBufferSourceNode;
+      }),
+      createGain: vi.fn(() => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() }) as unknown as GainNode),
+    };
+    const fetchMock = vi.fn(async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(4) }));
+    const audioFail = vi.fn(() => { throw new Error('HTMLAudio should not be used'); });
+    vi.stubGlobal('AudioContext', vi.fn(function FakeAudioContextCtor() { return ctx; }));
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('Audio', audioFail);
+
+    const socket2 = await connect();
+    await waitFor(() => expect(ctx.decodeAudioData).toHaveBeenCalledTimes(6));
+    act(() => socket2.onmessage?.({ data: JSON.stringify({ type: 'sound', data: { sound: 'stone1' } }) } as MessageEvent));
+    expect(sources).toHaveLength(1);
+    expect(sources[0].start).toHaveBeenCalledWith(0);
+    expect(audioFail).not.toHaveBeenCalled();
+  });
 });
 
 
 describe('verified spectator membership metadata', () => {
   beforeEach(() => {
+    resetSoundEngineForTests();
     vi.clearAllMocks(); sockets.length = 0;
     vi.mocked(API.getState).mockResolvedValue({ session_id: 'session-1', state: state() } as never);
     vi.stubGlobal('WebSocket', MockWebSocket);
   });
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    resetSoundEngineForTests();
+    vi.unstubAllGlobals();
+  });
   it('keeps the legacy raw sockets count and the additive verified field independently', async () => {
     const hook = renderHook(() => useSessionBase({ token: 'token' }));
     act(() => hook.result.current.setSessionId('session-1'));

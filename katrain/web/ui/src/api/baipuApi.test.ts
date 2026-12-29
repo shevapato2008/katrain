@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import {
   BaipuAPI, canonToBoard, canonToGtp,
-  cacheSgf, getCachedSgf, listRecent, saveProgress, getProgress, clearProgress,
+  cacheSgf, getCachedSgf, cacheKifuMeta, getCachedKifuMeta, forgetSgf, listRecent, saveProgress, getProgress, clearProgress,
 } from './baipuApi';
 import {
   kioskActivityStorage,
@@ -272,5 +272,37 @@ describe('default store parameter — resolved-identity singleton', () => {
     expect(localStorage.getItem('baipu:sgf:kifu_9:alice-uuid')).not.toBeNull();
     expect(getCachedSgf('kifu_9')?.sgf).toBe('(;B[pd])');
     expect(getCurrentKioskActivityStorage()).not.toBeNull();
+  });
+});
+
+describe('cacheKifuMeta / getCachedKifuMeta / forgetSgf', () => {
+  it('stores and retrieves album rank metadata scoped by store and cleans up on forgetSgf', () => {
+    const alice = kioskActivityStorage('alice', false);
+    const bob = kioskActivityStorage('bob', false);
+    const meta = {
+      album_id: 179408,
+      display_player_black: '於之莹',
+      display_player_white: '仲邑堇',
+      display_black_rank: '八段',
+      display_white_rank: '',
+      black_rank: '8p',
+      white_rank: '前人',
+    };
+    cacheKifuMeta('kifu_179408', meta, alice);
+    expect(getCachedKifuMeta('kifu_179408', alice)).toEqual(meta);
+    expect(getCachedKifuMeta('kifu_179408', alice)?.display_white_rank).toBe('');
+    expect(getCachedKifuMeta('kifu_179408', bob)).toBeNull();
+
+    forgetSgf('kifu_179408', alice);
+    expect(getCachedKifuMeta('kifu_179408', alice)).toBeNull();
+  });
+
+  it('never touches localStorage when called with a guest store', () => {
+    const guest = kioskActivityStorage(null, true);
+    const setItem = vi.spyOn(Storage.prototype, 'setItem');
+    cacheKifuMeta('kifu_179408', { album_id: 179408, display_black_rank: '8p' }, guest);
+    expect(getCachedKifuMeta('kifu_179408', guest)?.display_black_rank).toBe('8p');
+    expect(setItem).not.toHaveBeenCalled();
+    setItem.mockRestore();
   });
 });

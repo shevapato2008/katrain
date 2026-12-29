@@ -6,9 +6,8 @@ from sqlalchemy import select
 
 from katrain.cron.kifu_parameters import KIFU_VISITS, ParameterError, resolve_parameters
 from katrain.cron.kifu_replay import parse_professional_replay
-from katrain.kifu_ingest.ranks import FORMAT_V2, is_historical_snapshot
+from katrain.kifu_ingest.ranks import FORMAT_V2, requires_rank_disposition
 from katrain.web.core.models_db import KifuAlbum, KifuAnalysisJob
-
 
 HOURLY_ANALYSIS_MARKER = "hourly_deep_analysis"
 AUTO_ANALYSIS_DISABLED_ERROR = "CRON_KIFU_AUTO_ANALYSIS_ENABLED must be enabled for a marked hourly publication"
@@ -20,7 +19,7 @@ def supports_hourly_analysis(manifest):
         manifest.get("format") == FORMAT_V2
         and manifest.get("mode", "publish") == "publish"
         and any(
-            is_historical_snapshot(snapshot)
+            requires_rank_disposition(snapshot)
             for game in manifest["games"]
             for snapshot in game["rank_snapshots"].values()
         )

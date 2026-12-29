@@ -108,6 +108,7 @@ class SyncStateMachine:
         # One automatic submission may temporarily own one extra, never digital authority.
         self._confirmed_move: ConfirmedMove | None = None
         self._claimed_points: set[tuple[int, int, int]] = set()
+        self._monitor_accepted: dict[tuple[int, int], int] = {}
 
         # Mismatch tracking
         self._mismatch_board: np.ndarray | None = None
@@ -165,6 +166,10 @@ class SyncStateMachine:
         self._confirmed_move = None
         return True
 
+    def accept_monitor_move(self, row: int, col: int, color: int) -> None:
+        """Record a monitor-mode confirmed stone so sync ignores it until expected updates."""
+        self._monitor_accepted[(int(row), int(col))] = int(color)
+
     def set_expected_board(
         self,
         board: np.ndarray,
@@ -181,6 +186,7 @@ class SyncStateMachine:
         revision is tracked independently and acknowledged once vision observes an
         exact physical match.
         """
+        self._monitor_accepted.clear()
         exiting_setup = self._state == SyncState.SETUP_IN_PROGRESS or self._target_board is not None
         board_changed = not np.array_equal(board, self._expected_board)
         if (
@@ -238,6 +244,7 @@ class SyncStateMachine:
     def enter_setup_mode(self, target_board: np.ndarray, setup_id: str | None = None) -> None:
         """Enter tsumego setup mode with a target position."""
         self.invalidate_confirmed_move()
+        self._monitor_accepted.clear()
         self._target_board = target_board.copy()
         self._setup_id = setup_id
         self._state = SyncState.SETUP_IN_PROGRESS
@@ -321,6 +328,7 @@ class SyncStateMachine:
             self._expected_board = np.zeros((self._board_size, self._board_size), dtype=int)
         self.invalidate_confirmed_move()
         self._claimed_points.clear()
+        self._monitor_accepted.clear()
         self._prev_expected_board = None
         self._expected_node_id = None
         self._pending_expected_node_id = None
@@ -441,6 +449,10 @@ class SyncStateMachine:
         self._claimed_points = {
             (r, c, color) for r, c, color in self._claimed_points if int(observed_board[r, c]) == color
         }
+        for cell, accepted_color in list(self._monitor_accepted.items()):
+            r, c = cell
+            if int(self._expected_board[r, c]) != EMPTY or int(observed_board[r, c]) != accepted_color:
+                del self._monitor_accepted[cell]
         owner = self._confirmed_move
         if owner is not None and (
             int(observed_board[owner.row, owner.col]) != owner.color
@@ -481,7 +493,7 @@ class SyncStateMachine:
             elif expected_val == EMPTY and observed_val != EMPTY:
                 if prev is not None and int(prev[r, c]) == observed_val:
                     removal_needed.append((r, c, observed_val))  # digital capture/undo pending removal
-                else:
+                elif self._monitor_accepted.get((r, c)) != observed_val:
                     unexpected.append((r, c, observed_val))
             elif expected_val != EMPTY and observed_val != EMPTY and expected_val != observed_val:
                 # Color changed — treat as unexpected

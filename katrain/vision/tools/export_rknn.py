@@ -19,6 +19,7 @@ from pathlib import Path
 from katrain.vision.classes import CLASS_NAMES
 
 SUPPORTED_TARGETS = ["rk3562", "rk3566", "rk3568", "rk3576", "rk3588"]
+SUPPORTED_QUANT_ALGOS = ["normal", "kl_divergence"]
 
 
 def derive_output_basename(onnx_stem: str, target: str, output_name: str | None) -> str:
@@ -64,6 +65,7 @@ def export_rknn(
     quantize: bool = False,
     dataset: str | None = None,
     output_name: str | None = None,
+    quant_algo: str = "normal",
 ) -> Path:
     """Convert an ONNX YOLO model to RKNN format.
 
@@ -108,6 +110,9 @@ def export_rknn(
     if target not in SUPPORTED_TARGETS:
         raise ValueError(f"Unsupported target: {target!r}. Choose from: {SUPPORTED_TARGETS}")
 
+    if quant_algo not in SUPPORTED_QUANT_ALGOS:
+        raise ValueError(f"Unsupported quant_algo: {quant_algo!r}. Choose from: {SUPPORTED_QUANT_ALGOS}")
+
     if quantize and dataset is None:
         raise ValueError("INT8 quantization requires --dataset with calibration image paths")
 
@@ -146,12 +151,15 @@ def export_rknn(
 
     # Bake normalization into the model: uint8 [0,255] -> float32 [0,1]
     # mean=[0,0,0] std=[255,255,255] is equivalent to dividing by 255
-    print(f"Configuring RKNN for target={target}, imgsz={imgsz}, quantize={quantize}")
-    rknn.config(
-        mean_values=[[0, 0, 0]],
-        std_values=[[255, 255, 255]],
-        target_platform=target,
-    )
+    print(f"Configuring RKNN for target={target}, imgsz={imgsz}, quantize={quantize}, quant_algo={quant_algo}")
+    config_kwargs = {
+        "mean_values": [[0, 0, 0]],
+        "std_values": [[255, 255, 255]],
+        "target_platform": target,
+    }
+    if quantize:
+        config_kwargs["quantized_algorithm"] = quant_algo
+    rknn.config(**config_kwargs)
 
     print(f"Loading ONNX model: {onnx_load_path}")
     ret = rknn.load_onnx(model=onnx_load_path)
@@ -198,6 +206,27 @@ def export_rknn(
             "decode": "host_dfl_anchor_sigmoid_nms",
             "quantized": quantize,
         }
+    elif onnx_meta.get("format") == "onnx_grid19":
+        rknn_meta = {
+            "format": "rknn_grid19",
+            "source": onnx_meta.get("source", onnx_file.stem),
+            "source_onnx": onnx_file.name,
+            "target_platform": target,
+            "imgsz": imgsz,
+            "input_format": "nhwc_uint8",
+            "input_channel_order": "RGB",
+            "grid_size": onnx_meta.get("grid_size", 19),
+            "margin_cells": onnx_meta.get("margin_cells", 1.0),
+            "stone_side_norm": onnx_meta.get("stone_side_norm", 53.0 / 1056.0),
+            "led_side_norm": onnx_meta.get("led_side_norm", 23.725152 / 1056.0),
+            "output_names": onnx_meta.get(
+                "output_names", ["stone_logits", "led_logits", "stone_offset", "hand_logits"]
+            ),
+            "classes": classes,
+            "includes_nms": False,
+            "decode": "host_grid19_softmax_offset",
+            "quantized": quantize,
+        }
     else:
         rknn_meta = {
             "format": "rknn",
@@ -214,6 +243,8 @@ def export_rknn(
             "bbox_format": "xywh_center_normalized",
             "quantized": quantize,
         }
+    if quantize:
+        rknn_meta["quantized_algorithm"] = quant_algo
 
     meta_path = out_dir / f"{output_basename}.meta.json"
     meta_path.write_text(json.dumps(rknn_meta, indent=2, ensure_ascii=False))
@@ -247,6 +278,12 @@ def main():
         default=None,
         help="Exact output basename without extension, e.g. go4_s_rk3562; default {onnx_stem}_{target}",
     )
+    parser.add_argument(
+        "--quant-algo",
+        default="normal",
+        choices=SUPPORTED_QUANT_ALGOS,
+        help="RKNN INT8 calibration algorithm when --quantize is set (default: normal)",
+    )
     args = parser.parse_args()
 
     export_rknn(
@@ -256,6 +293,7 @@ def main():
         quantize=args.quantize,
         dataset=args.dataset,
         output_name=args.out_name,
+        quant_algo=args.quant_algo,
     )
 
 

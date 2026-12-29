@@ -29,3 +29,19 @@ nonStrict('continues with a private proof and handles an authenticated empty 204
  expect(fetch.mock.calls[1][1].headers.Authorization).toBe('Bearer captured-token');
  expect(json).not.toHaveBeenCalled();
 });
+
+nonStrict('supports purpose=reset challenge creation and phoneResetPassword posting with no-store', async () => {
+ const fetch = vi.fn()
+   .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ challenge_id: 'reset-ch', retry_after: 60, expires_in: 300, delivery: 'sent' }) })
+   .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ access_token: 'reset-token', token_type: 'bearer' }) });
+ vi.stubGlobal('fetch', fetch);
+ const flow_id = 'b'.repeat(32);
+ await API.createPhoneChallenge({ phone: '13800138000', purpose: 'reset', flow_id });
+ await expect(API.phoneResetPassword({ challenge_id: 'reset-ch', code: '123456', flow_id, new_password: 'resetpass1' })).resolves.toMatchObject({ access_token: 'reset-token' });
+ expect(fetch.mock.calls[0][0]).toBe('/api/v1/auth/phone/challenges');
+ expect(JSON.parse(fetch.mock.calls[0][1].body)).toMatchObject({ purpose: 'reset', phone: '13800138000', flow_id });
+ expect(fetch.mock.calls[0][1].cache).toBe('no-store');
+ expect(fetch.mock.calls[1][0]).toBe('/api/v1/auth/phone/reset-password');
+ expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({ challenge_id: 'reset-ch', code: '123456', flow_id, new_password: 'resetpass1' });
+ expect(fetch.mock.calls[1][1].cache).toBe('no-store');
+});

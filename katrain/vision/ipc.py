@@ -101,6 +101,7 @@ class WorkerStatus:
     camera_frame_seq: int = 0
     camera_frame_ts: float = 0.0
     frame_usable: bool = False
+    frame_unusable_reason: str = ""
     expected_node_id: int | None = None
     conflict_id: str | None = None
     conflict_candidates: list[list[int]] = field(default_factory=list)

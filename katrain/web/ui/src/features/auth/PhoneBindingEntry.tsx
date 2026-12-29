@@ -28,6 +28,18 @@ export default function PhoneBindingEntry({ kiosk = false }: { kiosk?: boolean }
     }).catch(() => { if (current()) setSnapshot({ ...captured, status: null, error: true }); });
     return () => request.abort();
   }, [eligible, strict, identityKey, token, attempt]);
+  useEffect(() => {
+    if (!eligible || strict) return;
+    const handleBound = (event: Event) => {
+      const detail = (event as CustomEvent<{ identityKey?: string | null; masked_phone?: string }>).detail;
+      if (!detail || detail.identityKey !== currentIdentity.current.identityKey || !detail.masked_phone) return;
+      if (currentIdentity.current.identityKey === identityKey && currentIdentity.current.token === token) {
+        setSnapshot({ identityKey, token, status: { bound: true, masked_phone: detail.masked_phone }, error: false });
+      }
+    };
+    window.addEventListener('smartbox:phone-bound', handleBound);
+    return () => window.removeEventListener('smartbox:phone-bound', handleBound);
+  }, [eligible, strict, identityKey, token]);
   if (!eligible) return null;
   const owned = snapshot?.identityKey === identityKey && snapshot?.token === token ? snapshot : null;
   const mask = owned?.status?.bound ? owned.status.masked_phone : null;

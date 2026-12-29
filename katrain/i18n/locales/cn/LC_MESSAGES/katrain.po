@@ -13502,7 +13502,7 @@ msgid "auth:account_label"
 msgstr "账号"
 
 msgid "auth:new_password_invalid"
-msgstr "密码至少15个字符"
+msgstr "密码至少6位，且需同时包含字母和数字"
 
 msgid "auth:password_too_long"
 msgstr "密码过长，请缩短"
@@ -13701,3 +13701,39 @@ msgstr "落子确认未通过，请重新核对或重新识别"
 
 msgid "vision:review_resample_failed"
 msgstr "重新识别失败，请再试一次"
+
+msgid "auth:new_password_hint"
+msgstr "至少6位，且同时包含字母和数字"
+
+msgid "auth:forgot_password"
+msgstr "忘记密码？"
+
+msgid "auth:reset_title"
+msgstr "重置密码"
+
+msgid "auth:reset_challenge_invalid"
+msgstr "验证码无效或该手机号暂不支持重置，请重新获取"
+
+msgid "auth:reset_submit"
+msgstr "重置密码并登录"
+
+msgid "auth:reset_submitting"
+msgstr "重置中…"
+
+msgid "auth:reset_success"
+msgstr "密码已重置并登录"
+
+msgid "auth:reset_back_login"
+msgstr "返回登录"
+
+msgid "auth:bind_banner_label"
+msgstr "手机号绑定提示"
+
+msgid "auth:bind_banner_text"
+msgstr "绑定手机号，支持短信登录与找回密码，首次验证送20积分"
+
+msgid "auth:bind_banner_cta"
+msgstr "立即绑定"
+
+msgid "auth:bind_banner_dismiss"
+msgstr "暂不"

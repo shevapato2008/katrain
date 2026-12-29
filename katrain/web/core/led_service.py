@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Dict, Hashable, List, Optional
 
 log = logging.getLogger("katrain_web")
@@ -99,6 +100,10 @@ class LedServiceConfig:
     max_bright: int = 255
     handshake_timeout: float = 2.0
     lut_path: Optional[str] = None
+    expected_board: str = "go"
+    physical_board_path: Optional[str] = None
+    camera_board_path: Optional[str] = None
+    skip_board_match: Optional[bool] = None
 
 
 @dataclass(eq=False)
@@ -121,6 +126,7 @@ class ReferenceLightingSnapshot:
 
 _SENTINEL = object()
 _USB_WAKE = object()
+_UNSET = object()
 _LINK_TIMEOUT = 0.2
 _LINK_INTERVAL = 2.0
 _LINK_RETRY_INTERVAL = 10.0
@@ -130,6 +136,7 @@ _WRITE_TIMEOUT = 0.2
 _LINK_LINE = re.compile(
     r"LINK cc=(OPEN|RD|RA) cc_raw=\d+ cc_mv=\d+ "
     r"ack=(OK|WEAK|ABSENT) ack_raw=\d+ ack_mv=\d+ link=(UP|DOWN|CABLE_ONLY)"
+    r"(?: board=(go|chess|xiangqi|unknown|none))?"
 )
 
 
@@ -221,7 +228,8 @@ class LedService:
         self._last_reconnect = 0.0
         self._last_errors: List[str] = []
         # One immutable snapshot keeps HTTP readers independent of serial I/O.
-        self._board_link = None  # (monotonic timestamp, link, cc, ack)
+        self._board_link = None  # (monotonic timestamp, link, cc, ack, hw_board)
+        self._last_polled_board_connected = False
         self._next_link_poll = 0.0
         self._link_response_pending = False
         self._link_partial_line = False
@@ -261,6 +269,7 @@ class LedService:
         self._shown_points: List[Dict] = []
         self._shown_revision = 0
         self._shown_at: Optional[float] = None
+        self._skip_warned = False
 
     def _clear_shown_guidance_locked(self) -> None:
         """Caller holds _usb_lock; clear published ACKed guidance and bump revision."""
@@ -519,13 +528,91 @@ class LedService:
         """Board B transport only; capture transactions retain this meaning."""
         return self._connected
 
-    def board_status(self) -> Dict:
-        """Read cached Board A power acknowledgement; never query serial here."""
+    def _effective_link_snapshot(self):
         snapshot = self._board_link
         if not self._connected or snapshot is None or self._clock() - snapshot[0] > _LINK_MAX_AGE:
-            return {"connected": None, "board_link": None, "cc": None, "ack": None}
-        _, link, cc, ack = snapshot
-        return {"connected": link == "UP", "board_link": link, "cc": cc, "ack": ack}
+            return None
+        return snapshot
+
+    def _effective_skip_board_match(self) -> bool:
+        from katrain.web.core.board_identity import skip_board_match_enabled
+
+        skip = skip_board_match_enabled() if self.config.skip_board_match is None else bool(self.config.skip_board_match)
+        if skip and not self._skip_warned:
+            self._skip_warned = True
+            log.warning("LED board identity matching is disabled (skip_board_match=True)")
+        return skip
+
+    def _resolve_board_state(self, snapshot=_UNSET):
+        # Lazy import keeps leaf spec_from_file_location imports from loading katrain.web.
+        from katrain.web.core.board_identity import resolve_board_identity
+
+        state_path = Path(self.config.physical_board_path) if self.config.physical_board_path else None
+        cam_path = Path(self.config.camera_board_path) if self.config.camera_board_path else None
+        skip_match = self._effective_skip_board_match()
+        if snapshot is _UNSET:
+            snapshot = self._effective_link_snapshot()
+        if snapshot is None:
+            identity = resolve_board_identity(
+                expected_board=self.config.expected_board,
+                link_up=False,
+                hw_board=None,
+                camera_state_path=cam_path,
+                skip_match=skip_match,
+                state_path=state_path,
+            )
+            return None, None, None, None, identity
+        _, link, cc, ack, hw_board = snapshot
+        link_up = link == "UP"
+        identity = resolve_board_identity(
+            expected_board=self.config.expected_board,
+            link_up=link_up,
+            hw_board=hw_board,
+            camera_state_path=cam_path,
+            skip_match=skip_match,
+            state_path=state_path,
+        )
+        matched = link_up and identity.matched
+        return matched, link, cc, ack, identity
+
+    def _is_board_mismatch(self) -> bool:
+        if not self._connected:
+            return False
+        snapshot = self._effective_link_snapshot()
+        if snapshot is not None:
+            if snapshot[1] != "UP":
+                return False
+            _, _, _, _, identity = self._resolve_board_state(snapshot)
+            return not identity.matched
+        # Lazy import keeps leaf spec_from_file_location imports from loading katrain.web.
+        from katrain.web.core.board_identity import resolve_board_identity
+
+        state_path = Path(self.config.physical_board_path) if self.config.physical_board_path else None
+        cam_path = Path(self.config.camera_board_path) if self.config.camera_board_path else None
+        identity = resolve_board_identity(
+            expected_board=self.config.expected_board,
+            link_up=True,
+            hw_board=None,
+            camera_state_path=cam_path,
+            skip_match=self._effective_skip_board_match(),
+            state_path=state_path,
+        )
+        return not identity.matched
+
+    def board_status(self) -> Dict:
+        """Read cached Board A power acknowledgement; never query serial here."""
+        matched, link, cc, ack, _identity = self._resolve_board_state()
+        return {"connected": matched, "board_link": link, "cc": cc, "ack": ack}
+
+    def board_identity(self) -> Dict:
+        """Read resolved physical board identity metadata; never query serial here."""
+        _matched, _link, _cc, _ack, identity = self._resolve_board_state()
+        return {
+            "expected_board": identity.expected_board,
+            "detected_board": identity.detected_board,
+            "board_source": identity.source,
+            "board_matched": identity.matched,
+        }
 
     def is_board_connected(self) -> Optional[bool]:
         return self.board_status()["connected"]
@@ -776,9 +863,14 @@ class LedService:
             batch.hint_handoff = self._hint_handoff
             batch.hint_display = hint_display
             batch.display_points = [dict(p) for p in display_points] if display_points is not None else None
-            self._register_reference_request(batch)
             if self._usb_request is not None or self._usb_close_failed or self._stop.is_set():
+                self._register_reference_request(batch)
                 return self._usb_rejected()
+            if not batch.final_dark and self._is_board_mismatch():
+                self._last_errors = ["board_mismatch"]
+                self._recovery_needed = bool(self._last_guidance)
+                return {"ok": False, "connected": False, "shown_at": None, "errors": ["board_mismatch"]}
+            self._register_reference_request(batch)
         log.info("[DIAG-LED] submit %d leds", sum(1 for c in commands if c.startswith("SETI")))
         batch.guidance_revision = guidance_revision
         if strict:
@@ -872,10 +964,16 @@ class LedService:
 
     def _run_batch(self, batch: _Batch) -> None:
         errors: List[str] = []
+        superseded_non_strict = False
         shown_at = None
         if batch.deadline is None:
             batch.deadline = self._clock() + _STRICT_TIMEOUT
             batch.real_deadline = time.monotonic() + _STRICT_TIMEOUT
+        if not batch.final_dark and self._is_board_mismatch():
+            with self._intent_lock:
+                self._recovery_needed = bool(self._last_guidance)
+            self._finish(batch, ok=False, shown_at=None, errors=["board_mismatch"], connected=False)
+            return
         for index, cmd in enumerate(batch.commands):
             if self._usb_paused():
                 errors.append("USB recovery")
@@ -885,22 +983,26 @@ class LedService:
                 if batch.io_started:
                     self._close_serial()
                 break
+            with self._intent_lock, self._usb_lock:
+                superseded = (
+                    batch.request_revision is not None and batch.request_revision != self._reference_request_revision
+                ) or (batch.guidance_revision is not None and batch.guidance_revision != self._guidance_revision)
+            if superseded:
+                if batch.event is not None:
+                    errors.append("display request replaced")
+                else:
+                    superseded_non_strict = True
+                    log.debug("LED non-strict batch superseded cleanly")
+                break
+            if batch.generation is not None and batch.generation != self._generation:
+                errors.append("connection changed")
+                break
             # As in the open handshake, each display command needs its own
             # response. A buffered prior ACK cannot certify the final SHOW.
             # Preserve an unfinished LINK line for the existing ACK parser;
             # discarding its buffered tail would leave framing out of sync.
             if not self._link_partial_line:
                 self._drain_prewrite_input()
-            with self._intent_lock, self._usb_lock:
-                superseded = (
-                    batch.request_revision is not None and batch.request_revision != self._reference_request_revision
-                ) or (batch.guidance_revision is not None and batch.guidance_revision != self._guidance_revision)
-            if superseded:
-                errors.append("display request replaced")
-                break
-            if batch.generation is not None and batch.generation != self._generation:
-                errors.append("connection changed")
-                break
             batch.io_started = True
             ok, resp = self._send_and_ack(
                 cmd,
@@ -941,10 +1043,11 @@ class LedService:
             # log line (and last_errors, also updated in _finish) is the only
             # remaining exit. MAX_ON / ERR range and friends all land here.
             log.warning("LED batch reported %d firmware error(s): %s", len(errors), "; ".join(errors[:5]))
-        if not errors and batch.guidance_revision == self._guidance_revision:
+        succeeded = not errors and not superseded_non_strict
+        if succeeded and batch.guidance_revision == self._guidance_revision:
             # A frame sent while Board A was down must be refreshed after UP.
             self._recovery_needed = self.is_board_connected() is False
-        self._finish(batch, ok=not errors, shown_at=None if errors else shown_at, errors=errors)
+        self._finish(batch, ok=succeeded, shown_at=shown_at if succeeded else None, errors=errors)
 
     def _batch_remaining(self, batch: _Batch) -> float:
         return min(batch.deadline - self._clock(), batch.real_deadline - time.monotonic())
@@ -1050,7 +1153,11 @@ class LedService:
 
     def _poll_board_link(self) -> None:
         """Worker-only standalone LINK read with a total 200 ms timeout budget."""
-        was_down = self._board_link is not None and self._board_link[1] != "UP"
+        from katrain.web.core.board_identity import HARDWARE_BOARD_NAMES
+
+        was_disconnected = self._board_link is not None and (
+            self._board_link[1] != "UP" or not self._last_polled_board_connected
+        )
         self._board_link = None
         port = self._serial
         previous_timeout = getattr(port, "timeout", None)
@@ -1077,11 +1184,12 @@ class LedService:
                     self._link_response_pending = False
                     match = _LINK_LINE.fullmatch(line)
                     if match:
-                        cc, ack, link = match.groups()
+                        cc, ack, link, raw_board = match.groups()
                         # Mirror v7 firmware: ACK OK wins even when CC is OPEN.
                         expected = "UP" if ack == "OK" else "DOWN" if cc == "OPEN" else "CABLE_ONLY"
                         if link == expected:
-                            self._board_link = (self._clock(), link, cc, ack)
+                            hw_board = raw_board if raw_board in HARDWARE_BOARD_NAMES else None
+                            self._board_link = (self._clock(), link, cc, ack, hw_board)
                     break
                 if line.startswith("ERR"):
                     self._link_response_pending = False
@@ -1098,7 +1206,33 @@ class LedService:
                 self._close_serial()
                 return
         connected = self.is_board_connected()
+        snapshot = self._effective_link_snapshot()
+        link = snapshot[1] if snapshot is not None else None
         if connected is not True:
+            need_blackout = False
+            if connected is False and link == "UP":
+                with self._intent_lock, self._usb_lock:
+                    need_blackout = (
+                        self._last_polled_board_connected
+                        or bool(self._shown_points)
+                        or self._hint_lighting is not None
+                    )
+            if need_blackout and self._serial is not None and not self._stop.is_set() and not self._usb_paused():
+                blackout_deadline = self._clock() + self.config.handshake_timeout
+                blackout_real_deadline = time.monotonic() + self.config.handshake_timeout
+                try:
+                    for cmd in ("CLEAR", "SHOW"):
+                        if not self._link_partial_line:
+                            self._drain_prewrite_input()
+                        ok, _ = self._send_and_ack(
+                            cmd,
+                            deadline=blackout_deadline,
+                            real_deadline=blackout_real_deadline,
+                        )
+                        if not ok:
+                            break
+                finally:
+                    port.timeout = previous_timeout
             with self._intent_lock, self._usb_lock:
                 if connected is False:
                     if self._hint_lighting is not None:
@@ -1106,9 +1240,13 @@ class LedService:
                     if self._hint_handoff is not None:
                         self._hint_takeover_dark_ack = None
                         self._invalidate_reference_lighting()
+                    if need_blackout:
+                        self._clear_shown_guidance_locked()
+                        self._invalidate_reference_lighting()
                 self._recovery_needed = bool(self._last_guidance)
         else:
-            self._recover_guidance(reconnected=was_down)
+            self._recover_guidance(reconnected=was_disconnected)
+        self._last_polled_board_connected = connected is True
 
     def _recover_guidance(self, *, reconnected: bool = False) -> None:
         # Recovery is a fresh full frame from the current intent. Never replay
@@ -1168,7 +1306,7 @@ class LedService:
         self._link_partial_line = self._link_partial_line or bool(data)
         return b""
 
-    def _finish(self, batch, *, ok: bool, shown_at, errors: List[str]) -> None:
+    def _finish(self, batch, *, ok: bool, shown_at, errors: List[str], connected: Optional[bool] = None) -> None:
         if batch is _SENTINEL or not isinstance(batch, _Batch):
             # Not a real batch of commands (nothing was actually attempted), so
             # there is no outcome to record — leave last_errors as-is.
@@ -1210,7 +1348,12 @@ class LedService:
             if self._current_batch is batch:
                 self._current_batch = None
             self._last_errors = list(errors)
-            batch.result = {"ok": ok, "connected": self._connected, "shown_at": shown_at, "errors": errors}
+            batch.result = {
+                "ok": ok,
+                "connected": self._connected if connected is None else connected,
+                "shown_at": shown_at,
+                "errors": errors,
+            }
             if batch.event is not None:
                 batch.event.set()
 
@@ -1382,6 +1525,7 @@ class LedService:
             self._clear_shown_guidance_locked()
         self._recovery_needed = bool(self._last_guidance)
         self._board_link = None
+        self._last_polled_board_connected = False
         self._link_response_pending = False
         self._link_partial_line = False
         if self._serial is not None:

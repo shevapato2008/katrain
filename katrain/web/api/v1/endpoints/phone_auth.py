@@ -76,7 +76,7 @@ router = APIRouter(route_class=PrivatePhoneRoute)
 class PhoneChallengeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     phone: str = Field(strict=True, min_length=1, max_length=32)
-    purpose: Literal["login", "bind"]
+    purpose: Literal["login", "bind", "reset"]
     flow_id: str = Field(strict=True, min_length=22, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
 
 
@@ -113,6 +113,10 @@ class PhoneContinueRequest(PhoneLoginRequest):
 
 class PhonePasswordRequest(PhoneLoginRequest):
     new_password: str = Field(strict=True, max_length=1024)
+
+
+class PhoneResetPasswordRequest(PhoneLoginRequest):
+    new_password: str = Field(strict=True, min_length=1, max_length=1024)
 
 
 class PhoneBindRequest(PhoneLoginRequest):
@@ -266,8 +270,9 @@ async def phone_login(request: Request, response: Response, body: PhoneLoginRequ
         user = get_phone_otp_service(request).login(**body.model_dump())
     except PhoneOtpError as error:
         _raise_service_error(error)
-    access = create_access_token(data={"sub": user["username"]})
-    refresh = create_refresh_token(data={"sub": user["username"]})
+    tv = user.get("token_version", 0)
+    access = create_access_token(data={"sub": user["username"]}, token_version=tv)
+    refresh = create_refresh_token(data={"sub": user["username"]}, token_version=tv)
     _issue_loopback_sso_cookie(request, response, access)
     return {"access_token": access, "refresh_token": refresh, "token_type": "bearer"}
 
@@ -293,8 +298,9 @@ async def phone_register(request: Request, response: Response, body: PhoneRegist
         user = get_phone_otp_service(request).register(**body.model_dump())
     except PhoneOtpError as error:
         _raise_service_error(error)
-    access = create_access_token(data={"sub": user["username"]})
-    refresh = create_refresh_token(data={"sub": user["username"]})
+    tv = user.get("token_version", 0)
+    access = create_access_token(data={"sub": user["username"]}, token_version=tv)
+    refresh = create_refresh_token(data={"sub": user["username"]}, token_version=tv)
     _issue_loopback_sso_cookie(request, response, access)
     return {
         "access_token": access,
@@ -340,8 +346,9 @@ async def phone_continue(request: Request, response: Response, body: PhoneContin
         user = get_phone_otp_service(request).continue_login(**body.model_dump())
     except PhoneOtpError as error:
         _raise_service_error(error)
-    access = create_access_token(data={"sub": user["username"]})
-    refresh = create_refresh_token(data={"sub": user["username"]})
+    tv = user.get("token_version", 0)
+    access = create_access_token(data={"sub": user["username"]}, token_version=tv)
+    refresh = create_refresh_token(data={"sub": user["username"]}, token_version=tv)
     _issue_loopback_sso_cookie(request, response, access)
     return {
         "access_token": access,
@@ -349,6 +356,30 @@ async def phone_continue(request: Request, response: Response, body: PhoneContin
         "token_type": "bearer",
         "signup_grant_credits": user["signup_grant_credits"],
     }
+
+
+@router.post("/reset-password", response_model=Token)
+async def phone_reset_password(request: Request, response: Response, body: PhoneResetPasswordRequest):
+    from katrain.web.core.phone_otp import PhoneOtpError
+
+    if strict_box_sso_enabled():
+        raise HTTPException(status_code=403, detail={"code": "bind_not_allowed"})
+    remote = getattr(request.app.state, "remote_client", None)
+    if remote is not None:
+        try:
+            candidate = await remote.phone_reset_password(body.model_dump())
+        except (httpx.HTTPError, ValueError) as error:
+            _raise_remote_error(error)
+        return _install_board_login(request, response, candidate)
+    try:
+        user = get_phone_otp_service(request).reset_password(**body.model_dump())
+    except PhoneOtpError as error:
+        _raise_service_error(error)
+    tv = user.get("token_version", 0)
+    access = create_access_token(data={"sub": user["username"]}, token_version=tv)
+    refresh = create_refresh_token(data={"sub": user["username"]}, token_version=tv)
+    _issue_loopback_sso_cookie(request, response, access)
+    return {"access_token": access, "refresh_token": refresh, "token_type": "bearer"}
 
 
 @router.post("/password", status_code=204)

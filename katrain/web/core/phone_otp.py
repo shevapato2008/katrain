@@ -153,7 +153,7 @@ class PhoneOtpService:
         except (ValueError, TypeError):
             raise PhoneOtpError("invalid_phone", 400) from None
         flow_digest = self._flow_digest(flow_id)
-        if purpose not in {"login", "bind"} or (purpose == "login" and actor_id is not None):
+        if purpose not in {"login", "bind", "reset"} or (purpose in {"login", "reset"} and actor_id is not None):
             raise PhoneOtpError("challenge_invalid", 400)
         try:
             peer = str(ipaddress.ip_address(client_ip))
@@ -285,6 +285,7 @@ class PhoneOtpService:
                 "is_admin",
                 "avatar_url",
                 "created_at",
+                "token_version",
             )
         }
 
@@ -697,6 +698,71 @@ class PhoneOtpService:
             if self._constraint(integrity_error) in {"uq_phone_identity_phone", "uq_phone_identity_user"}:
                 raise PhoneOtpError("phone_in_use", 409) from None
             raise
+        if error:
+            raise error
+        return result
+
+    @staticmethod
+    def _is_eligible_reset_user(user) -> bool:
+        if user is None or user.is_admin:
+            return False
+        username = (user.username or "").strip().lower()
+        if username in {"guest", "admin"} or username.startswith("admin:"):
+            return False
+        if user.hashed_password == "SHADOW_USER_NO_LOCAL_AUTH":
+            return False
+        return True
+
+    def reset_password(self, *, challenge_id, code, flow_id, new_password):
+        self._ensure_available()
+        try:
+            validate_signup_password(new_password)
+        except (ValueError, TypeError, AttributeError):
+            raise PhoneOtpError("invalid_password", 400) from None
+        flow_digest = self._flow_digest(flow_id)
+        # Phase 1: verify proof and eligibility without holding locks across bcrypt.
+        # _proof_error runs before checking PhoneIdentity/account eligibility so wrong
+        # OTP attempts always commit error_count/blocked_until.
+        error = None
+        with self.session_factory() as db, db.begin():
+            now = _now()
+            state, challenge = self._locked_challenge(db, challenge_id, flow_digest, now, purpose="reset", actor_id=None)
+            error = self._proof_error(state, challenge, code, flow_digest, now)
+            if error is None:
+                user = self._phone_user(db, challenge.phone_e164)
+                now = _now()
+                if _utc(challenge.expires_at) <= now:
+                    raise PhoneOtpError("challenge_expired", 400)
+                if not self._is_eligible_reset_user(user):
+                    error = PhoneOtpError("challenge_invalid", 400)
+        if error:
+            raise error
+        password_hash = get_password_hash(new_password)
+        # Phase 2: re-lock phone -> challenge -> user, recheck proof, expiry, and
+        # eligibility, then atomically rotate password, bump token_version, and consume.
+        error = None
+        result = None
+        with self.session_factory() as db, db.begin():
+            now = _now()
+            state, challenge = self._locked_challenge(db, challenge_id, flow_digest, now, purpose="reset", actor_id=None)
+            error = self._proof_error(state, challenge, code, flow_digest, now)
+            if error is None:
+                user = self._phone_user(db, challenge.phone_e164)
+                now = _now()
+                if _utc(challenge.expires_at) <= now:
+                    raise PhoneOtpError("challenge_expired", 400)
+                if not self._is_eligible_reset_user(user):
+                    error = PhoneOtpError("challenge_invalid", 400)
+                else:
+                    user.hashed_password = password_hash
+                    user.token_version = int(user.token_version or 0) + 1
+                    challenge.state = "consumed"
+                    challenge.consumed_at = now
+                    db.flush()
+                    if _utc(challenge.expires_at) <= _now():
+                        raise PhoneOtpError("challenge_expired", 400)
+                    db.refresh(user)
+                    result = self._public_user(user)
         if error:
             raise error
         return result

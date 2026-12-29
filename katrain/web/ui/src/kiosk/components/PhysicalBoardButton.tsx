@@ -1,5 +1,5 @@
 import { useLocation, useNavigate } from 'react-router-dom';
-import { cacheSgf } from '../../api/baipuApi';
+import { cacheKifuMeta, cacheSgf, type BaipuKifuMeta } from '../../api/baipuApi';
 import { useTranslation } from '../../hooks/useTranslation';
 import { backToState } from '../hooks/useBackTo';
 import { useAuth } from '../../context/AuthContext';
@@ -11,10 +11,11 @@ interface Props {
   name: string;
   sgf: string | null | undefined;
   boardSize: number;
+  kifuMeta?: BaipuKifuMeta;
 }
 
 /** Reports enter the existing camera/LED replay session with their complete SGF. */
-export default function PhysicalBoardButton({ source, name, sgf, boardSize }: Props) {
+export default function PhysicalBoardButton({ source, name, sgf, boardSize, kifuMeta }: Props) {
   const navigate = useNavigate();
   const location = useLocation();
   const { t } = useTranslation();
@@ -29,9 +30,18 @@ export default function PhysicalBoardButton({ source, name, sgf, boardSize }: Pr
         : t('kifu:need_sgf', '这一局还没读到谱') : undefined}
       onClick={() => {
         if (disabled || !sgf) return;
-        cacheSgf(source, name, sgf, kioskActivityStorage(identityKey, isGuest));
+        const store = kioskActivityStorage(identityKey, isGuest);
+        cacheSgf(source, name, sgf, store);
+        if (kifuMeta) cacheKifuMeta(source, kifuMeta, store);
         navigate(`/kiosk/baipu/session/${encodeURIComponent(source)}`, {
-          state: { ...backToState(location), sgf, name, baipuIdentity, backLabel: t('report:back_report', '报告') },
+          state: {
+            ...backToState(location),
+            sgf,
+            name,
+            baipuIdentity,
+            backLabel: t('report:back_report', '报告'),
+            ...(kifuMeta ? { kifuMeta } : {}),
+          },
         });
       }}
     ><PhysicalBoardIcon />{t('report:physical_board_short', '实体盘')}</button>

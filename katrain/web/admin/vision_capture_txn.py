@@ -475,7 +475,8 @@ class VisionCaptureCoordinator:
                 raise VisionCaptureError(409, "Capture must follow SGF placement order")
             if camera is None or not camera.is_connected():
                 raise VisionCaptureError(409, "Camera is not connected")
-            if mode == "led4" and (led is None or not led.is_connected()):
+            board_fn = getattr(led, "is_board_connected", None)
+            if mode == "led4" and (led is None or not led.is_connected() or (callable(board_fn) and board_fn() is False)):
                 raise VisionCaptureError(409, "Connected LED service is required")
             try:
                 # Query the current frame sequence before establishing the confirmation

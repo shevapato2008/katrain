@@ -26,7 +26,7 @@ const errorMessages: Record<string, [string, string]> = {
   phone_in_use: ['auth:continue_phone_in_use', 'This account is linked to another phone. Sign in to the original account to manage its phone.'],
   bind_reauth_failed: ['auth:continue_password_incorrect', 'The original account password is incorrect. Try again.'],
   bind_reauth_locked: ['auth:continue_password_locked', 'Too many password attempts. Try again in {seconds} seconds.'],
-  invalid_password: ['auth:new_password_invalid', '密码至少15个字符'],
+  invalid_password: ['auth:new_password_invalid', '密码至少6位，且需同时包含字母和数字'],
   password_too_long: ['auth:password_too_long', '密码过长，请缩短'],
 };
 export type PhoneFormMode = 'login' | 'register' | 'name' | 'complete';
@@ -184,7 +184,10 @@ export default function PhoneOtpForm({ onSuccess, initialMode = 'login', onModeC
       <div className="named-auth-fields">
         {mode !== 'login' && <>
           <AuthField autoFocus label={completing ? t('auth:username', '用户名') : t('auth:public_username', '用户名（昵称）')} placeholder={completing ? t('auth:continue_username_placeholder', 'Choose a unique public username') : t('auth:public_username_placeholder', '设置公开用户名')} autoComplete="username" value={username} onChange={e => { retireRequest(); setUsername(e.target.value); setPassword(''); setPasswordRequired(false); setLockAt(0); setError(''); }} error={fieldError('invalid_public_username', 'reserved_public_username', 'public_username_taken')} />
-          {mode === 'register' && <AuthField label={t('auth:password', '密码')} placeholder={t('auth:new_password_placeholder', '设置登录密码')} type="password" autoComplete="new-password" value={password} onChange={e => { setPassword(e.target.value); setError(''); }} error={fieldError('invalid_password', 'password_too_long')} />}
+          {mode === 'register' && <>
+            <AuthField label={t('auth:password', '密码')} placeholder={t('auth:new_password_placeholder', '设置登录密码')} type="password" autoComplete="new-password" value={password} onChange={e => { setPassword(e.target.value); setError(''); }} error={fieldError('invalid_password', 'password_too_long')} />
+            <p className="named-auth-context">{t('auth:new_password_hint', '至少6位，且同时包含字母和数字')}</p>
+          </>}
           {completing && !passwordRequired && <p className="named-auth-context">{t('auth:continue_public_name_hint', 'Your unique username will be public.')}</p>}
           {completing && passwordRequired && <>
             <p className="named-auth-context named-auth-existing-hint">{t('auth:continue_password_required', 'This username exists. Verify the original account password.')}</p>

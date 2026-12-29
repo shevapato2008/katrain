@@ -6,10 +6,12 @@ See design.md Sections 4.5.2–4.5.6 for the full state machine and retry logic.
 import asyncio
 import logging
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import Optional
 
 from sqlalchemy.orm import Session
 
+from katrain.web.core.db import run_sync_db
 from katrain.web.core.models_db import SyncQueueEntry
 from katrain.web.core.remote_client import RemoteAPIClient, user_game_write_refusal_code
 
@@ -92,76 +94,129 @@ class SyncWorker:
             return synced
 
     async def _process_queue(self) -> int:
-        synced = 0
-        db: Session = self._session_factory()
-        try:
-            now = datetime.utcnow()
-            items = (
-                db.query(SyncQueueEntry)
-                .filter(
-                    SyncQueueEntry.status == "pending",
-                    (SyncQueueEntry.next_retry_at.is_(None)) | (SyncQueueEntry.next_retry_at <= now),
+        def _load_due_items() -> list[SimpleNamespace]:
+            db: Session = self._session_factory()
+            try:
+                now = datetime.utcnow()
+                rows = (
+                    db.query(SyncQueueEntry)
+                    .filter(
+                        SyncQueueEntry.status == "pending",
+                        (SyncQueueEntry.next_retry_at.is_(None)) | (SyncQueueEntry.next_retry_at <= now),
+                    )
+                    .order_by(SyncQueueEntry.created_at)
+                    .all()
                 )
-                .order_by(SyncQueueEntry.created_at)
-                .all()
-            )
+                return [
+                    SimpleNamespace(
+                        id=row.id,
+                        operation=row.operation,
+                        endpoint=row.endpoint,
+                        method=row.method,
+                        payload=row.payload,
+                        user_id=row.user_id,
+                        idempotency_key=row.idempotency_key,
+                        last_http_status=row.last_http_status,
+                        retry_count=row.retry_count,
+                        max_retries=row.max_retries,
+                    )
+                    for row in rows
+                ]
+            finally:
+                db.close()
 
-            blocked_users: set = set()
-            for item in items:
-                if self._remote_client.auth_required:
-                    logger.warning("Auth required — pausing sync queue")
-                    break
-
-                if item.operation in ORDERED_OPERATIONS:
-                    if item.user_id in blocked_users:
-                        # An earlier item for this user has not landed. Sending this one
-                        # now would apply their games out of order.
-                        continue
-                    if not self._may_send_for(item):
-                        blocked_users.add(item.user_id)
-                        continue
-                elif item.operation in OWNER_BOUND_OPERATIONS:
-                    bound = getattr(self._remote_client, "bound_user_id", None)
-                    if bound is not None and item.user_id is not None and str(bound) != str(item.user_id):
-                        logger.info(
-                            "Holding %s [%s]: queued for user %s, cloud session is user %s",
-                            item.operation,
-                            item.idempotency_key[:8],
-                            item.user_id,
-                            bound,
-                        )
-                        continue
-
-                item.status = "in_progress"
-                item.locked_at = datetime.utcnow()
+        def _claim_item(item_id: int) -> bool:
+            db: Session = self._session_factory()
+            try:
+                row = db.query(SyncQueueEntry).filter(SyncQueueEntry.id == item_id).one_or_none()
+                if row is None or row.status != "pending":
+                    return False
+                row.status = "in_progress"
+                row.locked_at = datetime.utcnow()
                 db.commit()
+                return True
+            finally:
+                db.close()
 
-                try:
-                    outcome = await self._execute_item(item)
-                    if outcome == "owner_changed":
-                        item.status = "pending"
-                        item.locked_at = None
-                        db.commit()
-                        continue
-                    item.status = "completed"
-                    item.synced_at = datetime.utcnow()
-                    db.commit()
-                    synced += 1
-                    logger.info(f"Synced: {item.operation} [{item.idempotency_key[:8]}]")
-                except RetryableError as e:
-                    self._schedule_retry(item, str(e))
-                    db.commit()
-                    if item.operation in ORDERED_OPERATIONS:
-                        blocked_users.add(item.user_id)
-                except PermanentError as e:
-                    item.status = "failed"
-                    item.last_error = str(e)
-                    db.commit()
-                    logger.warning(f"Permanent failure: {item.operation} [{item.idempotency_key[:8]}]: {e}")
-                    if item.operation in ORDERED_OPERATIONS:
-                        blocked_users.add(item.user_id)
-        finally:
-            db.close()
+        def _finalize_item(item_id: int, status_code, status_outcome: str, error_msg: str | None = None) -> None:
+            db: Session = self._session_factory()
+            try:
+                row = db.query(SyncQueueEntry).filter(SyncQueueEntry.id == item_id).one_or_none()
+                if row is None:
+                    return
+                row.last_http_status = status_code
+                if status_outcome == "owner_changed":
+                    row.status = "pending"
+                    row.locked_at = None
+                elif status_outcome == "completed":
+                    row.status = "completed"
+                    row.synced_at = datetime.utcnow()
+                elif status_outcome == "retry":
+                    self._schedule_retry(row, error_msg or "")
+                elif status_outcome == "failed":
+                    row.status = "failed"
+                    row.last_error = error_msg
+                db.commit()
+            finally:
+                db.close()
+
+        synced = 0
+        items = await run_sync_db(_load_due_items, target=self._session_factory)
+        blocked_users: set = set()
+        for item in items:
+            if self._remote_client.auth_required:
+                logger.warning("Auth required — pausing sync queue")
+                break
+
+            if item.operation in ORDERED_OPERATIONS:
+                if item.user_id in blocked_users:
+                    # An earlier item for this user has not landed. Sending this one
+                    # now would apply their games out of order.
+                    continue
+                if not self._may_send_for(item):
+                    blocked_users.add(item.user_id)
+                    continue
+            elif item.operation in OWNER_BOUND_OPERATIONS:
+                bound = getattr(self._remote_client, "bound_user_id", None)
+                if bound is not None and item.user_id is not None and str(bound) != str(item.user_id):
+                    logger.info(
+                        "Holding %s [%s]: queued for user %s, cloud session is user %s",
+                        item.operation,
+                        item.idempotency_key[:8],
+                        item.user_id,
+                        bound,
+                    )
+                    continue
+
+            claimed = await run_sync_db(_claim_item, item.id, target=self._session_factory)
+            if not claimed:
+                continue
+
+            try:
+                outcome = await self._execute_item(item)
+                if outcome == "owner_changed":
+                    await run_sync_db(
+                        _finalize_item, item.id, item.last_http_status, "owner_changed", target=self._session_factory
+                    )
+                    continue
+                await run_sync_db(
+                    _finalize_item, item.id, item.last_http_status, "completed", target=self._session_factory
+                )
+                synced += 1
+                logger.info(f"Synced: {item.operation} [{item.idempotency_key[:8]}]")
+            except RetryableError as e:
+                await run_sync_db(
+                    _finalize_item, item.id, item.last_http_status, "retry", str(e), target=self._session_factory
+                )
+                if item.operation in ORDERED_OPERATIONS:
+                    blocked_users.add(item.user_id)
+            except PermanentError as e:
+                await run_sync_db(
+                    _finalize_item, item.id, item.last_http_status, "failed", str(e), target=self._session_factory
+                )
+                logger.warning(f"Permanent failure: {item.operation} [{item.idempotency_key[:8]}]: {e}")
+                if item.operation in ORDERED_OPERATIONS:
+                    blocked_users.add(item.user_id)
 
         if synced:
             logger.info(f"Sync complete: {synced} items synced")
@@ -183,7 +238,7 @@ class SyncWorker:
                     return "owner_changed"
 
             if 200 <= resp.status_code < 300:
-                self._absorb_response(item, resp)
+                await self._absorb_response_async(item, resp)
                 return  # Success
             elif resp.status_code == 409:
                 if item.operation == "create_user_game":
@@ -194,10 +249,12 @@ class SyncWorker:
                     try:
                         body = resp.json()
                         lifecycle = body.get("lifecycle", body) if isinstance(body, dict) else None
-                        if isinstance(lifecycle, dict) and lifecycle.get("state") == "settled" and isinstance(
-                            lifecycle.get("receipt"), dict
+                        if (
+                            isinstance(lifecycle, dict)
+                            and lifecycle.get("state") == "settled"
+                            and isinstance(lifecycle.get("receipt"), dict)
                         ):
-                            self._absorb_response(item, resp)
+                            await self._absorb_response_async(item, resp)
                             return
                     except Exception:
                         pass
@@ -214,6 +271,34 @@ class SyncWorker:
         except Exception as e:
             raise RetryableError(f"Network error: {e}")
 
+    def _parse_absorb_payload(self, item: SyncQueueEntry, resp):
+        if item.operation != "settle_ai_ladder_ranked" or self._ai_ladder_repo is None:
+            return None
+        body = resp.json()
+        if isinstance(body, dict) and isinstance(body.get("counted"), bool):
+            self._receipts[item.idempotency_key] = {"counted": body["counted"], "reason": body.get("reason")}
+            if len(self._receipts) > 16:
+                self._receipts.pop(next(iter(self._receipts)))
+        profile = body.get("profile") if isinstance(body, dict) else None
+        if not profile or item.user_id is None:
+            return None
+        return profile
+
+    async def _absorb_response_async(self, item: SyncQueueEntry, resp) -> None:
+        try:
+            profile = self._parse_absorb_payload(item, resp)
+            if profile is None:
+                return
+            if await run_sync_db(
+                self._ai_ladder_repo.adopt_remote_profile,
+                int(item.user_id),
+                profile,
+                target=self._ai_ladder_repo,
+            ):
+                logger.info(f"Adopted cloud AI ladder profile for user {item.user_id}")
+        except Exception as e:
+            logger.warning(f"Could not apply sync response for {item.operation}: {e}")
+
     def _absorb_response(self, item: SyncQueueEntry, resp) -> None:
         """Take back what the server decided, where the server is the one who decides.
 
@@ -221,19 +306,9 @@ class SyncWorker:
         against every device's games, so its profile supersedes the local one. A reply
         we cannot parse is not a reason to fail an item that the server accepted.
         """
-        if item.operation != "settle_ai_ladder_ranked" or self._ai_ladder_repo is None:
-            return
         try:
-            body = resp.json()
-            if isinstance(body, dict) and isinstance(body.get("counted"), bool):
-                # 云端对这一局的裁决,只此一份 —— 屏上那句「本局已计入 / 不计入升降级:…」
-                # 就靠它。留在内存里:它只在送达之后那几秒有人问,而那几秒进程一定还活着;
-                # 进程没了的话这一局早就不挡着新局,面板本来就不在了。
-                self._receipts[item.idempotency_key] = {"counted": body["counted"], "reason": body.get("reason")}
-                if len(self._receipts) > 16:
-                    self._receipts.pop(next(iter(self._receipts)))
-            profile = body.get("profile") if isinstance(body, dict) else None
-            if not profile or item.user_id is None:
+            profile = self._parse_absorb_payload(item, resp)
+            if profile is None:
                 return
             if self._ai_ladder_repo.adopt_remote_profile(int(item.user_id), profile):
                 logger.info(f"Adopted cloud AI ladder profile for user {item.user_id}")

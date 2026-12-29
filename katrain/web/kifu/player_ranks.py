@@ -1013,7 +1013,10 @@ def lookup_album_rank_snapshots(conn, album_ids):
         row["id"]: row
         for row in result.values()
         if isinstance(row["snapshot"], dict)
-        and row["snapshot"].get("version") in {SOURCE_SNAPSHOT_VERSION, "kifu-rank-snapshot-v3"}
+        and (
+            row["snapshot"].get("version") in {SOURCE_SNAPSHOT_VERSION, "kifu-rank-snapshot-v3"}
+            or row["snapshot"].get("policy_version") == "source-dated-rank-as-of-v1"
+        )
     }
     if source_rows:
         # Existing native v1 pages retain their original proof-free read path.

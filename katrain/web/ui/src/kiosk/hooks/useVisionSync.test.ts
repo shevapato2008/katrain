@@ -109,3 +109,37 @@ describe('same-session game replacement', () => {
     expect(onBound).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('control frame filtering', () => {
+  class MockSocket {
+    static latest: MockSocket | null = null;
+    onopen: (() => void) | null = null;
+    onclose: (() => void) | null = null;
+    onmessage: ((event: { data: string }) => void) | null = null;
+    onerror = null;
+    close() {}
+    constructor() { MockSocket.latest = this; }
+  }
+
+  beforeEach(() => {
+    MockSocket.latest = null;
+    vi.stubGlobal('WebSocket', MockSocket);
+    vi.spyOn(API, 'visionBind').mockResolvedValue(undefined);
+    vi.spyOn(API, 'visionUnbind').mockResolvedValue(undefined);
+  });
+  afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+  it('does not append vision_status or pong to syncEvents and preserves syncEvents identity', async () => {
+    const { result } = renderHook(() => useVisionSync(null));
+    await act(async () => {});
+    const eventsBefore = result.current.syncEvents;
+
+    act(() => {
+      MockSocket.latest?.onmessage?.({ data: JSON.stringify({ type: 'vision_status', data: { pose_locked: true } }) });
+      MockSocket.latest?.onmessage?.({ data: JSON.stringify({ type: 'pong' }) });
+    });
+
+    expect(result.current.syncEvents).toBe(eventsBefore);
+    expect(result.current.latestEvent).toBeNull();
+  });
+});

@@ -1,5 +1,6 @@
-import { createContext, useContext, useState, useEffect, useCallback, type ReactNode } from 'react';
+import { createContext, useContext, useState, useEffect, useCallback, useMemo, type ReactNode } from 'react';
 import { API, type VisionReferenceStatus, type VisionStatusResponse } from '../../api';
+import { deepEqual } from './deepEqual';
 
 export interface VisionStatus {
   enabled: boolean;
@@ -68,12 +69,12 @@ export const VisionProvider = ({ children }: { children: ReactNode }) => {
     try {
       const response = await API.visionStatus();
       const next = mapResponse(response);
-      setVisionStatus(next);
+      setVisionStatus((previous) => (deepEqual(previous, next) ? previous : next));
       setLoaded(true);
       return next;
     } catch (err) {
       console.error('Failed to fetch vision status', err);
-      setVisionStatus((previous) => ({ ...previous, ledConnected: null }));
+      setVisionStatus((previous) => (previous.ledConnected === null ? previous : { ...previous, ledConnected: null }));
       return null;
     }
   }, []);
@@ -85,8 +86,13 @@ export const VisionProvider = ({ children }: { children: ReactNode }) => {
     return () => clearInterval(interval);
   }, [refreshStatus]);
 
+  const value = useMemo<VisionContextType>(
+    () => ({ visionStatus, loaded, isVisionEnabled: visionStatus.enabled, refreshStatus }),
+    [visionStatus, loaded, refreshStatus],
+  );
+
   return (
-    <VisionContext.Provider value={{ visionStatus, loaded, isVisionEnabled: visionStatus.enabled, refreshStatus }}>
+    <VisionContext.Provider value={value}>
       {children}
     </VisionContext.Provider>
   );

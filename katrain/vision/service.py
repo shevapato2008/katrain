@@ -111,6 +111,7 @@ class VisionService:
         self.recovery_gate = recovery_gate
         self._usb_requested = False
         self._usb_recovery_callback = None
+        self._event_notify: Callable[[], None] | None = None
 
     @property
     def usb_business_blocked(self) -> bool:
@@ -119,6 +120,13 @@ class VisionService:
     def set_usb_recovery_callback(self, callback) -> None:
         """Install the board loop's bounded WS queue retirement callback."""
         self._usb_recovery_callback = callback
+
+    def set_event_notify(self, callback: Callable[[], None] | None) -> None:
+        """Store and forward a worker event wakeup callback (no-op on subprocess worker)."""
+        self._event_notify = callback
+        fn = getattr(self._worker, "set_event_notify", None)
+        if callable(fn):
+            fn(callback)
 
     def begin_usb_recovery(self, timeout=2.0) -> bool:
         begin = getattr(self._worker, "begin_usb_recovery", None)
@@ -182,6 +190,10 @@ class VisionService:
 
             self._worker = VisionWorkerProcess(worker_config)
 
+        if self._event_notify is not None:
+            fn = getattr(self._worker, "set_event_notify", None)
+            if callable(fn):
+                fn(self._event_notify)
         self._worker.start()
         logger.info("VisionService started (mode=%s)", self._config.process_mode)
 
@@ -605,6 +617,7 @@ class VisionService:
                             "worker_generation": self._worker_generation,
                             "mode_generation": self._local_mode_generation,
                             "preserve_reference": preserve,
+                            "authority_versioned": session is not None,
                             "reference_candidate_enabled": self._reference_candidate_enabled
                             and not self._local_confirmation_mode,
                         },
@@ -853,6 +866,30 @@ class VisionService:
         if self._worker:
             self._worker.send_command(WorkerCommand(action=CommandType.SET_MOVE_ARMED, data={"armed": armed}))
 
+    def apply_monitor_step(
+        self,
+        *,
+        monitor: bool | None = None,
+        paused: bool | None = None,
+        armed: bool | None = None,
+        expected_board: np.ndarray | None = None,
+        setup_target: np.ndarray | None = None,
+        setup_id: str | None = None,
+    ) -> None:
+        """Apply monitor-mode state/board transitions cleanly in deterministic worker FIFO order."""
+        if monitor is not None:
+            self.set_monitor(monitor)
+        if paused is not None:
+            self.set_paused(paused)
+        if armed is False or (armed is True and (expected_board is not None or setup_target is not None)):
+            self.set_move_armed(False)
+        if setup_target is not None:
+            self.enter_setup_mode(setup_target, **({"setup_id": setup_id} if setup_id is not None else {}))
+        if expected_board is not None:
+            self.set_expected_board(expected_board)
+        if armed is True:
+            self.set_move_armed(True)
+
     def set_game_over(self, ended: bool, *, source=None) -> None:
         """Retire only this binding's processing demand, not the shared camera."""
         with self._metadata_lock:
@@ -1039,6 +1076,7 @@ class VisionService:
                 "camera_frame_seq": 0,
                 "camera_frame_ts": 0.0,
                 "frame_usable": False,
+                "frame_unusable_reason": "",
                 "binding_epoch": self._binding_epoch,
                 "expected_revision": self._expected_revision,
                 "expected_node_id": None,
@@ -1054,6 +1092,7 @@ class VisionService:
             "camera_frame_seq": int(getattr(status, "camera_frame_seq", 0)),
             "camera_frame_ts": float(getattr(status, "camera_frame_ts", 0.0)),
             "frame_usable": bool(getattr(status, "frame_usable", False)),
+            "frame_unusable_reason": str(getattr(status, "frame_unusable_reason", "") or ""),
             "binding_epoch": self._binding_epoch,
             "expected_revision": self._expected_revision,
             "expected_node_id": getattr(status, "expected_node_id", None),

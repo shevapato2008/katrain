@@ -224,7 +224,9 @@ def test_hourly_es_failure_recovers_original_pending_and_child_scope(tmp_path, m
     es.fail_bulk = True
     with pytest.raises(search_sync.SearchIndexPending):
         publish(engine, second)
-    pending = deepcopy(es.state["operation_ref"])
+    blue = es.blue_state()
+    assert blue is not None
+    pending = deepcopy(blue["operation_ref"])
     with engine.connect() as conn:
         artifact = conn.scalar(
             select(KifuNameBatch.reviewed_artifact).where(
@@ -232,12 +234,15 @@ def test_hourly_es_failure_recovers_original_pending_and_child_scope(tmp_path, m
             )
         )
     receipt2 = deepcopy(artifact["receipt"])
-    assert es.state["status"] == "pending"
-    assert es.state["operation_ref"] == pending
+    assert es.state["status"] == "ready"
+    assert es.resolve_index() == "kifu-search-test-1"
+    assert blue["status"] == "pending"
+    assert blue["operation_ref"] == pending
     assert scopes[-1] >= {receipt1["games"][0]["album_id"], receipt2["games"][0]["album_id"]}
     es.fail_bulk = False
     assert publish(engine, second) == receipt2
     assert es.state["status"] == "ready"
+    assert es.resolve_index() != "kifu-search-test-1"
     assert publish(engine, first) == receipt1
 
 

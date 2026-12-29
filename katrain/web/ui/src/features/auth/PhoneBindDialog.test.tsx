@@ -36,19 +36,29 @@ describe('PhoneBindDialog', () => {
     expect(await screen.findByText(expected)).toBeInTheDocument();
   });
   it('binds the verified phone to the captured account, clears secrets and displays only the server mask', async () => {
-    const onBound = vi.fn(); render(<PhoneBindDialog open onClose={() => {}} onBound={onBound} />);
-    await getCode();
-    const request = vi.mocked(API.createPhoneBindChallenge).mock.calls[0][0];
-    expect(request).toMatchObject({ phone: '13800138000', purpose: 'bind' });
-    expect(request.flow_id).toMatch(/^[a-f0-9]{32}$/);
-    expect(API.createPhoneBindChallenge).toHaveBeenCalledWith(request, 'token-a', expect.any(AbortSignal));
-    fireEvent.click(screen.getByRole('button', { name: '确认绑定' }));
-    expect(await screen.findByText('手机号绑定成功')).toBeInTheDocument();
-    expect(API.phoneBind).toHaveBeenCalledWith({ challenge_id: 'bind-challenge', code: '123456', flow_id: request.flow_id, current_password: 'private-current-password' }, 'token-a', expect.any(AbortSignal));
-    expect(screen.getByText('138****8000')).toBeInTheDocument();
-    expect(screen.queryByLabelText('当前账号密码')).not.toBeInTheDocument();
-    expect(onBound).toHaveBeenCalledWith({ bound: true, masked_phone: '138****8000' });
-    expect(screen.queryByText(/50/)).not.toBeInTheDocument();
+    const onBound = vi.fn();
+    const events: CustomEvent[] = [];
+    const listener = (event: Event) => events.push(event as CustomEvent);
+    window.addEventListener('smartbox:phone-bound', listener);
+    try {
+      render(<PhoneBindDialog open onClose={() => {}} onBound={onBound} />);
+      await getCode();
+      const request = vi.mocked(API.createPhoneBindChallenge).mock.calls[0][0];
+      expect(request).toMatchObject({ phone: '13800138000', purpose: 'bind' });
+      expect(request.flow_id).toMatch(/^[a-f0-9]{32}$/);
+      expect(API.createPhoneBindChallenge).toHaveBeenCalledWith(request, 'token-a', expect.any(AbortSignal));
+      fireEvent.click(screen.getByRole('button', { name: '确认绑定' }));
+      expect(await screen.findByText('手机号绑定成功')).toBeInTheDocument();
+      expect(API.phoneBind).toHaveBeenCalledWith({ challenge_id: 'bind-challenge', code: '123456', flow_id: request.flow_id, current_password: 'private-current-password' }, 'token-a', expect.any(AbortSignal));
+      expect(screen.getByText('138****8000')).toBeInTheDocument();
+      expect(screen.queryByLabelText('当前账号密码')).not.toBeInTheDocument();
+      expect(onBound).toHaveBeenCalledWith({ bound: true, masked_phone: '138****8000' });
+      expect(events).toHaveLength(1);
+      expect(events[0].detail).toEqual({ identityKey: 'account-a', masked_phone: '138****8000' });
+      expect(screen.queryByText(/50/)).not.toBeInTheDocument();
+    } finally {
+      window.removeEventListener('smartbox:phone-bound', listener);
+    }
   });
   it('shows an already bound mask without editable binding controls', async () => {
     vi.mocked(API.phoneStatus).mockResolvedValue({ bound: true, masked_phone: '139****9000' });

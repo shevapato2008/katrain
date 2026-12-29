@@ -923,17 +923,17 @@
     "ua": "Обліковий запис"
   },
   "auth:new_password_invalid": {
-    "en": "Password must be at least 15 characters",
-    "cn": "密码至少15个字符",
-    "tw": "密碼至少15個字元",
-    "jp": "パスワードは15文字以上で入力してください",
-    "ko": "비밀번호는 15자 이상이어야 합니다",
-    "de": "Das Passwort muss mindestens 15 Zeichen lang sein",
-    "es": "La contraseña debe tener al menos 15 caracteres",
-    "fr": "Le mot de passe doit comporter au moins 15 caractères",
-    "ru": "Пароль должен содержать не менее 15 символов",
-    "tr": "Parola en az 15 karakter olmalıdır",
-    "ua": "Пароль має містити щонайменше 15 символів"
+    "en": "Password must be at least 6 characters with a letter and a number",
+    "cn": "密码至少6位，且需同时包含字母和数字",
+    "tw": "密碼至少6位，且需同時包含字母和數字",
+    "jp": "パスワードは英字と数字を含む6文字以上で入力してください",
+    "ko": "비밀번호는 영문자와 숫자를 포함해 6자 이상이어야 합니다",
+    "de": "Das Passwort muss mindestens 6 Zeichen sowie Buchstaben und Zahlen enthalten",
+    "es": "La contraseña debe tener al menos 6 caracteres e incluir una letra y un número",
+    "fr": "Le mot de passe doit comporter au moins 6 caractères avec une lettre et un chiffre",
+    "ru": "Пароль должен содержать не менее 6 символов, включая букву и цифру",
+    "tr": "Parola en az 6 karakter olmalı ve harf ile rakam içermelidir",
+    "ua": "Пароль має містити щонайменше 6 символів, зокрема літеру та цифру"
   },
   "auth:password_too_long": {
     "en": "Password is too long. Shorten it",
@@ -986,5 +986,89 @@
     "ru": "Номер привязан. Начислено {points} баллов",
     "tr": "Telefon bağlandı. {points} puan eklendi",
     "ua": "Номер прив’язано. Нараховано {points} балів"
+  },
+  "auth:new_password_hint": {
+    "en": "At least 6 characters, including a letter and a number",
+    "cn": "至少6位，且同时包含字母和数字",
+    "tw": "至少6位，且同時包含字母和數字",
+    "jp": "英字と数字を含む6文字以上",
+    "ko": "영문자와 숫자를 포함해 6자 이상"
+  },
+  "auth:forgot_password": {
+    "en": "Forgot password?",
+    "cn": "忘记密码？",
+    "tw": "忘記密碼？",
+    "jp": "パスワードをお忘れですか？",
+    "ko": "비밀번호를 잊으셨나요?"
+  },
+  "auth:reset_title": {
+    "en": "Reset password",
+    "cn": "重置密码",
+    "tw": "重設密碼",
+    "jp": "パスワードをリセット",
+    "ko": "비밀번호 재설정"
+  },
+  "auth:reset_challenge_invalid": {
+    "en": "Invalid verification code or this phone cannot reset a password. Request a new code.",
+    "cn": "验证码无效或该手机号暂不支持重置，请重新获取",
+    "tw": "驗證碼無效或此手機號碼暫不支援重設，請重新取得",
+    "jp": "認証コードが無効か、この番号ではパスワードをリセットできません。再取得してください",
+    "ko": "인증번호가 유효하지 않거나 이 번호로는 비밀번호를 재설정할 수 없습니다. 다시 요청하세요"
+  },
+  "auth:reset_submit": {
+    "en": "Reset password & sign in",
+    "cn": "重置密码并登录",
+    "tw": "重設密碼並登入",
+    "jp": "パスワードをリセットしてログイン",
+    "ko": "비밀번호 재설정 후 로그인"
+  },
+  "auth:reset_submitting": {
+    "en": "Resetting…",
+    "cn": "重置中…",
+    "tw": "重設中…",
+    "jp": "リセット中…",
+    "ko": "재설정 중…"
+  },
+  "auth:reset_success": {
+    "en": "Password reset and signed in",
+    "cn": "密码已重置并登录",
+    "tw": "密碼已重設並登入",
+    "jp": "パスワードをリセットしてログインしました",
+    "ko": "비밀번호가 재설정되어 로그인되었습니다"
+  },
+  "auth:reset_back_login": {
+    "en": "Back to sign in",
+    "cn": "返回登录",
+    "tw": "返回登入",
+    "jp": "ログインに戻る",
+    "ko": "로그인으로 돌아가기"
+  },
+  "auth:bind_banner_label": {
+    "en": "Phone binding notice",
+    "cn": "手机号绑定提示",
+    "tw": "手機號碼綁定提示",
+    "jp": "電話番号連携のお知らせ",
+    "ko": "휴대폰 번호 연결 안내"
+  },
+  "auth:bind_banner_text": {
+    "en": "Bind your phone for SMS sign-in and password recovery. Get 20 points on first verification.",
+    "cn": "绑定手机号，支持短信登录与找回密码，首次验证送20积分",
+    "tw": "綁定手機號碼，支援簡訊登入與找回密碼，首次驗證送20積分",
+    "jp": "電話番号を連携するとSMSログインとパスワード再設定が使えます。初回認証で20ポイント",
+    "ko": "휴대폰 번호를 연결하면 문자 로그인과 비밀번호 찾기를 이용할 수 있으며 첫 인증 시 20포인트를 드립니다"
+  },
+  "auth:bind_banner_cta": {
+    "en": "Bind now",
+    "cn": "立即绑定",
+    "tw": "立即綁定",
+    "jp": "今すぐ連携",
+    "ko": "지금 연결"
+  },
+  "auth:bind_banner_dismiss": {
+    "en": "Not now",
+    "cn": "暂不",
+    "tw": "暫不",
+    "jp": "あとで",
+    "ko": "나중에"
   }
 }

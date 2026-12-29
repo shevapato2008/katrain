@@ -1008,3 +1008,44 @@ def test_type_c_owned_ticket_rejects_malformed_link_during_rebuild(tmp_path, sta
     t.advance(600)
     r.tick()
     assert len(a.operations) == 1 and json.loads(p.read_text())["latched"]
+
+
+def test_mismatched_board_up_keeps_electrical_link_healthy(tmp_path):
+    r, a, c, l, v, g, t, p = setup_link_recovery(tmp_path)
+    c.connected = True
+    c.frame_ts = t()
+    l.connected = True
+    l.board_status = lambda: {"connected": False, "board_link": "UP", "cc": "RD", "ack": "OK"}
+    l.board_identity = lambda: {
+        "expected_board": "go",
+        "detected_board": "chess",
+        "board_source": "hardware",
+        "board_matched": False,
+    }
+    assert r._services_healthy() is True
+    # _observe_link treats mismatched UP as fresh UP (not a DOWN fault).
+    a.value = link_snapshot(camera_fault=False, esp_address=(1, 22))
+    r._observe_link(a.value, t())
+    assert r._link_state == "UP"
+    assert r._link_down_since is None
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [
+        None,
+        {"expected_board": "go", "detected_board": "go", "board_source": "hardware", "board_matched": True},
+    ],
+)
+def test_malformed_disconnected_up_stays_unhealthy_and_rejected(tmp_path, identity):
+    r, a, c, l, v, g, t, p = setup_link_recovery(tmp_path)
+    c.connected = True
+    c.frame_ts = t()
+    l.connected = True
+    l.board_status = lambda: {"connected": False, "board_link": "UP", "cc": "RD", "ack": "OK"}
+    if identity is not None:
+        l.board_identity = lambda: identity
+    assert r._services_healthy() is False
+    a.value = link_snapshot(camera_fault=False, esp_address=(1, 22))
+    r._observe_link(a.value, t())
+    assert r._link_state is None

@@ -1,9 +1,18 @@
-from sqlalchemy import create_engine, event
-from sqlalchemy.orm import sessionmaker, declarative_base
-from katrain.web.core.config import settings
+import asyncio
 import logging
+import sqlite3
+from typing import Any
+from unittest.mock import Base as MockBase
+
+from sqlalchemy import Engine, create_engine, event
+from sqlalchemy.orm import Session, declarative_base, sessionmaker
+from sqlalchemy.pool import SingletonThreadPool
+
+from katrain.web.core.config import settings
 
 logger = logging.getLogger("katrain_web")
+
+_SQLITE_BUSY_TIMEOUT_MS = 5000
 
 # 1. Create SQLAlchemy Engine
 # The engine is the starting point for any SQLAlchemy application.
@@ -32,16 +41,74 @@ engine = create_engine(
 )
 
 
+def _extract_bind(target: Any, _seen: set[int] | None = None, _depth: int = 0):
+    if target is None or isinstance(target, MockBase) or _depth > 8:
+        return None
+    if _seen is None:
+        _seen = set()
+    obj_id = id(target)
+    if obj_id in _seen:
+        return None
+    _seen.add(obj_id)
+    if isinstance(target, Engine):
+        return target
+    if isinstance(target, Session):
+        return _extract_bind(target.get_bind(), _seen, _depth + 1)
+    for attr in ("session_factory", "_session_factory", "_db_factory", "db_factory", "engine", "bind"):
+        val = getattr(target, attr, None)
+        if val is not None and not isinstance(val, MockBase):
+            resolved = _extract_bind(val, _seen, _depth + 1)
+            if resolved is not None:
+                return resolved
+    kw = getattr(target, "kw", None)
+    if isinstance(kw, dict) and "bind" in kw:
+        return _extract_bind(kw["bind"], _seen, _depth + 1)
+    return None
+
+
+def is_thread_isolated_sqlite(target: Any) -> bool:
+    """True when target points to a per-thread SQLite :memory: SingletonThreadPool."""
+    bind = _extract_bind(target)
+    if bind is None:
+        return False
+    if getattr(getattr(bind, "dialect", None), "name", None) != "sqlite":
+        return False
+    url = getattr(bind, "url", None)
+    db_name = getattr(url, "database", None) if url is not None else None
+    pool = getattr(bind, "pool", None)
+    return db_name in (None, "", ":memory:") and isinstance(pool, SingletonThreadPool)
+
+
+async def run_sync_db(fn, *args, target: Any = None, **kwargs):
+    """Run synchronous DB work off the asyncio loop unless tied to thread-local :memory: SQLite."""
+    resolved_target = getattr(fn, "__self__", None) if target is None else target
+    if is_thread_isolated_sqlite(resolved_target):
+        return fn(*args, **kwargs)
+    return await asyncio.to_thread(fn, *args, **kwargs)
+
+
 def enable_sqlite_foreign_keys(target_engine) -> None:
-    """Make SQLite enforce the same declared foreign keys as PostgreSQL."""
+    """Configure SQLite pragmas (foreign keys, busy timeout, and WAL on file-backed DBs)."""
     if target_engine.dialect.name != "sqlite":
         return
 
     @event.listens_for(target_engine, "connect")
     def _enable_foreign_keys(dbapi_connection, _connection_record):
         cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
+        try:
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
+            rows = cursor.execute("PRAGMA database_list").fetchall()
+            is_file_backed = any(len(row) >= 3 and row[1] == "main" and bool(row[2]) for row in rows)
+            if is_file_backed:
+                try:
+                    cursor.execute("PRAGMA journal_mode=WAL")
+                    cursor.execute("PRAGMA synchronous=NORMAL")
+                    cursor.execute("PRAGMA temp_store=MEMORY")
+                except sqlite3.OperationalError:
+                    pass
+        finally:
+            cursor.close()
 
 
 enable_sqlite_foreign_keys(engine)

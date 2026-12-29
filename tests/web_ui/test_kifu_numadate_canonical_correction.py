@@ -729,9 +729,13 @@ def test_postcommit_search_failure_recovers_original_child_without_business_repe
     with pytest.raises(search_sync.SearchIndexPending) as error:
         correction.apply_correction(engine, plan, expected_sha256=digest(plan))
     assert error.value.operation_ref == {"bundle_sha256": child_sha}
-    assert es.state["status"] == "pending"
-    assert es.state["operation_type"] == "name_apply"
-    assert es.state["operation_ref"] == {"bundle_sha256": child_sha}
+    assert es.state["status"] == "ready"
+    assert es.resolve_index() == "kifu-search-test-1"
+    blue = es.blue_state()
+    assert blue is not None
+    assert blue["status"] == "pending"
+    assert blue["operation_type"] == "name_apply"
+    assert blue["operation_ref"] == {"bundle_sha256": child_sha}
     committed = state(engine)
     assert _owner(engine)["canonical_name"] == NEW
     with engine.connect() as conn:
@@ -749,6 +753,7 @@ def test_postcommit_search_failure_recovers_original_child_without_business_repe
     es.fail_bulk = False
     search_sync.recover_pending(engine)
     assert es.state["status"] == "ready"
+    assert es.resolve_index() != "kifu-search-test-1"
     assert {"album:124026", "album:178495"} <= {a["_id"] for a in es.actions}
     docs = {a["_id"]: a["_source"] for a in es.actions if "_source" in a}
     assert docs["album:124026"]["display"]["cn"]["player_black"] == NEW

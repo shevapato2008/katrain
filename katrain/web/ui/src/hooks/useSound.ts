@@ -13,32 +13,64 @@ import {
   readStoneSoundPref,
   resolveStoneSoundUrl,
 } from '../utils/audioPrefs';
+import {
+  CAPTURE_SOUND_URL,
+  STONE_SOUND_URLS,
+  getAudioContextState,
+  getOrCreateHtmlAudio,
+  hasDecodedSoundBuffer,
+  hasWebAudio,
+  playSoundUrl,
+  preloadSoundUrls,
+  unlockAudioEngine,
+  type SoundPlaybackHandle,
+} from '../utils/soundEngine';
 
 export type SoundName = 'stone' | 'capture' | 'correct' | 'incorrect' | 'solved' | 'countdownbeep';
 
 const SOUND_FILES: Record<SoundName, string> = {
-  stone: '/assets/sounds/stone1.wav',
-  capture: '/assets/sounds/capturing.wav',
-  correct: '/assets/sounds/stone2.wav',
+  stone: STONE_SOUND_URLS[0],
+  capture: CAPTURE_SOUND_URL,
+  correct: STONE_SOUND_URLS[1],
   incorrect: '/assets/sounds/boing.wav',
   solved: '/assets/sounds/victory1.mp3',
   countdownbeep: '/assets/sounds/countdownbeep.wav',
 };
 
-// Preloaded audio cache (shared across hook instances)
-const audioCache: Record<string, HTMLAudioElement> = {};
-let preloaded = false;
+function resolveSoundTargetUrl(name: SoundName): string | null {
+  if (name !== 'stone') return SOUND_FILES[name];
+  let hasConfiguredTone = false;
+  try {
+    hasConfiguredTone = localStorage.getItem(STONE_SOUND_TONE_KEY) !== null;
+  } catch {
+    hasConfiguredTone = false;
+  }
+  return hasConfiguredTone
+    ? resolveStoneSoundUrl(readStoneSoundPref())
+    : resolveStoneSoundUrl('stone1');
+}
 
-function preloadSounds() {
-  if (preloaded) return;
-  preloaded = true;
+function preloadSounds(): void {
+  if (hasWebAudio()) {
+    preloadSoundUrls([...Object.values(SOUND_FILES), ...STONE_SOUND_URLS]);
+    return;
+  }
 
-  Object.entries(SOUND_FILES).forEach(([name, src]) => {
-    const audio = new Audio(src);
-    audio.preload = 'auto';
-    audio.volume = 0.5;
-    audioCache[name] = audio;
+  Object.values(SOUND_FILES).forEach((src) => {
+    getOrCreateHtmlAudio(src);
   });
+  let configuredTone: string | null = null;
+  try {
+    configuredTone = localStorage.getItem(STONE_SOUND_TONE_KEY);
+  } catch {
+    configuredTone = null;
+  }
+  if (configuredTone !== null) {
+    const resolved = resolveStoneSoundUrl(readStoneSoundPref());
+    if (resolved) {
+      getOrCreateHtmlAudio(resolved);
+    }
+  }
 }
 
 /**
@@ -60,19 +92,17 @@ export interface UseSoundReturn {
   unlock: () => Promise<boolean>;
 }
 
-type Attempt = { owner: symbol };
+type Attempt = { owner: symbol; handle: SoundPlaybackHandle | null };
 const attempts = new Map<SoundName, Attempt>();
 
 export function useSound(): UseSoundReturn {
   const owner = useRef(Symbol('sound-owner')).current;
 
   const stop = useCallback((name: SoundName) => {
-    if (attempts.get(name)?.owner !== owner) return;
+    const entry = attempts.get(name);
+    if (entry?.owner !== owner) return;
     attempts.delete(name);
-    const audio = audioCache[name];
-    audio.pause();
-    audio.currentTime = 0;
-    audio.volume = 0.5;
+    entry.handle?.stop();
   }, [owner]);
 
   useEffect(() => {
@@ -83,56 +113,94 @@ export function useSound(): UseSoundReturn {
   const play = useCallback(async (name: SoundName, options?: { offsetSeconds?: number }): Promise<boolean> => {
     if (!readAudioPref('sfx')) return false;
     preloadSounds();
-    const cached = audioCache[name];
+    const targetUrl = resolveSoundTargetUrl(name);
+    if (!targetUrl) return false;
+
     const singleton = SINGLETON_SOUNDS.has(name);
-    let audio: HTMLAudioElement;
-    if (name === 'stone') {
-      let hasConfiguredTone = false;
-      try {
-        hasConfiguredTone = localStorage.getItem(STONE_SOUND_TONE_KEY) !== null;
-      } catch {
-        hasConfiguredTone = false;
+    const webAudioReady = hasWebAudio()
+      && getAudioContextState() === 'running'
+      && hasDecodedSoundBuffer(targetUrl);
+
+    if (singleton) {
+      const existing = attempts.get(name);
+      if (existing) {
+        attempts.delete(name);
+        existing.handle?.stop();
       }
-      const targetUrl = hasConfiguredTone
-        ? resolveStoneSoundUrl(readStoneSoundPref())
-        : resolveStoneSoundUrl('stone1');
-      if (!targetUrl) return false;
-      audio = targetUrl === SOUND_FILES.stone
-        ? (cached.cloneNode() as HTMLAudioElement)
-        : new Audio(targetUrl);
-    } else {
-      audio = singleton ? cached : (cached.cloneNode() as HTMLAudioElement);
     }
-    const attempt: Attempt = { owner };
+
+    let endedNaturally = false;
+    const attempt: Attempt = { owner, handle: null };
     if (singleton) {
       attempts.set(name, attempt);
-      audio.pause();
-      audio.currentTime = Math.max(0, options?.offsetSeconds ?? 0);
     }
-    audio.volume = 0.5;
-    try {
-      await audio.play();
-      if (singleton && attempts.get(name) !== attempt) return false;
-      if (!readAudioPref('sfx')) {
-        if (singleton) stop(name);
-        else audio.pause();
-        return false;
+    const handle = playSoundUrl(targetUrl, 0.5, {
+      singleton,
+      offsetSeconds: options?.offsetSeconds,
+      onEnded: singleton
+        ? () => {
+            if (attempts.get(name) === attempt) {
+              endedNaturally = true;
+              attempts.delete(name);
+            }
+          }
+        : undefined,
+    });
+    if (!handle) {
+      if (singleton && attempts.get(name) === attempt) {
+        attempts.delete(name);
       }
-      return true;
-    } catch {
-      if (singleton && attempts.get(name) === attempt) stop(name);
       return false;
     }
+    attempt.handle = handle;
+
+    if (!webAudioReady) {
+      const ok = handle.finished ? await handle.finished : true;
+      if (!ok) {
+        if (singleton && attempts.get(name) === attempt) stop(name);
+        return false;
+      }
+      if (singleton && !endedNaturally && attempts.get(name) !== attempt) return false;
+    }
+    if (!readAudioPref('sfx')) {
+      if (singleton) {
+        if (attempts.get(name) === attempt) stop(name);
+      } else {
+        handle.stop();
+      }
+      return false;
+    }
+    return true;
   }, [owner, stop]);
 
   const unlock = useCallback(async (): Promise<boolean> => {
     if (!readAudioPref('sfx')) return false;
     preloadSounds();
+    unlockAudioEngine();
+    if (hasWebAudio() && getAudioContextState() === 'running') {
+      return true;
+    }
+
     const name = 'countdownbeep';
     // A gesture during real playback must not interrupt it (including another seat).
     if (attempts.has(name)) return false;
-    const audio = audioCache[name];
-    const attempt: Attempt = { owner };
+    const audio = getOrCreateHtmlAudio(SOUND_FILES[name]);
+    if (!audio) return false;
+
+    const attempt: Attempt = {
+      owner,
+      handle: {
+        stop: () => {
+          try {
+            audio.pause?.();
+            audio.currentTime = 0;
+            audio.volume = 0.5;
+          } catch {
+            /* ignore */
+          }
+        },
+      },
+    };
     attempts.set(name, attempt);
     audio.volume = 0;
     try {

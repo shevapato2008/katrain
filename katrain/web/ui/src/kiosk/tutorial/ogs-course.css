@@ -114,7 +114,7 @@
 .kiosk .u-ogs .ogs-board-wrap::before{content:"";position:absolute;inset:17px;border:3px solid #eec580;border-radius:5px;background:linear-gradient(155deg,#e8bd77,#d49a56);box-shadow:inset 0 0 0 2px #9d6835;pointer-events:none}
 .kiosk .u-ogs .ogs-board-wrap>*{position:relative;z-index:1}
 .kiosk .u-ogs .ogs-board-svg{grid-column:2;grid-row:2;width:var(--ogs-board-width);height:var(--ogs-board-height);justify-self:center;align-self:center}
-.kiosk .u-ogs .ogs-board-axis{display:flex;align-items:center;justify-content:space-around;color:#f3d69f;font:600 16px var(--font-mono)}
+.kiosk .u-ogs .ogs-board-axis{display:flex;align-items:center;justify-content:space-around;color:#f3d69f;font:600 16px var(--font-mono);pointer-events:none}
 .kiosk .u-ogs .ogs-board-axis--top{grid-column:2;grid-row:1}
 .kiosk .u-ogs .ogs-board-axis--bottom{grid-column:2;grid-row:3}
 .kiosk .u-ogs .ogs-board-axis--left,.kiosk .u-ogs .ogs-board-axis--right{flex-direction:column;grid-row:2}

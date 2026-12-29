@@ -1816,3 +1816,23 @@ def test_inprocess_and_subprocess_brightness_log_formats_without_software_ae():
         assert worker._brightness_log() == ""
         worker._last_bstats = BrightnessStats(median=140.0, clip_frac=0.0, shadow_frac=0.0)
         assert worker._brightness_log() == "bright=140(clip=0.0%)"
+
+
+@pytest.mark.parametrize("kind", ["inprocess", "subprocess"])
+def test_monitor_confirmed_move_suppresses_same_frame_and_subsequent_illegal_change(kind):
+    # consistency_frames=5 and illegal_change_frames=5 mature on frame 5; frames 6..12 previously
+    # emitted an ILLEGAL_CHANGE storm before set_expected_board / enter_setup_mode arrived.
+    worker = _run_real_detector_confirmation(kind, 0.68, 12, monitor=True)
+    events = list(worker._event_queue.queue)
+    move_events = [e for e in events if isinstance(e, dict) and e.get("type") == "move_confirmed"]
+    illegal_events = [e for e in events if isinstance(e, dict) and e.get("type") == "illegal_change"]
+    assert len(move_events) == 1
+    assert illegal_events == []
+    assert not worker._sync.has_confirmed_move
+    assert worker._sync._monitor_accepted == {(3, 3): BLACK}
+
+    # Once set_expected_board clears _monitor_accepted on an empty board, lingering stone becomes illegal.
+    empty = np.zeros((19, 19), dtype=int)
+    worker._cmd_queue.put(WorkerCommand(CommandType.SET_EXPECTED_BOARD, {"board": empty.tolist()}))
+    (worker._drain_commands if kind == "inprocess" else worker._process_commands)()
+    assert worker._sync._monitor_accepted == {}

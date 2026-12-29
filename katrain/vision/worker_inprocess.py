@@ -19,7 +19,7 @@ import uuid
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 import cv2
 import numpy as np
@@ -132,6 +132,7 @@ REFERENCE_MODES = ("off", "shadow", "on")
 # 而且顺手销毁了参考帧(RESET_SYNC → _invalidate_reference),等于在最需要否决的时刻自废武功。
 DENIAL_ZNCC = REFERENCE_ZNCC
 LOCAL_BOOTSTRAP_SECONDS = 8.0
+_STICKY_FAILURE_REASONS = frozenset({"board_lost", "degraded", "exposure", "camera_dropout"})
 
 
 @dataclass(frozen=True)
@@ -351,6 +352,7 @@ class InProcessAdapter:
         self._usb_resumed_at = 0.0
 
         self._event_queue: queue.Queue = queue.Queue()
+        self._on_event_notify: Callable[[], None] | None = None
         self._status: WorkerStatus = WorkerStatus()
         self._preview_jpeg: bytes | None = None
         self._preview_lock = threading.Lock()
@@ -480,6 +482,8 @@ class InProcessAdapter:
         self._last_camera_frame_seq: int = 0
         self._last_camera_frame_ts: float = 0.0
         self._frame_usable: bool = False
+        self._frame_unusable_reason: str = ""
+        self._last_published_board: np.ndarray | None = None
         self._consecutive_none_frames: int = 0
         self._diag_ring: deque = deque(maxlen=10)
         self._dump_ring: deque = deque(maxlen=DUMP_MAX_FRAMES)
@@ -515,6 +519,7 @@ class InProcessAdapter:
         self._observation_seq = 0
         self._binding_epoch = 0
         self._expected_revision = 0
+        self._authority_versioned = True
         # Local play keeps the camera/exposure ready, but only these bounded activities
         # are allowed through the inference gate. `_paused` remains the free-play gate.
         self._local_confirmation_mode = False
@@ -741,7 +746,7 @@ class InProcessAdapter:
         logger.info("not-a-stone suppresses %s", ", ".join(f"({r},{c})" for r, c in hits))
         return effective
 
-    def _reference_check(self, board, gray, *, raw_observed=None, confidences=None):
+    def _reference_check(self, board, gray, *, raw_observed=None, confidences=None, raw_detections: list | None = None):
         """Historical evidence only applies where its label still matches authority.
 
         Repeated confidence-backed contradictions withdraw empty-label permission. An
@@ -792,7 +797,9 @@ class InProcessAdapter:
                     self._reference_conflict_attempted.update(conflict_cells)
                     source = self._reference_source
                     with self._time_reference_witness("conflict"):
-                        result = self._witness_reference(source, self._reference_target)
+                        result = self._call_witness_reference(
+                            source, self._reference_target, raw_detections=raw_detections
+                        )
                         if result is not None:
                             accepted = [False]
                             if self._commit_reference(source, lambda: accepted.__setitem__(0, True)) and accepted[0]:
@@ -987,6 +994,19 @@ class InProcessAdapter:
                 # and final owner gate. Always outside the LED lock; cooldown has no sleep.
                 logger.info("reference witness %s elapsed_ms=%.1f", kind, (time.perf_counter() - started) * 1000)
 
+    def _call_witness_reference(self, source, target, on_start=None, *, raw_detections: list | None = None):
+        """Invoke `_witness_reference` with cached unaveraged detections only if unpatched."""
+        if (
+            raw_detections is not None
+            and getattr(self._witness_reference, "__func__", None) is InProcessAdapter._witness_reference
+        ):
+            if on_start is None:
+                return self._witness_reference(source, target, detections=raw_detections)
+            return self._witness_reference(source, target, on_start, detections=raw_detections)
+        if on_start is None:
+            return self._witness_reference(source, target)
+        return self._witness_reference(source, target, on_start)
+
     def _witness_reference(self, source, target, on_start=None, *, detections: list | None = None):
         if source is None or not self._origin_current(source.metadata, source.lighting, source.geometry):
             return None
@@ -1061,7 +1081,7 @@ class InProcessAdapter:
         ok, conf, _ = self._witness_cell_unaveraged_detections(raw_warped, row, col, color, min_conf=min_conf)
         return ok, conf
 
-    def _maybe_capture_reference(self, board, observed, gray):
+    def _maybe_capture_reference(self, board, observed, gray, *, raw_detections: list | None = None):
         expected, target, source = self._expected_np, self._reference_target, self._reference_source
         if (
             self._ref_mode == "off"
@@ -1085,7 +1105,7 @@ class InProcessAdapter:
         now = time.monotonic()
         if self._reference is not None and self._reference_position == target and self._reference_live():
             if now - max(self._ref_taken_at, self._reference_refresh_attempt_at) >= REFERENCE_REFRESH_S:
-                self._refresh_reference(gray, now)
+                self._refresh_reference(gray, now, raw_detections=raw_detections)
             return
         attempt = self._reference_attempt
         if attempt is None or attempt.target != target or attempt.spent >= 2 or now < attempt.not_before:
@@ -1104,7 +1124,7 @@ class InProcessAdapter:
         adopted = False
         try:
             with self._time_reference_witness("ordinary"):
-                witnessed = self._witness_reference(source, target, started)
+                witnessed = self._call_witness_reference(source, target, started, raw_detections=raw_detections)
                 if witnessed is None or not np.array_equal(witnessed, expected):
                     self._reference_reason = "unaveraged witness mismatch"
                     return
@@ -1121,7 +1141,7 @@ class InProcessAdapter:
             if not adopted and attempt.spent > spent_before:
                 attempt.not_before = max(attempt.not_before, time.monotonic() + 1.0)
 
-    def _refresh_reference(self, gray, now):
+    def _refresh_reference(self, gray, now, *, raw_detections: list | None = None):
         source, target = self._reference_source, self._reference_target
         if (
             source is None
@@ -1137,7 +1157,7 @@ class InProcessAdapter:
 
         try:
             with self._time_reference_witness("refresh"):
-                witnessed = self._witness_reference(source, target, started)
+                witnessed = self._call_witness_reference(source, target, started, raw_detections=raw_detections)
                 if witnessed is None or not np.array_equal(witnessed, self._reference.board):
                     self._reference_reason = "refresh witness mismatch"
                     return
@@ -1177,13 +1197,7 @@ class InProcessAdapter:
 
         try:
             with self._time_reference_witness("candidate"):
-                if (
-                    raw_detections is not None
-                    and getattr(self._witness_reference, "__func__", None) is InProcessAdapter._witness_reference
-                ):
-                    witnessed = self._witness_reference(source, target, started, detections=raw_detections)
-                else:
-                    witnessed = self._witness_reference(source, target, started)
+                witnessed = self._call_witness_reference(source, target, started, raw_detections=raw_detections)
                 if witnessed is None or not np.array_equal(witnessed, board):
                     return
                 reference = ReferenceFrame(self._sampler_for(source.gray), source.gray, board)
@@ -1407,6 +1421,10 @@ class InProcessAdapter:
         self._observer_interval = float(interval)
         self._observer_last = 0.0
         self._observer = callback
+
+    def set_event_notify(self, callback: Callable[[], None] | None) -> None:
+        """Register a thread-safe wakeup callback invoked whenever an event is queued."""
+        self._on_event_notify = callback
 
     def _emit_observation(self, observer, snapshot: dict) -> None:
         try:
@@ -1635,6 +1653,9 @@ class InProcessAdapter:
                 with self._preview_lock:
                     self._preview_jpeg = None
                 self._usb_waiting_fresh = True
+                self._frame_usable = False
+                self._frame_unusable_reason = "usb_recovery"
+                self._last_published_board = None
                 self._publish_status(None)
                 self._usb_ack.set()
             return True
@@ -1693,6 +1714,7 @@ class InProcessAdapter:
             self._motion_filter.reset()
         self._prev_observed_board = None
         self._last_stable_board = None
+        self._last_published_board = None
         self._clear_conf_maps()
         self._conf_peak.observe(None, {})
         self._ambig_last_emit.clear()
@@ -1713,6 +1735,12 @@ class InProcessAdapter:
             if not self._game_active:
                 event["sessionless"] = True
         self._event_queue.put(event)
+        notify = self._on_event_notify
+        if callable(notify):
+            try:
+                notify()
+            except Exception:
+                pass
 
     def _queue_move_event(self, event: dict) -> None:
         if self._local_confirmation_mode:
@@ -1741,6 +1769,9 @@ class InProcessAdapter:
             loop_start = time.monotonic()
             if self._usb_boundary():
                 # Also suppress monitor, local windows and preview processing.
+                self._frame_usable = False
+                self._frame_unusable_reason = "usb_recovery"
+                self._last_published_board = None
                 self._publish_status(None)
                 time.sleep(0.01)
                 continue
@@ -1750,6 +1781,9 @@ class InProcessAdapter:
             if not self.needs_frames():
                 # 启动器、菜单、屏幕对弈:不读帧、不做图像处理,只照常上报状态(左栏「摄像头已连接」
                 # 与守卫的 recognition_ready 都读它)。RK3562 实测这条循环空转时占 katrain 的 35%。
+                self._frame_usable = False
+                self._frame_unusable_reason = "idle"
+                self._last_published_board = None
                 self._publish_status(None)
                 was_idle = True
                 time.sleep(IDLE_POLL_S)
@@ -1785,6 +1819,8 @@ class InProcessAdapter:
                 self._last_camera_frame_ts = float(camera_ts) if camera_ts is not None else 0.0
             if frame is not None and not self._hint_gate.allows_frame(camera_seq=camera_seq, camera_ts=camera_ts):
                 self._frame_usable = False
+                self._frame_unusable_reason = "hint_gate"
+                self._last_published_board = None
                 self._publish_status(None)
                 time.sleep(0.01)
                 continue
@@ -1887,6 +1923,9 @@ class InProcessAdapter:
                                     exposure=local_exposure,
                                 )
                             )
+                            self._frame_usable = False
+                            self._frame_unusable_reason = "exposure"
+                            self._last_published_board = None
                             self._maybe_send_preview(warped)
                             self._publish_status(None)
                             self._last_raw = frame
@@ -1897,6 +1936,9 @@ class InProcessAdapter:
                     if not local_inference:
                         # Camera reads, motion and geometry remain live between turns.
                         # No average, reference capture or model inference runs while idle.
+                        self._frame_usable = False
+                        self._frame_unusable_reason = "idle"
+                        self._last_published_board = None
                         self._maybe_send_preview(warped)
                         self._publish_status(None)
                         self._last_raw = frame
@@ -1921,15 +1963,17 @@ class InProcessAdapter:
                     if ref_gray is not None:
                         self._last_ref_gray = ref_gray
                         self._consume_pending_denials(ref_gray)
-                    raw_warped = warped.copy()
+                    single_frame_unaveraged = isinstance(self._averager, FrameAverager) and self._averager.n <= 1
+                    raw_warped = warped if single_frame_unaveraged else warped.copy()
                     pure_warped = raw_warped if emit else None
                     exposure_ok = check_frame_exposure(raw_warped)[0] if self._geometry is not None else True
                     _t_enh = time.monotonic()
-                    warped = (
-                        self._averager.add(warped, ident=camera_seq)
-                        if observer is not None or self._local_confirmation_mode
-                        else self._averager.add(warped)
-                    )
+                    if not single_frame_unaveraged:
+                        warped = (
+                            self._averager.add(warped, ident=camera_seq)
+                            if observer is not None or self._local_confirmation_mode
+                            else self._averager.add(warped)
+                        )
                     if tr:
                         tr.mark("avg")
                     warped = enhance_for_inference(warped, self._enhance_mode)
@@ -1942,6 +1986,7 @@ class InProcessAdapter:
                         nms_detections, all_detections = self._detector.detect_observed(warped)
                     else:
                         all_detections = self._detector.detect(warped)
+                    raw_frame_detections = list(all_detections)
                     _infer_ms = (time.monotonic() - _t_inf) * 1000
                     # A stone's shadow boxed a second time (side light) is dropped before the keep/sustain split,
                     # so no consumer -- board assignment, the sustain tier, the ambiguous-move promoter -- sees it.
@@ -2050,14 +2095,30 @@ class InProcessAdapter:
                     denied_stable = self._mask_denied(stable_board, denied_cells)
                     denied_observation = self._mask_denied(raw_observation, denied_cells)
                     self._observe_candidate_board(denied_stable, denied_observation)
+                    current_raw_detections = (
+                        raw_frame_detections
+                        if (
+                            single_frame_unaveraged
+                            and self._reference_source is not None
+                            and ref_gray is not None
+                            and np.array_equal(ref_gray, self._reference_source.gray)
+                        )
+                        else None
+                    )
                     observed_board = self._reference_check(
                         denied_stable,
                         ref_gray,
                         raw_observed=raw_observation,
                         confidences=conf_map,
+                        raw_detections=current_raw_detections,
                     )
                     self._prune_suppressed_pending_illegal(observed_board)
-                    self._maybe_capture_reference(denied_stable, denied_observation, ref_gray)
+                    self._maybe_capture_reference(
+                        denied_stable,
+                        denied_observation,
+                        ref_gray,
+                        raw_detections=current_raw_detections,
+                    )
                     if self._local_confirmation_mode and self._local_bootstrap_state == "bootstrap":
                         if self._reference is not None:
                             self._local_bootstrap_state = "ready"
@@ -2089,7 +2150,11 @@ class InProcessAdapter:
                                 "raw": frame.copy(),
                                 "pure_warped": pure_warped,
                                 "input": warped.copy(),
-                                "contributors": tuple(getattr(self._averager, "contributors", ())),
+                                "contributors": (
+                                    (camera_seq,)
+                                    if single_frame_unaveraged
+                                    else tuple(getattr(self._averager, "contributors", ()))
+                                ),
                                 "nms": nms_detections,
                                 "filtered": [
                                     (d, "keep" if id(d) in kept else "sustain" if id(d) in held else "below")
@@ -2160,6 +2225,20 @@ class InProcessAdapter:
                         and exposure_ok
                         and sync_state_val not in ("board_lost", "degraded")
                     )
+                    if self._frame_usable:
+                        self._frame_unusable_reason = ""
+                        self._last_published_board = observed_board.copy() if observed_board is not None else None
+                    elif not exposure_ok:
+                        self._frame_unusable_reason = "exposure"
+                        self._last_published_board = None
+                    elif sync_state_val == "board_lost":
+                        self._frame_unusable_reason = "board_lost"
+                        self._last_published_board = None
+                    elif sync_state_val == "degraded":
+                        self._frame_unusable_reason = "degraded"
+                        self._last_published_board = None
+                    elif self._paused:
+                        self._frame_unusable_reason = "paused"
                     delta_count = (
                         int(np.count_nonzero(observed_board != self._expected_np))
                         if observed_board is not None and self._expected_np is not None
@@ -2329,6 +2408,10 @@ class InProcessAdapter:
                                     logger.info("monitor move confirmed: (%d,%d) color=%d", row, col, color)
                                     self._emit_event(move_event(self._game_active, row, col, color))
                                     self._move_detector.force_sync(observed_board)
+                                    claimed_this_frame = (int(row), int(col), int(color))
+                                    accept_fn = getattr(self._sync, "accept_monitor_move", None)
+                                    if callable(accept_fn):
+                                        accept_fn(int(row), int(col), int(color))
                             else:
                                 if isinstance(extractor, BoardStateExtractor):
                                     assignment = assignments.get((row, col))
@@ -2465,13 +2548,17 @@ class InProcessAdapter:
                                                 denied_stable,
                                                 denied_observation,
                                                 ref_gray,
-                                                raw_detections=raw_witness_detections,
+                                                raw_detections=(
+                                                    raw_witness_detections if should_witness else current_raw_detections
+                                                ),
                                             )
                                             if local_window.candidate is None:
                                                 local_window.candidate = confirmed
                                         else:
-                                            if not self._monitor and not self._sync.claim_confirmed_move(
-                                                confirmed, observed_board
+                                            if (
+                                                not self._monitor
+                                                and getattr(self, "_authority_versioned", True)
+                                                and not self._sync.claim_confirmed_move(confirmed, observed_board)
                                             ):
                                                 logger.warning(
                                                     "claim_confirmed_move rejected (%d,%d) color=%d obs=%d",
@@ -2486,7 +2573,16 @@ class InProcessAdapter:
                                                     denied_stable,
                                                     denied_observation,
                                                     ref_gray,
-                                                    raw_detections=raw_witness_detections,
+                                                    raw_detections=(
+                                                        raw_witness_detections
+                                                        if should_witness
+                                                        else current_raw_detections
+                                                    ),
+                                                )
+                                                self._publish_status(
+                                                    observed_board
+                                                    if (self._frame_usable or self._frame_unusable_reason == "paused")
+                                                    else None
                                                 )
                                                 self._emit_event(confirmed)
                                                 self._move_detector.force_sync(observed_board)
@@ -2618,14 +2714,30 @@ class InProcessAdapter:
                     if self._local_window is not None:
                         self._local_window.reset_lighting()
                     self._frame_usable = False
+                    self._frame_unusable_reason = "board_lost"
+                    self._last_published_board = None
 
             elif frame is None:
                 # Camera dropout has no motion-frame decision to reset the average for us.
                 self._averager.reset()
                 self._frame_usable = False
+                self._frame_unusable_reason = "usb_recovery" if self._usb_waiting_fresh else "camera_dropout"
+                self._last_published_board = None
                 self._consecutive_none_frames += 1
             else:
                 self._frame_usable = False
+                prev_reason = getattr(self, "_frame_unusable_reason", "")
+                sync_state_val = self._sync.state.value
+                if prev_reason in _STICKY_FAILURE_REASONS:
+                    self._frame_unusable_reason = prev_reason
+                    self._last_published_board = None
+                elif sync_state_val in ("board_lost", "degraded"):
+                    self._frame_unusable_reason = sync_state_val
+                    self._last_published_board = None
+                elif self._paused:
+                    self._frame_unusable_reason = "paused"
+                else:
+                    self._frame_unusable_reason = "motion"
 
             if (
                 not board_detected
@@ -2669,7 +2781,9 @@ class InProcessAdapter:
                         }
                     )
 
-            self._publish_status(observed_board)
+            self._publish_status(
+                observed_board if (self._frame_usable or self._frame_unusable_reason == "paused") else None
+            )
             if frame is not None:
                 self._last_raw = frame
             if tr:
@@ -2752,6 +2866,13 @@ class InProcessAdapter:
             reference_status = "pending"
         else:
             reference_status = "limited"
+        reason = str(getattr(self, "_frame_unusable_reason", "") or "")
+        if observed_board is not None:
+            detected_board = observed_board.tolist()
+        elif reason == "motion" and getattr(self, "_last_published_board", None) is not None:
+            detected_board = self._last_published_board.tolist()
+        else:
+            detected_board = None
         self._status = WorkerStatus(
             reference_status=reference_status,
             reference_reason=None if current else self._reference_reason,
@@ -2764,7 +2885,7 @@ class InProcessAdapter:
                 "locked" if self._sync.state not in (SyncState.UNBOUND, SyncState.CALIBRATING) else "unlocked"
             ),
             sync_state=self._sync.state.value,
-            detected_board=observed_board.tolist() if observed_board is not None else None,
+            detected_board=detected_board,
             last_motion_at=self._last_motion_at,
             hint_lighting=self._hint_gate.status_with_motion(self._last_motion_at),
             camera_ready=bool(camera_connected),
@@ -2787,7 +2908,8 @@ class InProcessAdapter:
             camera_stream_generation=self._last_camera_stream_generation,
             camera_frame_seq=self._last_camera_frame_seq,
             camera_frame_ts=self._last_camera_frame_ts,
-            frame_usable=self._frame_usable,
+            frame_usable=bool(getattr(self, "_frame_usable", False)),
+            frame_unusable_reason=reason,
             expected_node_id=self._expected_node_id,
             conflict_id=self._active_conflict_id,
             conflict_candidates=[[int(r), int(c), int(clr)] for r, c, clr in self._active_conflict_candidates],
@@ -2843,6 +2965,7 @@ class InProcessAdapter:
                 self._clear_reference_source()
                 self._binding_epoch = int(cmd.data.get("binding_epoch", 0))
                 self._expected_revision = 0
+                self._authority_versioned = bool(cmd.data.get("authority_versioned", True))
                 self._expected_node_id = None
                 self._expected_color = None
                 self._clear_conflict_state()
@@ -2851,6 +2974,9 @@ class InProcessAdapter:
                 self._game_over = False
                 self._bound = True
                 self._paused = False  # defensive reset against a previous session's leftover pause
+                self._frame_usable = False
+                self._frame_unusable_reason = ""
+                self._last_published_board = None
                 self._sync.bind()
                 if not preserve:
                     self._invalidate_reference("bind")
@@ -2865,6 +2991,7 @@ class InProcessAdapter:
                 self._reference_worker_generation = None
                 self._binding_epoch = 0
                 self._expected_revision = 0
+                self._authority_versioned = True
                 self._expected_node_id = None
                 self._expected_color = None
                 self._clear_conflict_state()
@@ -2880,6 +3007,9 @@ class InProcessAdapter:
                 self._motion_filter.reset()
                 self._prev_observed_board = None  # drop voting state across sessions
                 self._last_stable_board = None
+                self._frame_usable = False
+                self._frame_unusable_reason = ""
+                self._last_published_board = None
                 self._clear_conf_maps()
                 self._ambig_last_emit = {}
                 self._averager.reset()
@@ -2921,7 +3051,10 @@ class InProcessAdapter:
                     self._local_confirmation_session_id,
                     self._local_confirmation_game_id,
                 ):
-                    self._publish_status(None)
+                    last_board = getattr(self, "_last_published_board", None)
+                    if self._frame_usable and last_board is None:
+                        self._frame_usable = False
+                    self._publish_status(last_board if self._frame_usable else None)
                     continue
                 if enabled and (session_id, game_id) != (
                     self._local_confirmation_session_id,
@@ -2935,6 +3068,8 @@ class InProcessAdapter:
                 self._local_confirmation_game_id = game_id
                 self._local_window = None
                 self._reset_local_accumulators()
+                self._frame_usable = False
+                self._frame_unusable_reason = ""
                 if not enabled:
                     self._local_bootstrap_state = "idle"
                 elif not self.supports_local_confirmation:
@@ -3167,6 +3302,7 @@ class InProcessAdapter:
             elif cmd.action == CommandType.RESAMPLE_CONFLICT:
                 self._averager.reset()
                 self._prev_observed_board = None
+                self._last_published_board = None
                 self._clear_conf_maps()
                 self._move_detector.clear_candidates()
                 self._conf_peak.observe(None, {})
@@ -3219,6 +3355,9 @@ class InProcessAdapter:
                 self._ambig_last_emit = {}
                 self._averager.reset()
                 self._promoter.reset()  # declined ambiguous prompt resets sync — don't re-fire
+                self._frame_usable = False
+                self._frame_unusable_reason = ""
+                self._last_published_board = None
             elif cmd.action == CommandType.DENY_STONE:
                 self._deny_stone(int(cmd.data["row"]), int(cmd.data["col"]))
             elif cmd.action == CommandType.SET_VIEWER_ACTIVE:
@@ -3238,6 +3377,9 @@ class InProcessAdapter:
                     self._expected_np = None
                     self._expected_node_id = None
                     self._expected_color = None
+                    self._frame_usable = False
+                    self._frame_unusable_reason = ""
+                    self._last_published_board = None
                     self._clear_conflict_state()
                     self._clear_suppressed_pending_illegal()
                     self._invalidate_reference("monitor stopped")
@@ -3259,6 +3401,9 @@ class InProcessAdapter:
                     else:
                         self._move_detector.reset_suspicion()
                     self._prev_observed_board = None
+                    self._frame_usable = False
+                    self._frame_unusable_reason = ""
+                    self._last_published_board = None
                     self._clear_conf_maps()
                     self._conf_peak.observe(None, {})
                     self._clear_conflict_state()
@@ -3301,6 +3446,8 @@ class InProcessAdapter:
                     self._glow_pending -= self._hint_gate.cells
                     self._update_lit_points()
                     self._reset_local_accumulators(reset_motion=False)
+                    self._frame_usable = False
+                    self._frame_unusable_reason = ""
                     if self._expected_np is not None:
                         self._move_detector.force_sync(self._expected_np)
             elif cmd.action == CommandType.SET_LIT_POINTS:

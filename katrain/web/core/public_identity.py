@@ -21,7 +21,14 @@ def validate_public_username(username: str) -> None:
 
 def validate_signup_password(password: str) -> None:
     try:
-        valid = len(password) >= 15 and "\0" not in password and len(password.encode("utf-8")) <= 72
+        valid = (
+            isinstance(password, str)
+            and len(password) >= 6
+            and re.search(r"[A-Za-z]", password, re.ASCII) is not None
+            and re.search(r"[0-9]", password, re.ASCII) is not None
+            and "\0" not in password
+            and len(password.encode("utf-8")) <= 72
+        )
     except UnicodeEncodeError:
         valid = False
     if not valid:

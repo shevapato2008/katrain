@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
+import functools
+import inspect
+from typing import Any
+
+from katrain.vision.model_profiles import PROFILE_FIELDS, resolve_vision_profile
 
 # Sustain tier for stones already on the board (owner decision 2026-09-22; see
 # VisionServiceConfig.confidence_sustain). Far-side white stones in a dense cluster were measured
 # dropping below the 0.30 keep threshold for up to 45 s in a static scene on the RK3562.
 DEFAULT_CONFIDENCE_SUSTAIN = 0.20
+
+
+def resolve_profile(model_path: str = "", **overrides: Any) -> tuple[str, dict[str, Any]]:
+    """Resolve the matching vision profile and effective parameters for *model_path*."""
+    return resolve_vision_profile(model_path, overrides)
 
 
 @dataclass
@@ -99,6 +110,33 @@ class VisionServiceConfig:
         value = DEFAULT_CONFIDENCE_SUSTAIN if self.confidence_sustain is None else self.confidence_sustain
         return min(value, self.effective_confidence_keep)
 
+    @property
+    def resolved_profile(self) -> str:
+        return getattr(self, "_resolved_profile", "default")
+
+    def apply_profile(self, model_path: str | None = None, **overrides: Any) -> str:
+        """Re-resolve profile parameters while preserving explicit overrides."""
+        if model_path is not None:
+            object.__setattr__(self, "model_path", model_path)
+        explicit_fields = set(getattr(self, "_explicit_fields", set()))
+        effective_overrides: dict[str, Any] = {
+            name: getattr(self, name) for name in explicit_fields if name in PROFILE_FIELDS
+        }
+        for key, value in overrides.items():
+            if key in PROFILE_FIELDS:
+                effective_overrides[key] = value
+                explicit_fields.add(key)
+            elif key in _ALL_FIELD_NAMES and key != "model_path":
+                object.__setattr__(self, key, value)
+            else:
+                raise TypeError(f"apply_profile() got an unexpected keyword argument {key!r}")
+        profile_name, resolved = resolve_vision_profile(self.model_path, effective_overrides)
+        for field_name in PROFILE_FIELDS:
+            object.__setattr__(self, field_name, resolved[field_name])
+        object.__setattr__(self, "_resolved_profile", profile_name)
+        object.__setattr__(self, "_explicit_fields", explicit_fields)
+        return profile_name
+
     def to_worker_config(self) -> dict:
         """Convert to dict for passing to worker process."""
         return {
@@ -125,3 +163,24 @@ class VisionServiceConfig:
             "parallax_auto": self.parallax_enabled,
             "reference_check": self.reference_check,
         }
+
+
+_DATACLASS_INIT = VisionServiceConfig.__init__
+_INIT_SIGNATURE = inspect.signature(_DATACLASS_INIT)
+_ALL_FIELD_NAMES = frozenset(f.name for f in dataclasses.fields(VisionServiceConfig))
+
+
+@functools.wraps(_DATACLASS_INIT)
+def _vision_service_config_init(self: VisionServiceConfig, *args: Any, **kwargs: Any) -> None:
+    bound = _INIT_SIGNATURE.bind(self, *args, **kwargs)
+    explicit_profile = {k: v for k, v in bound.arguments.items() if k != "self" and k in PROFILE_FIELDS}
+    _DATACLASS_INIT(self, *args, **kwargs)
+    profile_name, resolved = resolve_vision_profile(self.model_path, explicit_profile)
+    for field_name in PROFILE_FIELDS:
+        if field_name not in explicit_profile:
+            object.__setattr__(self, field_name, resolved[field_name])
+    object.__setattr__(self, "_resolved_profile", profile_name)
+    object.__setattr__(self, "_explicit_fields", set(explicit_profile.keys()))
+
+
+VisionServiceConfig.__init__ = _vision_service_config_init  # type: ignore[method-assign]

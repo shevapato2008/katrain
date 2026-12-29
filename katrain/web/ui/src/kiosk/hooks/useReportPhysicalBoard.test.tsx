@@ -233,7 +233,7 @@ describe('useReportPhysicalBoard', () => {
     expect(result.current.statusLabel).toBeNull();
     expect(result.current.notice).toBeNull();
     expect(mockBaipuLoad).not.toHaveBeenCalled();
-    expect(mockUseVisionSync).toHaveBeenLastCalledWith(null, undefined, undefined, false);
+    expect(mockUseVisionSync).toHaveBeenLastCalledWith(null, undefined, undefined, false, { publishEvents: 'none' });
     expect(lastPhysicalOpts?.enabled).toBe(false);
 
     await act(async () => {
@@ -245,7 +245,7 @@ describe('useReportPhysicalBoard', () => {
     expect(mockBaipuLoad).toHaveBeenCalledWith({ sgf: opts.sgf });
     expect(result.current.enabled).toBe(true);
     expect(result.current.statusLabel).toBe('实体盘 · 待摆 黑 Q16');
-    expect(mockUseVisionSync).toHaveBeenLastCalledWith(null, undefined, undefined, true);
+    expect(mockUseVisionSync).toHaveBeenLastCalledWith(null, undefined, undefined, true, { publishEvents: 'none' });
     expect(lastPhysicalOpts?.enabled).toBe(true);
     expect((lastPhysicalOpts as PhysicalBaipuOptions & { hintBlink?: boolean })?.hintBlink).toBe(false);
     expect(lastPhysicalOpts?.paused).toBe(false);
@@ -353,6 +353,57 @@ describe('useReportPhysicalBoard', () => {
     onMoveChange.mockClear();
     act(() => lastPhysicalOpts!.onMatched());
     expect(onMoveChange).not.toHaveBeenCalled();
+  });
+
+  it('calls onMatchedSound alongside single-arg onMoveChange ONLY on move steps where nextMove > prevMove', async () => {
+    const onMoveChange = vi.fn();
+    const onMatchedSound = vi.fn();
+    mockBaipuLoad.mockResolvedValueOnce({
+      board_size: 19,
+      steps: [
+        step({ kind: 'move', move_index: 0, property: 'B', row: 3, col: 15, color: 'B' }), // idx 0: move 1
+        step({ kind: 'clear', move_index: 0, property: 'AE', row: null, col: null, color: null, removed: [{ row: 3, col: 15 }] }), // idx 1: clear
+        step({ kind: 'setup', move_index: 0, property: 'AB', row: 15, col: 15, color: 'B' }), // idx 2: setup
+        step({ kind: 'pass', move_index: 1, property: 'W', row: null, col: null, color: 'W' }), // idx 3: pass (move 2)
+        step({ kind: 'move', move_index: 2, property: 'B', row: 15, col: 3, color: 'B' }), // idx 4: move 3
+      ],
+      meta: { player_black: 'B', player_white: 'W', result: '', handicap: 0, komi: 7.5, ruleset: 'chinese' },
+    });
+
+    const { result } = renderHook(
+      (p) => useReportPhysicalBoard(p),
+      { initialProps: defaultOptions({ onMoveChange, onMatchedSound }) },
+    );
+    await act(async () => {
+      result.current.toggle();
+    });
+
+    // Step 0: move -> nextMove === 1 > 0 -> fires onMatchedSound(1) alongside single-arg onMoveChange(1)
+    act(() => lastPhysicalOpts!.onMatched());
+    expect(onMatchedSound).toHaveBeenCalledExactlyOnceWith(1);
+    expect(onMoveChange).toHaveBeenLastCalledWith(1);
+    expect(onMoveChange.mock.calls.at(-1)).toHaveLength(1);
+
+    // Step 1: clear -> nextMove === 1 === prevMove -> NO sound
+    onMatchedSound.mockClear();
+    act(() => lastPhysicalOpts!.onMatched());
+    expect(onMatchedSound).not.toHaveBeenCalled();
+    expect(onMoveChange).toHaveBeenLastCalledWith(1);
+
+    // Step 2: setup -> nextMove === 1 === prevMove -> NO sound
+    act(() => lastPhysicalOpts!.onMatched());
+    expect(onMatchedSound).not.toHaveBeenCalled();
+    expect(onMoveChange).toHaveBeenLastCalledWith(1);
+
+    // Step 3: pass -> nextMove === 2 > 1, but kind === 'pass' -> NO stone sound
+    act(() => lastPhysicalOpts!.onMatched());
+    expect(onMatchedSound).not.toHaveBeenCalled();
+    expect(onMoveChange).toHaveBeenLastCalledWith(2);
+
+    // Step 4: move -> nextMove === 3 > 2 -> fires onMatchedSound(3)
+    act(() => lastPhysicalOpts!.onMatched());
+    expect(onMatchedSound).toHaveBeenCalledExactlyOnceWith(3);
+    expect(onMoveChange).toHaveBeenLastCalledWith(3);
   });
 
   it('syncs stepIndex and increments revision on manual cursor jumps', async () => {
@@ -534,5 +585,23 @@ describe('useReportPhysicalBoard', () => {
     expect(result.current.notice).toMatchObject({ kind: 'setup', canRelight: true });
     act(() => result.current.relight());
     expect(mockRelight).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses publishEvents: none and passes nextStep + subscribeVisionEvents to usePhysicalBaipu', async () => {
+    const mockSubscribe = vi.fn(() => () => {});
+    mockVisionSyncState = { ...mockVisionSyncState, subscribe: mockSubscribe };
+    const { result } = renderHook((p) => useReportPhysicalBoard(p), { initialProps: defaultOptions() });
+
+    await act(async () => {
+      result.current.toggle();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(mockUseVisionSync).toHaveBeenCalledWith(null, undefined, undefined, true, { publishEvents: 'none' });
+    expect(lastPhysicalOpts?.subscribeVisionEvents).toBe(mockSubscribe);
+    expect(lastPhysicalOpts?.nextStep?.row).toBe(15);
+    expect(lastPhysicalOpts?.nextStep?.col).toBe(3);
   });
 });

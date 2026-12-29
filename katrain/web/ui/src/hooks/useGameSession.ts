@@ -5,6 +5,7 @@ import { API, isSessionGoneResponse, verifiedSpectatorCount, type EndGameRespons
 import { clearActiveGameSync, getCompanionClientId, setActiveGameSync } from '../companion/companionSync';
 import { websocketUrl, WS_POLICY_VIOLATION, WS_SESSION_GONE_REASON, SESSION_GONE_MESSAGE } from '../utils/websocketUrl';
 import { readAudioPref } from '../utils/audioPrefs';
+import { playSoundUrl, preloadSessionSounds } from '../utils/soundEngine';
 import { requestFailureKind } from '../utils/requestFailure';
 
 interface GameEndData {
@@ -28,6 +29,7 @@ interface UseGameSessionOptions {
     localClientId?: string;  // Companion/kiosk origin client id for echo suppression & seq headers
     centralRoom?: boolean;  // Kiosk box room: a 503 or WS 1013 means the central mirror is unavailable
     deferMoveSoundUntilPaint?: boolean;  // Kiosk: wait for the visible canvas to acknowledge the node
+    paintSoundFrames?: 1 | 2;  // Number of animation frames to wait after canvas draw (1 when drawn in useLayoutEffect)
     onGameEnd?: (data: GameEndData) => void;  // Callback when game ends
     onCountRequest?: (data: CountRequestData) => void;  // Callback for count request (HvH)
     onCountRejected?: () => void;  // Callback when count request is rejected
@@ -37,7 +39,7 @@ interface UseGameSessionOptions {
 type QueuedSound = { sound: string; afterNodeId: number };
 
 export const useGameSession = (options: UseGameSessionOptions = {}) => {
-    const { token, localClientId, centralRoom = false, deferMoveSoundUntilPaint = false, onGameEnd, onCountRequest, onCountRejected, onCountTimeout } = options;
+    const { token, localClientId, centralRoom = false, deferMoveSoundUntilPaint = false, paintSoundFrames = 2, onGameEnd, onCountRequest, onCountRejected, onCountTimeout } = options;
     const effectiveClientId = localClientId || getCompanionClientId();
     const [sessionId, commitSessionId] = useState<string | null>(null);
     const [gameState, commitGameState] = useState<GameState | null>(null);
@@ -115,39 +117,35 @@ export const useGameSession = (options: UseGameSessionOptions = {}) => {
        那一处调用),一旦为真就再也回不去。而 galaxy 的 GameRoomPage 会在**同一个挂载的
        hook** 上换 sessionId,那种「页内再来一局」会让下一局真正的回收被这里吞掉。 */
     const gameEndedRef = useRef(false);
-    const audioCache = useRef<Record<string, HTMLAudioElement>>({});
     const lastSoundRef = useRef<{name: string, time: number} | null>(null);
     const soundQueueRef = useRef<QueuedSound[]>([]);
     const committedNodeRef = useRef<number | null>(null);
     const paintedNodeRef = useRef<number | null>(null);
+    const paintedTargetRef = useRef<{ gameId: string | null; nodeId: number } | null>(null);
     const committedGameRef = useRef<string | null>(null);
     const soundRafRef = useRef<number[]>([]);
 
-    const playSound = useCallback((sound: string) => {
+    useEffect(() => { preloadSessionSounds(); }, []);
+
+    const playSound = useCallback((sound: string, soundOptions?: { dedupe?: boolean }) => {
         // 提示音只留一把:设置屏「落子音效」、屏 04「落子提示音」、这里读的都是 audioPrefs 的 sfx
         // (v2 §4.1)。galaxy 也走这个 hook —— 它从不写这把键,readAudioPref 缺键当开,行为不变。
         if (!readAudioPref('sfx')) return;
-        const now = Date.now();
-        // Prevent duplicate rapid sounds
-        if (lastSoundRef.current && lastSoundRef.current.name === sound && now - lastSoundRef.current.time < 300) {
-            return;
+        if (soundOptions?.dedupe !== false) {
+            const now = Date.now();
+            // Prevent duplicate rapid legacy (un-node-associated) sounds
+            if (lastSoundRef.current && lastSoundRef.current.name === sound && now - lastSoundRef.current.time < 300) {
+                return;
+            }
+            lastSoundRef.current = { name: sound, time: now };
         }
-        lastSoundRef.current = { name: sound, time: now };
-
-        if (!audioCache.current[sound]) {
-            const cached = new Audio(`/assets/sounds/${sound}.wav`);
-            cached.volume = 0.5;
-            audioCache.current[sound] = cached;
-        }
-        const audio = audioCache.current[sound];
-        audio.volume = 0.5;
-        audio.currentTime = 0;
-        audio.play().catch(e => console.warn("Failed to play sound", e));
+        playSoundUrl(`/assets/sounds/${sound}.wav`, 0.5);
     }, []);
 
     const clearQueuedSounds = useCallback(() => {
         soundQueueRef.current = [];
         paintedNodeRef.current = null;
+        paintedTargetRef.current = null;
         soundRafRef.current.forEach(id => cancelAnimationFrame(id));
         soundRafRef.current = [];
     }, []);
@@ -178,7 +176,7 @@ export const useGameSession = (options: UseGameSessionOptions = {}) => {
                 const suppressed = !!(finishKey && suppressedOriginNodesRef.current.has(finishKey));
                 if (!suppressed && next.afterNodeId === committedNodeRef.current
                     && (!deferMoveSoundUntilPaint || next.afterNodeId === paintedNodeRef.current)) {
-                    playSound(next.sound);
+                    playSound(next.sound, { dedupe: false });
                 }
             }
             flushQueuedSounds();
@@ -186,9 +184,12 @@ export const useGameSession = (options: UseGameSessionOptions = {}) => {
 
         const firstRaf = requestAnimationFrame(() => {
             soundRafRef.current = soundRafRef.current.filter(id => id !== firstRaf);
+            if (paintSoundFrames === 1) {
+                finishPlayback();
+                return;
+            }
             // Board acknowledges drawImage completion, not screen presentation.
-            // RAF runs before paint, so even that acknowledgement needs two frames:
-            // the first gives the browser a chance to present the new stone.
+            // RAF runs before paint, so 2-frame mode gives the browser a second frame.
             const secondRaf = requestAnimationFrame(() => {
                 soundRafRef.current = soundRafRef.current.filter(id => id !== secondRaf);
                 finishPlayback();
@@ -196,23 +197,40 @@ export const useGameSession = (options: UseGameSessionOptions = {}) => {
             soundRafRef.current.push(secondRaf);
         });
         soundRafRef.current.push(firstRaf);
-    }, [deferMoveSoundUntilPaint, playSound]);
+    }, [deferMoveSoundUntilPaint, paintSoundFrames, playSound]);
 
     const acknowledgePaintedNode = useCallback((nodeId: number) => {
-        if (nodeId !== committedNodeRef.current) return;
-        paintedNodeRef.current = nodeId;
-        flushQueuedSounds();
+        const activeGameId = gameStateRef.current?.game_id ?? committedGameRef.current;
+        const activeNodeId = gameStateRef.current?.current_node_id ?? committedNodeRef.current;
+        if (nodeId !== committedNodeRef.current && nodeId !== activeNodeId) return;
+        paintedTargetRef.current = { gameId: activeGameId, nodeId };
+        if (nodeId === committedNodeRef.current) {
+            paintedNodeRef.current = nodeId;
+            flushQueuedSounds();
+        }
     }, [flushQueuedSounds]);
 
     useLayoutEffect(() => {
         const committedGame = gameState?.game_id ?? null;
         if (committedGameRef.current !== null && committedGameRef.current !== committedGame) {
+            const preservedPaint = paintedTargetRef.current?.gameId === committedGame ? paintedTargetRef.current : null;
             clearQueuedSounds();
+            paintedTargetRef.current = preservedPaint;
+            paintedNodeRef.current = preservedPaint ? preservedPaint.nodeId : null;
         }
         committedGameRef.current = committedGame;
         const committedNode = gameState?.current_node_id ?? null;
         if (committedNodeRef.current !== committedNode) {
-            paintedNodeRef.current = null;
+            if (
+                committedNode !== null &&
+                paintedTargetRef.current?.gameId === committedGame &&
+                paintedTargetRef.current?.nodeId === committedNode
+            ) {
+                paintedNodeRef.current = committedNode;
+            } else {
+                paintedNodeRef.current = null;
+                paintedTargetRef.current = null;
+            }
         }
         committedNodeRef.current = committedNode;
         flushQueuedSounds();

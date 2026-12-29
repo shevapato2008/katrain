@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   visionSetupMode: vi.fn().mockResolvedValue(undefined),
   visionMoveDetection: vi.fn().mockResolvedValue(undefined),
   visionExpectedBoard: vi.fn().mockResolvedValue(undefined),
+  visionMonitorStep: vi.fn().mockResolvedValue(undefined),
   visionPause: vi.fn().mockResolvedValue(undefined),
   visionBind: vi.fn().mockResolvedValue(undefined),
   visionUnbind: vi.fn().mockResolvedValue(undefined),
@@ -46,6 +47,7 @@ vi.mock('../../api', async (original) => {
       visionSetupMode: (...args: unknown[]) => mocks.visionSetupMode(...args),
       visionMoveDetection: (...args: unknown[]) => mocks.visionMoveDetection(...args),
       visionExpectedBoard: (...args: unknown[]) => mocks.visionExpectedBoard(...args),
+      visionMonitorStep: (...args: unknown[]) => mocks.visionMonitorStep(...args),
       visionPause: (...args: unknown[]) => mocks.visionPause(...args),
       visionBind: (...args: unknown[]) => mocks.visionBind(...args),
       visionUnbind: (...args: unknown[]) => mocks.visionUnbind(...args),
@@ -336,6 +338,7 @@ describe('职业报告内联实体盘', () => {
     mocks.visionSetupMode.mockClear().mockResolvedValue(undefined);
     mocks.visionMoveDetection.mockClear().mockResolvedValue(undefined);
     mocks.visionExpectedBoard.mockClear().mockResolvedValue(undefined);
+    mocks.visionMonitorStep.mockClear().mockResolvedValue(undefined);
     mocks.visionPause.mockClear().mockResolvedValue(undefined);
     mocks.visionStatus.mockResolvedValue({
       enabled: true,
@@ -492,5 +495,57 @@ describe('职业报告内联实体盘', () => {
     await waitFor(() => expect(mocks.ledClear).toHaveBeenCalled());
     expect(screen.getByTestId('kifu-report-movenav')).toHaveTextContent('2/2 手');
     expect(mocks.navigate).not.toHaveBeenCalled();
+  });
+
+  it('实体盘落子确认同步落声且不重复播放，手动前后翻手仍正常响', async () => {
+    const soundEngine = await import('../../utils/soundEngine');
+    const soundOrder: string[] = [];
+    const playSpy = vi.spyOn(soundEngine, 'playSoundUrl').mockImplementation(() => {
+      soundOrder.push(`sound@board:${String(mocks.board.currentMove)}`);
+      return null;
+    });
+
+    renderWithHardware();
+    await loaded();
+    await waitFor(() => expect(mocks.geometryStatus).toHaveBeenCalled());
+    await waitFor(() => expect(mocks.visionStatus).toHaveBeenCalled());
+
+    playSpy.mockClear();
+    soundOrder.length = 0;
+    fireEvent.click(screen.getByRole('button', { name: '实体盘' }));
+    await waitFor(() => expect(mocks.baipuLoad).toHaveBeenCalledWith({ sgf: album.sgf_content }));
+    await waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
+    act(() => { FakeSocket.instances[0].onopen?.(); });
+    await waitFor(() => expect(mocks.visionSetupMode).toHaveBeenCalledTimes(1));
+
+    const setupId0 = mocks.visionSetupMode.mock.calls[0][1] as string;
+    act(() => {
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'setup_complete', data: { setup_id: setupId0 } }) });
+    });
+    expect(playSpy).not.toHaveBeenCalled();
+
+    // Confirm move 1 (W D4): sound fires BEFORE board re-renders with move 1 (2 setup + 1 = cursor 3) and does NOT double-play.
+    act(() => {
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'move_confirmed', data: { row: 15, col: 3, color: 2 } }) });
+    });
+    await waitFor(() => expect(screen.getByTestId('kifu-report-movenav')).toHaveTextContent('1/2 手'));
+    expect(playSpy).toHaveBeenCalledTimes(1);
+    expect(soundOrder[0]).toBe('sound@board:2');
+
+    // Confirm move 2 (B Q16): sound fires BEFORE board re-renders with move 2 (cursor 4) and does NOT double-play.
+    act(() => {
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'move_confirmed', data: { row: 3, col: 15, color: 1 } }) });
+    });
+    await waitFor(() => expect(screen.getByTestId('kifu-report-movenav')).toHaveTextContent('2/2 手'));
+    expect(playSpy).toHaveBeenCalledTimes(2);
+    expect(soundOrder[1]).toBe('sound@board:3');
+
+    // Manual backward click plays post-render via useReplayStoneSound.
+    fireEvent.click(screen.getByRole('button', { name: '上一手' }));
+    await waitFor(() => expect(screen.getByTestId('kifu-report-movenav')).toHaveTextContent('1/2 手'));
+    expect(playSpy).toHaveBeenCalledTimes(3);
+    expect(soundOrder[2]).toBe('sound@board:3');
+
+    playSpy.mockRestore();
   });
 });

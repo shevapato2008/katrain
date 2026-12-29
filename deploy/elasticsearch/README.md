@@ -44,8 +44,13 @@ chmod 0644 certs/*.crt
 ## 3. Credentials & Permissions
 - Store elastic superuser password in `secrets/elastic_password` with file mode `0600` (ES requires strict permissions on secret files).
 - Start container: `docker compose -f deploy/elasticsearch/compose.yml up -d`
-- Create security roles from `roles.json`:
+- Create each security role individually from `roles.json` (`kifu_search_read` is strictly read-only; `kifu_search_writer` has scoped lifecycle privileges on `kifu-search` / `kifu-search-*` with `"cluster": []`; `kifu_search_admin` adds cluster `monitor`):
   ```bash
-  curl -sk -u elastic:<password> -X POST https://127.0.0.1:9200/_security/role/kifu_search_admin -H "Content-Type: application/json" -d @deploy/elasticsearch/roles.json
+  python3 -c "import json; print(json.dumps(json.load(open('deploy/elasticsearch/roles.json'))['kifu_search_read']))" | \
+    curl -sk -u elastic:<password> -X POST https://127.0.0.1:9200/_security/role/kifu_search_read -H "Content-Type: application/json" -d @-
+  python3 -c "import json; print(json.dumps(json.load(open('deploy/elasticsearch/roles.json'))['kifu_search_writer']))" | \
+    curl -sk -u elastic:<password> -X POST https://127.0.0.1:9200/_security/role/kifu_search_writer -H "Content-Type: application/json" -d @-
+  python3 -c "import json; print(json.dumps(json.load(open('deploy/elasticsearch/roles.json'))['kifu_search_admin']))" | \
+    curl -sk -u elastic:<password> -X POST https://127.0.0.1:9200/_security/role/kifu_search_admin -H "Content-Type: application/json" -d @-
   ```
 - Generate role API keys (admin, writer, read) and store in environment files with mode `0600`.

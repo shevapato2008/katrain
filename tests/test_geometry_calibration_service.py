@@ -10,6 +10,8 @@ import numpy as np
 import pytest
 
 from katrain.vision.calibration_stability import CalibrationStabilityGate, find_visible_grid
+from katrain.vision.camera import CAMERA_AUTO_EXPOSURE_MANUAL
+from katrain.vision.exposure_suppression import ExposureMetrics
 from katrain.vision.led_geometry_calibrator import (
     FIVE_POINT_ANCHORS,
     CalibrationInterrupted,
@@ -498,13 +500,15 @@ class _LiveCallbackCalibrator:
 
 def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
     """Run the real service/gate/calibrator; replace only hardware and final publication."""
+    from katrain.vision import calibration_stability
+
     folder = Path(__file__).parent / "data"
     board = cv2.imread(
         str(
             folder
             / (
                 "rk3562_grid_reflection_20261029.png"
-                if scenario.startswith("reflection")
+                if scenario == "reflection"
                 else "rk3562_shadow_before_20261013.jpg" if scenario == "shadow" else "rk3562_empty_board_20261013.jpg"
             )
         )
@@ -512,7 +516,7 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
     # Hardware LED positions are independent of the grid detector being tested.
     physical_quad = (
         np.float32([[94, 34], [553, 33], [470, 325], [179, 325]])
-        if scenario.startswith("reflection")
+        if scenario == "reflection"
         else find_visible_grid(board)
     )
     physical_h = cv2.getPerspectiveTransform(
@@ -536,7 +540,7 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
     remaining_hand = 0
     baseline_samples = 0
     lit_samples = 0
-    batch_scenario = scenario.startswith("batch_")
+    real_find_visible_grid = calibration_stability.find_visible_grid
 
     def record(kind, **details):
         events.append({"kind": kind, "status": service.status(), **details})
@@ -565,13 +569,16 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
             nonlocal injected, remaining_hand, baseline_samples, lit_samples
             assert self.seq < 150, "calibration failed to make progress"
             frame, seq, ts = super().grab_fresh(**kwargs)
-            if not checking_stability and service.status()["phase"] == "building_baseline":
+            phase_now = service.status()["phase"]
+            if not checking_stability and phase_now == "building_baseline":
                 baseline_samples += 1
             if not checking_stability and led.current is not None:
                 lit_samples += 1
             if not injected and (
                 scenario == "hand"
-                and led.current == FIVE_POINT_ANCHORS[2]
+                and not checking_stability
+                and phase_now == "flashing_corners"
+                and led.current is None
                 or scenario == "batch_hand"
                 and led.active == FIVE_POINT_ANCHORS
                 and lit_samples == 2
@@ -583,7 +590,7 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
             if remaining_hand:
                 frame, label = hand.copy(), "hand"
                 remaining_hand -= 1
-            elif scenario == "shadow" and led.current == FIVE_POINT_ANCHORS[2] and lit_samples == 2:
+            elif scenario == "shadow" and led.active == FIVE_POINT_ANCHORS and lit_samples == 2:
                 frame, label = shadow.copy(), "shadow"
             elif scenario == "batch_moved_before_confirmation" and lit_samples >= 5 and not led.active:
                 frame, label = moved.copy(), "moved"
@@ -627,15 +634,6 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
 
     def factory(**kwargs):
         calibrator = FivePointLedGeometryCalibrator(**kwargs)
-        if not batch_scenario:
-            configure_live = calibrator.configure_live
-
-            def configure_without_center_roi(**callbacks):
-                anchor_roi = callbacks["anchor_roi"]
-                callbacks["anchor_roi"] = lambda row, col: None if (row, col) == (9, 9) else anchor_roi(row, col)
-                configure_live(**callbacks)
-
-            calibrator.configure_live = configure_without_center_roi
 
         def build_lock(fit, frames, detected, attempts):
             # Existing successful calibrator tests cover the real _build_lock. Keep
@@ -694,8 +692,20 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
         record("anchor", coord=(row, col))
 
     service._wait_stable, service._anchor_observed = wait, anchor
+    original_find = calibration_stability.find_visible_grid
+    if scenario in ("reflection_moved", "reflection_slow_moved", "reflection_board_moved"):
+        calibration_stability.find_visible_grid = lambda frame, previous=None: (
+            None if service.status()["phase"] == "building_baseline" else real_find_visible_grid(frame, previous)
+        )
     try:
         service._run()
+        if scenario == "reflection":
+            assert service.status()["phase"] == "failed", service.status()
+            assert service.status()["error"] == "grid_rois_unavailable"
+            assert service.status()["grid_warning"] == "grid_not_visible"
+            assert [event["active"] for event in events if event["kind"] == "show"] == []
+            assert led.current is None
+            return events, waits, builds
         if scenario in (
             "moved",
             "batch_moved",
@@ -715,7 +725,7 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
                 with pytest.raises(ValueError, match="no longer matches the moved board"):
                     service.confirm_existing()
             shows = [event["active"] for event in events if event["kind"] == "show"]
-            assert shows == ([FIVE_POINT_ANCHORS] if batch_scenario else [(coord,) for coord in FIVE_POINT_ANCHORS])
+            assert shows == [FIVE_POINT_ANCHORS]
             assert led.current is None
             return events, waits, builds
         assert service.status()["phase"] == "ready", service.status()
@@ -725,16 +735,17 @@ def _run_five_point_live_chain(tmp_path, scenario="stable", *, prior_lock=None):
         assert len(builds) == 1 and len(builds[0]) == 8
         return events, waits, builds
     finally:
+        calibration_stability.find_visible_grid = original_find
         service.stop()
 
 
 @pytest.mark.parametrize("scenario", ["stable", "shadow"])
 def test_real_five_point_chain_keeps_stability_and_accepts_person_shadow(tmp_path, scenario):
     events, waits, _builds = _run_five_point_live_chain(tmp_path, scenario)
-    assert [count for _phase, _current, _reset, count, _gate in waits] == [5, 5] + [1] * 6
-    assert [reset for _phase, _current, reset, _count, _gate in waits] == [True, True] + [False] * 6
+    assert [count for _phase, _current, _reset, count, _gate in waits] == [5, 5, 1, 1]
+    assert [reset for _phase, _current, reset, _count, _gate in waits] == [True, True, False, False]
     assert len({id(gate) for _phase, _current, _reset, _count, gate in waits}) == 1
-    assert [event["coord"] for event in events if event["kind"] == "show"] == list(FIVE_POINT_ANCHORS)
+    assert [event["active"] for event in events if event["kind"] == "show"] == [FIVE_POINT_ANCHORS]
     samples = [event for event in events if event["kind"] == "capture"]
     assert all(event["status"]["pause_reason"] is None for event in samples[10:])
     assert all(
@@ -748,35 +759,29 @@ def test_real_five_point_chain_keeps_stability_and_accepts_person_shadow(tmp_pat
         assert all(not event["stability"] for event in samples[index - 1 : index + 2])
 
 
-def test_real_reflection_completes_five_point_chain_with_grid_warning(tmp_path):
-    events, _waits, _builds = _run_five_point_live_chain(tmp_path, "reflection")
-    shows = [event for event in events if event["kind"] == "show"]
-    assert [event["coord"] for event in shows] == list(FIVE_POINT_ANCHORS)
-    assert any(event["status"].get("grid_warning") == "grid_not_visible" for event in shows)
-    assert not any(event["status"]["phase"] == "obstructed" for event in events)
-    assert events[-1]["status"]["grid_warning"] is None
+def test_real_reflection_without_grid_fails_without_single_led_fallback(tmp_path):
+    events, _waits, builds = _run_five_point_live_chain(tmp_path, "reflection")
+    assert builds == []
+    assert not any(event["kind"] == "show" for event in events)
+    assert not any(event["kind"] == "anchor" for event in events)
+    assert not any(event["kind"] == "publish" for event in events)
+    assert any(event["status"].get("grid_warning") == "grid_not_visible" for event in events)
 
 
-def test_missing_grid_still_rejects_board_moved_before_baseline(tmp_path, monkeypatch):
-    from katrain.vision import calibration_stability
-
-    monkeypatch.setattr(calibration_stability, "find_visible_grid", lambda *_args: None)
+def test_missing_grid_still_rejects_board_moved_before_baseline(tmp_path):
     events, _waits, builds = _run_five_point_live_chain(tmp_path, "reflection_moved")
     assert builds == []
     assert not any(event["kind"] == "publish" for event in events)
 
 
 @pytest.mark.parametrize("scenario", ["reflection_slow_moved", "reflection_board_moved"])
-def test_missing_grid_rejects_baseline_displacement_with_stationary_background(tmp_path, monkeypatch, scenario):
-    from katrain.vision import calibration_stability
-
-    monkeypatch.setattr(calibration_stability, "find_visible_grid", lambda *_args: None)
+def test_missing_grid_rejects_baseline_displacement_with_stationary_background(tmp_path, scenario):
     events, _waits, builds = _run_five_point_live_chain(tmp_path, scenario)
     assert builds == []
     assert not any(event["kind"] == "publish" for event in events)
 
 
-def test_real_five_point_chain_motion_pauses_only_the_unconfirmed_point(tmp_path):
+def test_real_five_point_dark_motion_retries_batch_without_single_led_fallback(tmp_path):
     events, waits, _builds = _run_five_point_live_chain(tmp_path, "hand")
     first = next(i for i, event in enumerate(events) if event.get("label") == "hand")
     assert events[first + 1]["kind"] == "clear"
@@ -787,21 +792,19 @@ def test_real_five_point_chain_motion_pauses_only_the_unconfirmed_point(tmp_path
     assert all(np.array_equal(event["frame"], hands[0]["frame"]) for event in hands)
     next_show = next(i for i in range(first + 1, len(events)) if events[i]["kind"] == "show")
     recovery = [event for event in events[first + 1 : next_show] if event["kind"] == "capture"]
-    required = waits[5][4].required_frames
+    required = waits[3][4].required_frames
     assert [event["label"] for event in recovery] == ["hand"] * 3 + ["board"] * (required + 2)
     assert all(event["stability"] for event in recovery[:-1])
-    assert all(len(event["status"]["detected_anchors"]) == 2 for event in recovery)
+    assert all(event["status"]["detected_anchors"] == [] for event in recovery)
     assert recovery[3]["status"]["phase"] == "waiting_stable"  # first frame after the movement
-    assert waits[5][0:4] == ("flashing_corners", 2, False, 4 + required)
-    assert [event["coord"] for event in events if event["kind"] == "show"] == [
-        *FIVE_POINT_ANCHORS[:3],
-        *FIVE_POINT_ANCHORS[2:],
-    ]
+    assert waits[3][4] is not waits[2][4]
+    assert waits[3][0:4] == ("flashing_corners", 0, False, 4 + required)
+    assert [event["active"] for event in events if event["kind"] == "show"] == [FIVE_POINT_ANCHORS]
 
 
 def test_real_five_point_chain_discards_interrupted_baseline_without_reflashing(tmp_path):
     events, waits, builds = _run_five_point_live_chain(tmp_path, "baseline")
-    assert [event["coord"] for event in events if event["kind"] == "show"] == list(FIVE_POINT_ANCHORS)
+    assert [event["active"] for event in events if event["kind"] == "show"] == [FIVE_POINT_ANCHORS]
     baseline = [
         event
         for event in events
@@ -847,7 +850,7 @@ def test_live_five_point_batch_confirms_all_anchors_after_a_clean_post_clear_fra
     assert [event["kind"] for event in events[show + 6 : first_anchor]] == ["clear", "capture"]
 
 
-def test_live_five_point_batch_obstruction_recovers_with_fresh_serial_points(tmp_path, monkeypatch):
+def test_live_five_point_batch_obstruction_recovers_with_fresh_batch(tmp_path, monkeypatch):
     from katrain.vision.calibration_stability import CalibrationStabilityGate
 
     roi_gates = []
@@ -862,7 +865,7 @@ def test_live_five_point_batch_obstruction_recovers_with_fresh_serial_points(tmp
     show_indices = [index for index, event in enumerate(events) if event["kind"] == "show"]
     assert [events[index]["active"] for index in show_indices] == [
         FIVE_POINT_ANCHORS,
-        *((coord,) for coord in FIVE_POINT_ANCHORS),
+        FIVE_POINT_ANCHORS,
     ]
     recovery = events[show_indices[0] : show_indices[1]]
     first_hand = next(index for index, event in enumerate(recovery) if event.get("label") == "hand")
@@ -1110,7 +1113,7 @@ def test_lighting_recheck_missing_frame_fails_without_reporting_underexposure(tm
         service.stop()
 
 
-def test_static_missing_grid_attempts_led_and_fails_when_no_signal_exists(tmp_path):
+def test_static_missing_grid_fails_without_flashing_leds(tmp_path):
     board = cv2.imread(str(Path(__file__).parent / "data" / "rk3562_empty_board_20261013.jpg"))
     cv2.ellipse(board, (170, 305), (55, 42), 20, 0, 360, (160, 175, 190), -1)
 
@@ -1130,8 +1133,8 @@ def test_static_missing_grid_attempts_led_and_fails_when_no_signal_exists(tmp_pa
     while service.status()["phase"] != "failed" and time.monotonic() < deadline:
         time.sleep(0.01)
     assert service.status()["phase"] == "failed"
-    assert service.status()["error"] == "anchor_not_found:0,0"
-    assert led.flashes == 2
+    assert service.status()["error"] == "grid_rois_unavailable"
+    assert led.flashes == 0
     assert service.wait(timeout=2)
     service.stop()
 
@@ -1750,7 +1753,11 @@ class RestoringFakeCapture(FakeCapture):
                 elif auto_exposure == CAMERA_AUTO_EXPOSURE_ON:
                     self.current_exposure = 140.0
                 self.controls_effective = True
-        level = 150 if self.current_auto_exposure == CAMERA_AUTO_EXPOSURE_ON else self.initial_level
+        level = (
+            150
+            if self.current_auto_exposure == CAMERA_AUTO_EXPOSURE_ON or self.current_exposure == 140.0
+            else self.initial_level
+        )
         return np.full((64, 64, 3), level, np.uint8), self.grab_calls, time.monotonic()
 
 
@@ -2981,8 +2988,9 @@ def test_exposure_convergence_is_bounded_when_the_camera_never_comes_back(caplog
     assert "calibrate" in events, "收敛失败之后必须继续跑标定,不能就地返回失败"
     assert service.status()["phase"] == "failed"
     # 字面上限(**故意**不拿被测常量当期望值,否则把上限改大这条断言会跟着变松,
-    # 就抓不到「压根没有上限」了)。当前预算是 1 次初测 + 20 次轮询 + 1 次交接后复测
-    # = 22;取 30 留点余量。抬 MAX_STEPS 时这个数要跟着人工确认一次,这是刻意的摩擦。
+    # 就抓不到「压根没有上限」了)。当前预算是 1 次初测 + 20 次硬件 AE 轮询 + 1 次交接后复测
+    # + 5 次向下曝光抑制阶梯探测 + 1 次 finally 恢复控制 = 28 <= 30。抬 MAX_STEPS 时
+    # 这个数要跟着人工确认一次,这是刻意的摩擦。
     assert capture.grab_calls <= 30, f"取帧次数没有封顶: {capture.grab_calls}"
 
     # 撞上限退出 = 带着**没收敛完的曝光**继续往下跑。这条路不该静默:级别必须是
@@ -3693,3 +3701,795 @@ def test_calibration_seeds_guidance_score_ignoring_failed_batch_entries(tmp_path
     assert service.wait(timeout=2) is True
     assert seeded and seeded[0][0] == pytest.approx(20000.0)
     service.stop()
+
+
+def test_live_five_point_batch_recovers_from_blob_too_large_and_lighting_interruption(tmp_path):
+    board = cv2.imread(str(Path(__file__).parent / "data" / "rk3562_empty_board_20261013.jpg"))
+    physical_quad = find_visible_grid(board)
+    physical_h = cv2.getPerspectiveTransform(
+        np.float32([[0, 0], [18, 0], [18, 18], [0, 18]]),
+        physical_quad[[3, 0, 1, 2]],
+    )
+    shows = []
+    overexpose_injected = False
+
+    class BatchLed(FakeLed):
+        current = None
+        active = ()
+        rgb = (0, 0, 0)
+
+        def clear(self, *, strict=False):
+            self.current = None
+            self.active = ()
+            return super().clear(strict=strict)
+
+        def set_rgb_points(self, points, *, strict=False):
+            self.active = tuple((p["row"], p["col"]) for p in points)
+            self.current = self.active[0]
+            self.rgb = tuple(points[0]["rgb"])
+            shows.append((self.active, self.rgb))
+            return {"ok": True, "shown_at": time.monotonic(), "errors": []}
+
+    class RecoveryCapture(_LogicalBoardCapture):
+        def grab_fresh(self, **kwargs):
+            nonlocal overexpose_injected
+            frame, seq, ts = super().grab_fresh(**kwargs)
+            if not overexpose_injected and service.status()["phase"] == "flashing_corners" and led.current is None:
+                overexpose_injected = True
+                return np.full_like(board, 255), seq, ts
+            if led.current is not None:
+                radius = 28 if led.rgb[1] >= 200 else 5
+                for row, col in led.active:
+                    x, y = cv2.perspectiveTransform(np.float32([[[col, row]]]), physical_h)[0, 0]
+                    cv2.circle(frame, (round(x), round(y)), radius, (40, 255, 40), -1)
+            return frame, seq, ts
+
+    led = BatchLed()
+    capture = RecoveryCapture(board)
+
+    def factory(**kwargs):
+        calibrator = FivePointLedGeometryCalibrator(**kwargs)
+        calibrator._build_lock = lambda fit, frames, detected, attempts: _synth()
+        return calibrator
+
+    service = GeometryCalibrationService(
+        led=led,
+        capture=capture,
+        save_path=tmp_path / "geometry.npz",
+        calibrator_factory=factory,
+    )
+    capture.status = service.status
+    service._converge_exposure = lambda **_kwargs: None
+    service._prepare_drift_monitor = lambda _lock: None
+    service._persist_legacy = lambda _lock: None
+
+    try:
+        service.start(trigger="manual", empty_confirmed=True)
+        deadline = time.monotonic() + 3
+        while service.status()["phase"] != "lighting_paused" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert service.status()["phase"] == "lighting_paused"
+        assert service.status()["pause_reason"] == "frame_overexposed"
+        assert shows == []
+
+        service.recheck_lighting()
+        assert service.wait(timeout=3) is True
+        status = service.status()
+        assert status["phase"] == "ready", status
+        assert shows == [(FIVE_POINT_ANCHORS, (0, 255, 0)), (FIVE_POINT_ANCHORS, (0, 128, 0))]
+        assert len(status["detected_anchors"]) == 5
+    finally:
+        service.stop()
+
+
+def _render_grid_frame(
+    surround_level: int, cell_level: int, line_level: int, *, glare_patch: bool = False
+) -> np.ndarray:
+    frame = np.full((360, 640, 3), surround_level, np.uint8)
+    x0, y0, size = 210, 70, 220
+    frame[y0 : y0 + size, x0 : x0 + size] = cell_level
+    if glare_patch:
+        frame[130:230, 270:370] = 255
+    line_color = (int(line_level), int(line_level), int(line_level))
+    for i in range(19):
+        px = round(x0 + i * (size - 1) / 18.0)
+        py = round(y0 + i * (size - 1) / 18.0)
+        cv2.line(frame, (px, y0), (px, y0 + size - 1), line_color, 2)
+        cv2.line(frame, (x0, py), (x0 + size - 1, py), line_color, 2)
+    return frame
+
+
+class _SuppressibleOverexposureCapture(FakeCapture):
+    def __init__(
+        self,
+        *,
+        ae_frame_fn=None,
+        manual_frame_fn=None,
+        current_auto_exposure=CAMERA_AUTO_EXPOSURE_OFF,
+        current_exposure=None,
+        reject_exposure: bool | float = False,
+        reject_all_manual_recovery: bool = False,
+        fail_best_reapply: bool = False,
+        on_control=None,
+        lock_exposure_strict: bool = False,
+    ):
+        self.ae_frame_fn = ae_frame_fn or (lambda: np.full((64, 64, 3), 240, np.uint8))
+        self.manual_frame_fn = manual_frame_fn or (lambda _exp: self.ae_frame_fn())
+        self.current_auto_exposure = current_auto_exposure
+        self.current_exposure = current_exposure
+        self.controls_effective = True
+        self.reject_exposure = reject_exposure
+        self.reject_all_manual_recovery = reject_all_manual_recovery
+        self.fail_best_reapply = fail_best_reapply
+        self.on_control = on_control
+        self.lock_exposure_strict = lock_exposure_strict
+        self.control_calls = []
+        self.grab_calls = 0
+        self.seq = 0
+        self.ts = 0.0
+        self._pending_controls = None
+        self._saw_rejected_exposure = False
+        self._applied_exposures = set()
+        self._suppressed_active = current_exposure is not None
+        self.strict_relock_violations = []
+
+    def is_connected(self):
+        return True
+
+    def request_controls(self, exposure=None, auto_exposure=None):
+        self.control_calls.append((exposure, auto_exposure))
+        if (
+            self.lock_exposure_strict
+            and self._suppressed_active
+            and auto_exposure == CAMERA_AUTO_EXPOSURE_OFF
+            and exposure is None
+        ):
+            self.strict_relock_violations.append((exposure, auto_exposure))
+            raise AssertionError("unexpected (None, CAMERA_AUTO_EXPOSURE_OFF) relock while suppressed")
+        self._pending_controls = (exposure, auto_exposure)
+        self.controls_effective = None
+        if self.on_control is not None:
+            self.on_control(exposure, auto_exposure)
+
+    def _is_rejected_exposure(self, exposure: float) -> bool:
+        if isinstance(self.reject_exposure, bool):
+            if self.reject_exposure:
+                return True
+        elif float(exposure) == float(self.reject_exposure):
+            return True
+        if self.fail_best_reapply and float(exposure) in self._applied_exposures:
+            return True
+        return False
+
+    def grab_fresh(self, after_ts=None, settle_ms=0.0, **_kwargs):
+        self.grab_calls += 1
+        cutoff = time.monotonic() if after_ts is None else after_ts
+        self.seq += 1
+        self.ts = max(self.ts, cutoff + settle_ms / 1000.0) + 0.001
+        if self._pending_controls is not None:
+            exposure, auto_exposure = self._pending_controls
+            self._pending_controls = None
+            if exposure is not None:
+                if self._is_rejected_exposure(float(exposure)):
+                    self._saw_rejected_exposure = True
+                    self.controls_effective = False
+                    self._suppressed_active = False
+                else:
+                    if auto_exposure is not None:
+                        self.current_auto_exposure = auto_exposure
+                    self.current_exposure = float(exposure)
+                    self._applied_exposures.add(float(exposure))
+                    self.controls_effective = True
+                    self._suppressed_active = True
+            elif auto_exposure == CAMERA_AUTO_EXPOSURE_OFF:
+                if self.reject_all_manual_recovery and self._saw_rejected_exposure:
+                    self.controls_effective = False
+                    self._suppressed_active = False
+                else:
+                    self.current_auto_exposure = CAMERA_AUTO_EXPOSURE_OFF
+                    self.controls_effective = True
+            elif auto_exposure == CAMERA_AUTO_EXPOSURE_ON:
+                self.current_auto_exposure = CAMERA_AUTO_EXPOSURE_ON
+                self.current_exposure = None
+                self.controls_effective = True
+                self._suppressed_active = False
+            else:
+                self.current_auto_exposure = auto_exposure
+                self.controls_effective = True
+        if self.current_auto_exposure == CAMERA_AUTO_EXPOSURE_ON or self.current_exposure is None:
+            frame = self.ae_frame_fn()
+        else:
+            frame = self.manual_frame_fn(self.current_exposure)
+        return (None if frame is None else frame.copy()), self.seq, self.ts
+
+
+def test_converge_triggers_software_suppression_when_hardware_ae_stays_overexposed(tmp_path, caplog):
+    persisted = []
+
+    def persist_state(lock, strategy, before_publish):
+        before_publish()
+        persisted.append((lock, strategy))
+
+    capture = _SuppressibleOverexposureCapture(
+        ae_frame_fn=lambda: np.full((64, 64, 3), 240, np.uint8),
+        manual_frame_fn=lambda exp: np.full((64, 64, 3), 150 if exp is not None and exp <= 50 else 240, np.uint8),
+    )
+    service = GeometryCalibrationService(
+        led=FakeLed(),
+        capture=capture,
+        persist_state=persist_state,
+        calibrator_factory=_result_calibrator_factory(CalibrationResult(ok=True, lock=_synth())),
+        restore_auto_exposure_on_success=True,
+    )
+    service.EXPOSURE_CONVERGE_POLL_S = 0.0
+
+    with caplog.at_level(logging.INFO, logger="katrain.web.core.geometry_calibration_service"):
+        service.start(trigger="manual", empty_confirmed=True)
+        assert service.wait(timeout=5) is True
+
+    status = service.status()
+    assert status["phase"] == "ready", status
+    assert capture.current_auto_exposure == CAMERA_AUTO_EXPOSURE_ON
+    assert len(persisted) == 1
+    assert persisted[0][1] == "hardware_auto_then_lock"
+    suppress_lines = [r.getMessage() for r in caplog.records if "suppress" in r.getMessage()]
+    assert suppress_lines
+    for line in suppress_lines:
+        assert "-> manual, median now" not in line
+        assert "converge: start" not in line
+    handover_lines = [r.getMessage() for r in caplog.records if "-> manual, median now" in r.getMessage()]
+    assert len(handover_lines) == 1
+    service.stop()
+
+
+def test_converge_never_suppresses_when_underexposed(tmp_path):
+    events = []
+    capture = FakeAutoExposureCapture(converges=False, initial_level=95, events=events)
+    service = GeometryCalibrationService(
+        led=FakeLed(),
+        capture=capture,
+        save_path=tmp_path / "geometry.npz",
+        calibrator_factory=_stopped_calibrator_factory(events),
+    )
+    service.EXPOSURE_CONVERGE_POLL_S = 0.0
+
+    service.start(trigger="manual", empty_confirmed=True)
+    assert service.wait(timeout=5) is True
+
+    assert "calibrate" in events
+    assert all(exp is None for exp, _ in capture.control_calls)
+    service.stop()
+
+
+def test_converge_suppresses_high_clip_even_when_whole_median_in_band(tmp_path):
+    def hotspot_frame():
+        frame = np.full((64, 64, 3), 160, np.uint8)
+        frame[:32, :32] = 255
+        return frame
+
+    capture = _SuppressibleOverexposureCapture(
+        ae_frame_fn=hotspot_frame,
+        manual_frame_fn=lambda exp: (
+            np.full((64, 64, 3), 150, np.uint8) if exp is not None and exp <= 50 else hotspot_frame()
+        ),
+    )
+    service = GeometryCalibrationService(
+        led=FakeLed(),
+        capture=capture,
+        save_path=tmp_path / "geometry.npz",
+        calibrator_factory=_result_calibrator_factory(CalibrationResult(ok=True, lock=_synth())),
+    )
+    service.EXPOSURE_CONVERGE_POLL_S = 0.0
+
+    service.start(trigger="manual", empty_confirmed=True)
+    assert service.wait(timeout=5) is True
+
+    assert service.status()["phase"] == "ready"
+    assert capture.current_exposure == 50.0
+    assert any(exp == 50.0 and auto == CAMERA_AUTO_EXPOSURE_MANUAL for exp, auto in capture.control_calls)
+    service.stop()
+
+
+def test_wait_stable_auto_suppresses_board_roi_overexposure_and_second_converge_preserves_it(tmp_path, caplog):
+    phases = []
+
+    class LiveReadyCalibrator:
+        def __init__(self, *, progress, **_kwargs):
+            self.progress = progress
+
+        def configure_live(self, *, before_capture, frame_guard, anchor_roi, on_lighting):
+            self.before_capture = before_capture
+
+        def calibrate(self):
+            phases.append("calibrate")
+            return CalibrationResult(ok=True, lock=_synth())
+
+    glare_frame = _render_grid_frame(125, 242, 205, glare_patch=True)
+    clean_frame = _render_grid_frame(85, 155, 110, glare_patch=False)
+    capture = _SuppressibleOverexposureCapture(
+        ae_frame_fn=lambda: glare_frame,
+        manual_frame_fn=lambda exp: clean_frame if exp is not None and exp <= 50 else glare_frame,
+        lock_exposure_strict=True,
+    )
+    service = GeometryCalibrationService(
+        led=FakeLed(),
+        capture=capture,
+        save_path=tmp_path / "geometry.npz",
+        calibrator_factory=LiveReadyCalibrator,
+    )
+    service.EXPOSURE_CONVERGE_POLL_S = 0.0
+    real_progress = service._progress
+
+    def track_progress(phase, current, total):
+        phases.append(phase)
+        real_progress(phase, current, total)
+
+    service._progress = track_progress
+    real_wait_lighting = service._wait_lighting
+
+    def fail_if_lighting_paused(*args, **kwargs):
+        phases.append("lighting_paused")
+        return real_wait_lighting(*args, **kwargs)
+
+    service._wait_lighting = fail_if_lighting_paused
+
+    try:
+        with caplog.at_level(logging.INFO, logger="katrain.web.core.geometry_calibration_service"):
+            service.start(trigger="manual", empty_confirmed=True)
+            assert service.wait(timeout=5) is True
+
+        status = service.status()
+        assert status["phase"] == "ready", status
+        assert "lighting_paused" not in phases
+        assert capture.current_exposure == 50.0
+        assert capture.strict_relock_violations == []
+        first_suppress_idx = max(i for i, (exp, _auto) in enumerate(capture.control_calls) if exp == 50.0)
+        assert (None, CAMERA_AUTO_EXPOSURE_OFF) not in capture.control_calls[first_suppress_idx + 1 :]
+        assert any("geometry exposure keep-suppressed:" in r.getMessage() for r in caplog.records)
+    finally:
+        service.stop()
+
+
+def test_suppression_restores_verified_manual_lock_when_driver_rejects_exposure_write(tmp_path):
+    class LiveNoFlashCalibrator:
+        def __init__(self, **_kwargs):
+            pass
+
+        def configure_live(self, **_kwargs):
+            pass
+
+        def calibrate(self):
+            raise AssertionError("should pause on lighting_paused before flashing")
+
+    capture = _SuppressibleOverexposureCapture(
+        ae_frame_fn=lambda: np.full((360, 640, 3), 254, np.uint8),
+        reject_exposure=True,
+    )
+    service = GeometryCalibrationService(
+        led=FakeLed(),
+        capture=capture,
+        save_path=tmp_path / "geometry.npz",
+        calibrator_factory=LiveNoFlashCalibrator,
+    )
+    service.EXPOSURE_CONVERGE_POLL_S = 0.0
+
+    try:
+        service.start(trigger="manual", empty_confirmed=True)
+        deadline = time.monotonic() + 3.0
+        while service.status()["phase"] != "lighting_paused" and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        status = service.status()
+        assert status["phase"] == "lighting_paused", status
+        assert status["pause_reason"] == "frame_overexposed"
+        assert any(exp is not None for exp, _ in capture.control_calls)
+        assert capture.control_calls[-1] == (None, CAMERA_AUTO_EXPOSURE_OFF)
+        assert capture.controls_effective is True
+        assert capture.current_auto_exposure == CAMERA_AUTO_EXPOSURE_MANUAL
+    finally:
+        service.stop()
+
+
+def test_suppression_raises_when_manual_recovery_fails_completely(tmp_path, caplog):
+    class TrackingLed(FakeLed):
+        flashes = 0
+
+        def set_rgb_points(self, *_args, **_kwargs):
+            self.flashes += 1
+            return {"ok": True, "shown_at": time.monotonic(), "errors": []}
+
+    persisted = []
+
+    def persist_state(*args):
+        persisted.append(args)
+
+    # Subcase A: _suppress_overexposure hits reject_exposure + reject_all_manual_recovery -> failed
+    led_a = TrackingLed()
+    capture_a = _SuppressibleOverexposureCapture(
+        ae_frame_fn=lambda: np.full((360, 640, 3), 254, np.uint8),
+        reject_exposure=True,
+        reject_all_manual_recovery=True,
+    )
+    service_a = GeometryCalibrationService(
+        led=led_a,
+        capture=capture_a,
+        persist_state=persist_state,
+        calibrator_factory=_result_calibrator_factory(CalibrationResult(ok=True, lock=_synth())),
+    )
+    service_a.EXPOSURE_CONVERGE_POLL_S = 0.0
+    service_a.EXPOSURE_CONTROL_VERIFY_TIMEOUT_S = 0.05
+    service_a.EXPOSURE_CONTROL_VERIFY_POLL_S = 0.001
+
+    service_a.start(trigger="manual", empty_confirmed=True)
+    assert service_a.wait(timeout=5) is True
+    status_a = service_a.status()
+    assert status_a["phase"] == "failed", status_a
+    assert status_a["error"] == "manual exposure lock readback failed"
+    assert service_a._suppressed_exposure is None
+    assert led_a.flashes == 0
+    assert not persisted
+    service_a.stop()
+
+    # Subcase B: Branch 1 where _verify_manual_exposure_lock fails, re-apply fails,
+    # and _recover_clean_manual_controls(..., fallback=None) returns ok=False -> clears & raises
+    class Branch1FailCalibrator:
+        def __init__(self, **_kwargs):
+            self.pass_count = 0
+
+        def configure_live(self, **_kwargs):
+            pass
+
+        def calibrate(self):
+            raise AssertionError("must fail in Branch 1 before calibrate()")
+
+    led_b = TrackingLed()
+    grid_good = _render_grid_frame(85, 155, 110)
+    grid_bright = _render_grid_frame(245, 250, 220)
+    calls_b = []
+    converge_calls = [0]
+
+    capture_b = _SuppressibleOverexposureCapture(
+        ae_frame_fn=lambda: grid_bright,
+        manual_frame_fn=lambda exp: grid_good if exp is not None and exp <= 50 else grid_bright,
+        on_control=lambda exp, auto: calls_b.append((converge_calls[0], exp, auto)),
+    )
+    service_b = GeometryCalibrationService(
+        led=led_b,
+        capture=capture_b,
+        persist_state=persist_state,
+        calibrator_factory=Branch1FailCalibrator,
+    )
+    service_b.EXPOSURE_CONVERGE_POLL_S = 0.0
+    service_b.EXPOSURE_CONTROL_VERIFY_TIMEOUT_S = 0.05
+    service_b.EXPOSURE_CONTROL_VERIFY_POLL_S = 0.001
+
+    # Flip capture to wrong mode + total rejection right when Pass-2 starts
+    real_converge = service_b._converge_exposure
+
+    def tamper_before_pass2(*args, **kwargs):
+        converge_calls[0] += 1
+        if converge_calls[0] == 2:
+            capture_b.current_auto_exposure = CAMERA_AUTO_EXPOSURE_ON
+            capture_b.ae_frame_fn = lambda: grid_good
+            capture_b.reject_exposure = True
+            capture_b.reject_all_manual_recovery = True
+        return real_converge(*args, **kwargs)
+
+    service_b._converge_exposure = tamper_before_pass2
+    service_b.start(trigger="manual", empty_confirmed=True)
+    assert service_b.wait(timeout=5) is True
+    status_b = service_b.status()
+    assert status_b["phase"] == "failed", status_b
+    assert status_b["error"] == "manual exposure lock readback failed"
+    assert service_b._suppressed_exposure is None
+    assert any(pass_idx == 2 and exp == 50.0 for pass_idx, exp, _auto in calls_b)
+    assert led_b.flashes == 0
+    assert not persisted
+    service_b.stop()
+
+    # Subcase C: Branch 1 where _verify_manual_exposure_lock fails, re-apply fails,
+    # and _recover_clean_manual_controls(..., fallback=None) returns (None, True, None)
+    # -> clears self._suppressed_exposure = None and falls through to normal convergence
+    # (MUST NOT log "geometry exposure keep-suppressed:" and MUST NOT raise RuntimeError)
+    capture_c = _SuppressibleOverexposureCapture(
+        ae_frame_fn=lambda: np.full((64, 64, 3), 150, np.uint8),
+        current_auto_exposure=CAMERA_AUTO_EXPOSURE_ON,
+        current_exposure=50.0,
+        reject_exposure=True,
+        reject_all_manual_recovery=False,
+    )
+    service_c = GeometryCalibrationService(
+        led=TrackingLed(),
+        capture=capture_c,
+        save_path=tmp_path / "c.npz",
+    )
+    service_c._suppressed_exposure = 50.0
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="katrain.web.core.geometry_calibration_service"):
+        service_c._converge_exposure()
+
+    assert service_c._suppressed_exposure is None
+    assert capture_c.controls_effective is True
+    assert capture_c.current_auto_exposure == CAMERA_AUTO_EXPOSURE_MANUAL
+    assert not any("geometry exposure keep-suppressed:" in r.getMessage() for r in caplog.records)
+    assert any("geometry exposure lock:" in r.getMessage() for r in caplog.records)
+    service_c.stop()
+
+
+def test_suppression_overshoot_restores_best_valid_step(tmp_path):
+    def _frame_with_median_and_clip(median_val: int, clip_frac: float) -> np.ndarray:
+        frame = np.full((64, 64, 3), median_val, np.uint8)
+        small_pixels = 256
+        clip_small = round(clip_frac * small_pixels)
+        for idx in range(clip_small):
+            r = (idx // 16) * 4
+            c = (idx % 16) * 4
+            frame[r : r + 4, c : c + 4] = 255
+        return frame
+
+    # Subcase (a): 100 -> 215 (clip=0.12) [hard-valid], 50 -> 55 [under], 75 -> 58 [under], 88 -> 200 (clip=0.05)
+    # -> chooses 88.0
+    frames_a = {
+        100.0: _frame_with_median_and_clip(215, 0.12),
+        50.0: np.full((64, 64, 3), 55, np.uint8),
+        75.0: np.full((64, 64, 3), 58, np.uint8),
+        88.0: _frame_with_median_and_clip(200, 0.05),
+    }
+    cap_a = _SuppressibleOverexposureCapture(
+        ae_frame_fn=lambda: np.full((64, 64, 3), 252, np.uint8),
+        manual_frame_fn=lambda exp: frames_a[float(exp)],
+    )
+    svc_a = GeometryCalibrationService(led=FakeLed(), capture=cap_a, save_path=tmp_path / "a.npz")
+    res_a = svc_a._suppress_overexposure(
+        cap_a.grab_fresh, cap_a.request_controls, initial_metrics=ExposureMetrics(252.0, 1.0)
+    )
+    assert res_a.succeeded is True
+    assert res_a.reason == "best_valid"
+    assert res_a.applied_exposure == 88.0
+    assert cap_a.current_exposure == 88.0
+    assert svc_a._suppressed_exposure == 88.0
+    svc_a.stop()
+
+    # Subcase (b): re-apply distinct from final step:
+    # 100 -> 215 (clip=0.05) [hard-valid], 50 -> 25 [hard-invalid], 75 -> 30, 88 -> 32
+    # -> current_applied=88.0 != best_exposure=100.0 -> re-applies 100.0
+    frames_b = {
+        100.0: _frame_with_median_and_clip(215, 0.05),
+        50.0: np.full((64, 64, 3), 25, np.uint8),
+        75.0: np.full((64, 64, 3), 30, np.uint8),
+        88.0: np.full((64, 64, 3), 32, np.uint8),
+    }
+    cap_b = _SuppressibleOverexposureCapture(
+        ae_frame_fn=lambda: np.full((64, 64, 3), 252, np.uint8),
+        manual_frame_fn=lambda exp: frames_b[float(exp)],
+    )
+    svc_b = GeometryCalibrationService(led=FakeLed(), capture=cap_b, save_path=tmp_path / "b.npz")
+    res_b = svc_b._suppress_overexposure(
+        cap_b.grab_fresh, cap_b.request_controls, initial_metrics=ExposureMetrics(252.0, 1.0)
+    )
+    assert res_b.succeeded is True
+    assert res_b.reason == "best_valid"
+    assert res_b.applied_exposure == 100.0
+    assert cap_b.current_exposure == 100.0
+    assert svc_b._suppressed_exposure == 100.0
+    assert [exp for exp, _ in cap_b.control_calls][-1] == 100.0
+    svc_b.stop()
+
+    # Subcase (c): overshoot with NO hard-valid step:
+    # 100 -> 252 [hard-invalid over], <= 99 -> 25 [hard-invalid under]
+    # -> restores last_over_verified=100.0 and updates final_metrics to restored 252 frame
+    cap_c = _SuppressibleOverexposureCapture(
+        ae_frame_fn=lambda: np.full((64, 64, 3), 252, np.uint8),
+        manual_frame_fn=lambda exp: np.full((64, 64, 3), 252 if exp >= 100 else 25, np.uint8),
+    )
+    svc_c = GeometryCalibrationService(led=FakeLed(), capture=cap_c, save_path=tmp_path / "c.npz")
+    res_c = svc_c._suppress_overexposure(
+        cap_c.grab_fresh, cap_c.request_controls, initial_metrics=ExposureMetrics(252.0, 1.0)
+    )
+    assert res_c.succeeded is False
+    assert res_c.applied_exposure is None
+    assert svc_c._suppressed_exposure is None
+    assert cap_c.current_exposure == 100.0
+    assert res_c.final_metrics is not None
+    assert res_c.final_metrics.whole_median == pytest.approx(252.0)
+    svc_c.stop()
+    # Subcase (d): fail_best_reapply=True cleanly restores verified manual mode via fallback
+    cap_d = _SuppressibleOverexposureCapture(
+        ae_frame_fn=lambda: np.full((64, 64, 3), 252, np.uint8),
+        manual_frame_fn=lambda exp: frames_b[float(exp)],
+        fail_best_reapply=True,
+    )
+    svc_d = GeometryCalibrationService(led=FakeLed(), capture=cap_d, save_path=tmp_path / "d.npz")
+    res_d = svc_d._suppress_overexposure(
+        cap_d.grab_fresh, cap_d.request_controls, initial_metrics=ExposureMetrics(252.0, 1.0)
+    )
+    assert res_d.succeeded is False
+    assert res_d.reason == "controls_rejected"
+    assert cap_d.controls_effective is True
+    assert cap_d.current_auto_exposure == CAMERA_AUTO_EXPOSURE_MANUAL
+    assert svc_d._suppressed_exposure is None
+    svc_d.stop()
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_mid_flash_overexposure_auto_suppresses_once_before_lighting_paused(tmp_path, recovers):
+    grid_ok = _render_grid_frame(125, 160, 115)
+    overexposed = np.full((360, 640, 3), 254, np.uint8)
+    spike_active = {"on": False}
+
+    class MidFlashCalibrator:
+        def __init__(self, **_kwargs):
+            self.on_lighting = None
+            self.before_capture = None
+            self.attempts = 0
+
+        def configure_live(self, *, before_capture, frame_guard, anchor_roi, on_lighting):
+            self.before_capture = before_capture
+            self.on_lighting = on_lighting
+
+        def calibrate(self):
+            self.attempts += 1
+            if self.attempts == 1:
+                spike_active["on"] = True
+                self.on_lighting("frame_overexposed")
+            return CalibrationResult(ok=True, lock=_synth())
+
+    def current_frame(exp=None):
+        if not spike_active["on"]:
+            return grid_ok
+        if recovers and exp is not None and exp <= 50:
+            return grid_ok
+        return overexposed
+
+    capture = _SuppressibleOverexposureCapture(
+        ae_frame_fn=lambda: current_frame(None),
+        manual_frame_fn=lambda exp: current_frame(exp),
+    )
+    service = GeometryCalibrationService(
+        led=FakeLed(),
+        capture=capture,
+        save_path=tmp_path / "geometry.npz",
+        calibrator_factory=MidFlashCalibrator,
+    )
+    service.EXPOSURE_CONVERGE_POLL_S = 0.0
+
+    try:
+        service.start(trigger="manual", empty_confirmed=True)
+        if recovers:
+            assert service.wait(timeout=5) is True
+            assert service.status()["phase"] == "ready"
+            assert capture.current_exposure == 50.0
+        else:
+            deadline = time.monotonic() + 3.0
+            while service.status()["phase"] != "lighting_paused" and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert service.status()["phase"] == "lighting_paused"
+            assert service.status()["pause_reason"] == "frame_overexposed"
+            # Attempted suppression only once (5 ladder steps)
+            exp_writes = [exp for exp, _ in capture.control_calls if exp is not None]
+            assert len(exp_writes) == 5
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("initial_overexposed", [True, False])
+def test_wait_lighting_auto_suppress_does_not_skip_pause_when_grid_hidden(tmp_path, initial_overexposed):
+    # Uniform frames with no grid (grid_visible == False), either initially 254 (suppresses to 150)
+    # or already 150 (needs_suppression=False). In both cases verify has grid_visible == False,
+    # so _wait_lighting MUST NOT return early and MUST preserve pause_reason == "frame_overexposed".
+    uniform_150 = np.full((360, 640, 3), 150, np.uint8)
+    uniform_254 = np.full((360, 640, 3), 254, np.uint8)
+
+    capture = _SuppressibleOverexposureCapture(
+        ae_frame_fn=lambda: uniform_254 if initial_overexposed else uniform_150,
+        manual_frame_fn=lambda exp: (
+            uniform_150 if (not initial_overexposed or (exp is not None and exp <= 50)) else uniform_254
+        ),
+    )
+    service = GeometryCalibrationService(led=FakeLed(), capture=capture, save_path=tmp_path / "g.npz")
+    gate = CalibrationStabilityGate()
+    errors = []
+
+    def run_wait():
+        try:
+            service._wait_lighting("frame_overexposed", gate, allow_auto_suppress=True)
+        except CalibrationCancelled:
+            pass
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run_wait, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 3.0
+    while service.status()["phase"] != "lighting_paused" and thread.is_alive() and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    assert not errors
+    assert thread.is_alive(), "wait_lighting returned early even though grid_visible is False"
+    status = service.status()
+    assert status["phase"] == "lighting_paused", status
+    assert status["pause_reason"] == "frame_overexposed"
+    service.cancel()
+    thread.join(timeout=2)
+    service.stop()
+
+
+def test_suppression_respects_cancel_event(tmp_path):
+    service_ref = {}
+
+    def cancel_on_step1(exposure, _auto):
+        if exposure == 100.0:
+            service_ref["svc"].cancel()
+
+    capture = _SuppressibleOverexposureCapture(
+        ae_frame_fn=lambda: np.full((64, 64, 3), 254, np.uint8),
+        manual_frame_fn=lambda _exp: np.full((64, 64, 3), 254, np.uint8),
+        current_auto_exposure=CAMERA_AUTO_EXPOSURE_ON,
+        on_control=cancel_on_step1,
+    )
+    service = GeometryCalibrationService(
+        led=FakeLed(),
+        capture=capture,
+        save_path=tmp_path / "geometry.npz",
+        calibrator_factory=_result_calibrator_factory(CalibrationResult(ok=True, lock=_synth())),
+    )
+    service_ref["svc"] = service
+    service.EXPOSURE_CONVERGE_POLL_S = 0.0
+
+    service.start(trigger="manual", empty_confirmed=True)
+    assert service.wait(timeout=5) is True
+
+    assert service.status()["phase"] == "cancelled"
+    assert capture.current_auto_exposure == CAMERA_AUTO_EXPOSURE_ON
+    assert capture.controls_effective is True
+    assert not (tmp_path / "geometry.npz").exists()
+    service.stop()
+
+
+@pytest.mark.parametrize("scope", ["whole", "board"])
+def test_wait_stable_suppression_no_frames_fails_without_lighting_pause(tmp_path, scope):
+    class LiveCalibrator:
+        def __init__(self, **_kwargs):
+            pass
+
+        def configure_live(self, **_kwargs):
+            pass
+
+        def calibrate(self):
+            raise AssertionError("must fail with no_frames before calibrate()")
+
+    ok_150 = np.full((360, 640, 3), 150, np.uint8)
+    over_254 = np.full((360, 640, 3), 254, np.uint8)
+    glare = _render_grid_frame(125, 242, 205, glare_patch=True)
+    ae_calls = [0]
+
+    def ae_frame():
+        ae_calls[0] += 1
+        if scope == "whole":
+            return ok_150 if ae_calls[0] <= 2 else over_254
+        return glare
+
+    capture = _SuppressibleOverexposureCapture(
+        ae_frame_fn=ae_frame,
+        manual_frame_fn=lambda _exp: None,
+    )
+    service = GeometryCalibrationService(
+        led=FakeLed(),
+        capture=capture,
+        save_path=tmp_path / "geometry.npz",
+        calibrator_factory=LiveCalibrator,
+    )
+    service.EXPOSURE_CONVERGE_POLL_S = 0.0
+
+    try:
+        service.start(trigger="manual", empty_confirmed=True)
+        deadline = time.monotonic() + 3.0
+        while service.status()["phase"] not in ("failed", "lighting_paused") and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if service.status()["phase"] == "failed":
+            assert service.wait(timeout=2) is True
+        status = service.status()
+        assert status["phase"] == "failed", status
+        assert status["error"] == "no_frames"
+    finally:
+        service.stop()

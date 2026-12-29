@@ -19,26 +19,27 @@ const verify = async () => {
   fireEvent.click(screen.getByRole('button', { name: '获取验证码' }));
   await waitFor(() => expect(API.createPhonePasswordChallenge).toHaveBeenCalledOnce());
   fireEvent.change(screen.getByLabelText('短信验证码'), { target: { value: '123456' } });
-  fireEvent.change(screen.getByLabelText('New password'), { target: { value: 'new private password' } });
+  fireEvent.change(screen.getByLabelText('New password'), { target: { value: 'newpass1' } });
 };
 it('uses a new login-purpose OTP and the captured actor credential, then accepts empty success without switching identity', async () => {
   render(<PhonePasswordDialog open onClose={() => {}} />); await verify();
+  expect(screen.getByText('至少6位，且同时包含字母和数字')).toBeInTheDocument();
   expect(API.createPhonePasswordChallenge).toHaveBeenCalledWith({ phone: '13800138000', purpose: 'login', flow_id: expect.stringMatching(/^[a-f0-9]{32}$/) }, 'token-a', expect.any(AbortSignal));
   expect(screen.queryByLabelText('当前账号密码')).not.toBeInTheDocument();
   expect(screen.getByLabelText('New password')).toHaveAttribute('autocomplete', 'new-password');
   fireEvent.click(screen.getByRole('button', { name: 'Save password' }));
   expect(await screen.findByText('Password saved')).toBeInTheDocument();
-  expect(API.phonePassword).toHaveBeenCalledWith({ challenge_id: challenge.challenge_id, code: '123456', flow_id: vi.mocked(API.createPhonePasswordChallenge).mock.calls[0][0].flow_id, new_password: 'new private password' }, 'token-a', expect.any(AbortSignal));
+  expect(API.phonePassword).toHaveBeenCalledWith({ challenge_id: challenge.challenge_id, code: '123456', flow_id: vi.mocked(API.createPhonePasswordChallenge).mock.calls[0][0].flow_id, new_password: 'newpass1' }, 'token-a', expect.any(AbortSignal));
   expect(auth.identityKey).toBe('actor-a'); expect(auth.token).toBe('token-a');
-  expect(screen.queryByDisplayValue('new private password')).not.toBeInTheDocument();
+  expect(screen.queryByDisplayValue('newpass1')).not.toBeInTheDocument();
 });
 it.each(['challenge_used', 'challenge_invalid'])('shows concise password validation and requires fresh proof after %s', async code => {
   vi.mocked(API.phonePassword).mockRejectedValueOnce(new ApiError(409, 'safe', { code }));
   render(<PhonePasswordDialog open onClose={() => {}} />); await verify();
-  fireEvent.change(screen.getByLabelText('New password'), { target: { value: 'short' } });
+  fireEvent.change(screen.getByLabelText('New password'), { target: { value: 'abcdef' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save password' }));
-  expect(screen.getByRole('alert')).toHaveTextContent('密码至少15个字符'); expect(API.phonePassword).not.toHaveBeenCalled();
-  fireEvent.change(screen.getByLabelText('New password'), { target: { value: 'new private password' } });
+  expect(screen.getByRole('alert')).toHaveTextContent('密码至少6位，且需同时包含字母和数字'); expect(API.phonePassword).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText('New password'), { target: { value: 'newpass1' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save password' }));
   expect(await screen.findByRole('alert')).toHaveTextContent(code === 'challenge_used' ? '验证码已使用' : '验证码已失效');
   expect(vi.mocked(API.phonePassword).mock.calls[0][2]?.aborted).toBe(true);
@@ -55,7 +56,7 @@ it('retires an expired password proof, clears private fields and ignores a late 
   fireEvent.change(phone, { target: { value: '13800138000' } });
   await act(async () => fireEvent.click(screen.getByRole('button', { name: '获取验证码' })));
   fireEvent.change(screen.getByLabelText('短信验证码'), { target: { value: '123456' } });
-  fireEvent.change(screen.getByLabelText('New password'), { target: { value: 'new private password' } });
+  fireEvent.change(screen.getByLabelText('New password'), { target: { value: 'newpass1' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save password' }));
   const signal = vi.mocked(API.phonePassword).mock.calls[0][2];
   act(() => vi.advanceTimersByTime(300000));

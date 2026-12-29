@@ -89,12 +89,16 @@ class User(Base):
     # column default nobody can trace.
     membership_revision = Column(Integer, nullable=False, default=0, server_default="0")
     membership_migrated_at = Column(DateTime(timezone=True), nullable=True)
+    token_version = Column(Integer, nullable=False, default=0, server_default="0")
     is_admin = Column(Boolean, default=False, nullable=False)
     avatar_url = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
-    __table_args__ = (CheckConstraint("membership_revision >= 0", name="ck_user_membership_revision"),)
+    __table_args__ = (
+        CheckConstraint("membership_revision >= 0", name="ck_user_membership_revision"),
+        CheckConstraint("token_version >= 0", name="ck_user_token_version"),
+    )
 
     followers = relationship("Relationship", foreign_keys="[Relationship.following_id]", back_populates="following")
     following = relationship("Relationship", foreign_keys="[Relationship.follower_id]", back_populates="follower")
@@ -156,13 +160,14 @@ class SmsChallenge(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     __table_args__ = (
         Index("ix_sms_challenge_phone", "phone_e164"),
-        CheckConstraint("purpose IN ('login', 'bind')", name="ck_sms_challenge_purpose"),
+        CheckConstraint("purpose IN ('login', 'bind', 'reset')", name="ck_sms_challenge_purpose"),
         CheckConstraint(
             "state IN ('pending', 'sent', 'unknown', 'rejected', 'superseded', 'consumed')",
             name="ck_sms_challenge_state",
         ),
         CheckConstraint(
-            "(purpose = 'login' AND bind_user_id IS NULL) OR " "(purpose = 'bind' AND bind_user_id IS NOT NULL)",
+            "(purpose IN ('login', 'reset') AND bind_user_id IS NULL) OR "
+            "(purpose = 'bind' AND bind_user_id IS NOT NULL)",
             name="ck_sms_challenge_actor",
         ),
     )

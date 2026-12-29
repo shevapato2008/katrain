@@ -1,5 +1,5 @@
 import { interpolate } from '../utils/interpolate';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 
 import { KifuAPI } from '../../api/kifuApi';
@@ -45,6 +45,10 @@ export default function KifuReportDetailPage() {
   const [tryMoveMode, setTryMoveMode] = useState(false);
   const [tryMoves, setTryMoves] = useState<string[]>([]);
   const { play: playSound } = useSound();
+  const suppressReplaySoundMoveRef = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    suppressReplaySoundMoveRef.current = null;
+  }, [id]);
   const handleTryMove = (move: string) => {
     setTryMoves((previous) => [...previous, move]);
     playSound('stone');
@@ -79,7 +83,8 @@ export default function KifuReportDetailPage() {
   const at = Math.min(cursor, totalMoves);
   const boardCursor = at + (parsed?.setupCount ?? 0);
   useReplayStoneSound({ identity: id, cursor: at, move: parsed?.moves[boardCursor - 1],
-    ready: !!parsed && !!detail, boardSize, selected: selectedPosition?.id === id });
+    ready: !!parsed && !!detail, boardSize, selected: selectedPosition?.id === id,
+    suppressCursorRef: suppressReplaySoundMoveRef });
   const playerToMove = reportPlayerToMove(parsed?.stoneColors, boardCursor, parsed?.setupCount);
   const currentAnalysis = analysisByMove[at] ?? null;
   const candidates = useMemo(() => kioskReportCandidates(
@@ -99,17 +104,23 @@ export default function KifuReportDetailPage() {
   })), [detail, analysisByMove]);
   const activeMove = variation?.id === id && variation.position === at
     && currentAnalysis?.top_moves.some((move) => move.move === variation.move) ? variation.move : null;
+  const handlePhysicalMatchedSound = useCallback((nextMove: number) => {
+    suppressReplaySoundMoveRef.current = nextMove;
+    playSound('stone');
+  }, [playSound]);
   const physical = useReportPhysicalBoard({
     identity: id != null ? `kifu:${id}` : 'kifu:none',
     sgf: parsed ? album?.sgf_content : undefined,
     boardSize,
     currentMove: at,
     onMoveChange: selectMove,
+    onMatchedSound: handlePhysicalMatchedSound,
     showAiMarkers,
     tryMoveMode,
     activeMove,
     rankedCandidates: candidates.ranked,
     onEnterPhysical: () => {
+      suppressReplaySoundMoveRef.current = null;
       if (id !== null) setSelectedPosition({ id, move: 0 });
       setShowAiMarkers(false);
       setTryMoveMode(false);

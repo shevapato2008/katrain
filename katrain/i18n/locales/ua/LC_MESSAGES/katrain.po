@@ -8765,7 +8765,7 @@ msgid "auth:account_label"
 msgstr "Обліковий запис"
 
 msgid "auth:new_password_invalid"
-msgstr "Пароль має містити щонайменше 15 символів"
+msgstr "Пароль має містити щонайменше 6 символів, зокрема літеру та цифру"
 
 msgid "auth:password_too_long"
 msgstr "Пароль задовгий. Скоротіть його"
